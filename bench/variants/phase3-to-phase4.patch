@@ -1,0 +1,985 @@
+--- a/cdp.rs
++++ b/cdp.rs
+@@ -90,7 +90,7 @@
+ }
+ 
+ impl Chrome {
+-    pub fn launch() -> Result<Self, String> {
++    pub fn launch(eager:bool) -> Result<Self, String> {
+         let temp_dir = tempfile::Builder::new()
+             .prefix("nx-")
+             .tempdir_in("/tmp")
+@@ -122,6 +122,10 @@
+         user_data_arg.push(user_data_dir.as_os_str());
+ 
+         let mut cmd = Command::new(CHROME_BIN);
++        // Launcher-only option. This changes page task ordering relative to paint.
++        if eager {
++            cmd.arg("--disable-features=DeferRendererTasksAfterInput");
++        }
+         cmd.env_clear()
+             .env("HOME", &home_dir)
+             .env("TMPDIR", temp_dir.path())
+--- a/engine.rs
++++ b/engine.rs
+@@ -546,6 +546,10 @@
+ }
+ 
+ pub struct Engine {
++    pub(crate) policy:Option<crate::protection::Policy>,
++    pub(crate) precision:bool,
++    pub(crate) eager:bool,
++    pub(crate) paused:Option<crate::workflow::Checkpoint>,
+     pub(crate) fixture_api: Option<crate::worker::FixtureServer>,
+     snapshot: crate::ir::Snapshot,
+     chrome: Option<Chrome>,
+@@ -568,6 +572,7 @@
+             chrome: None,
+             closed: false,
+             epoch: 0,
++            policy:None,precision:false,eager:false,paused:None,
+             fixture_api: None,
+             snapshot: Default::default(),
+             last_ref_num: 0,
+@@ -599,6 +604,7 @@
+                     op_name.map(Value::String).unwrap_or(Value::Null),
+                 );
+                 out.insert("ok".to_string(), Value::Bool(true));
++                if let Some(policy)=&self.policy {out.insert("policy".into(),policy.report());}
+                 out.insert("result".to_string(), success.data);
+                 out.insert("modelCalls".to_string(), json!(0));
+                 out.insert(
+@@ -648,7 +654,7 @@
+         }
+ 
+         let start = Instant::now();
+-        let mut chrome = match Chrome::launch() {
++        let mut chrome = match Chrome::launch(self.eager) {
+             Ok(c) => c,
+             Err(e) => {
+                 self.close();
+@@ -852,6 +858,22 @@
+             return Err(EngineError::new("MALFORMED_INPUT","Operation path mismatch"));
+         }
+         #[cfg(test)] drop(validation);
++        if route=="browser" || matches!(canonical_op,"reset"|"exit"){self.paused=None;}
++        let protected=self.policy.is_some()&&route=="browser";
++        let guarded;
++        let obj=if protected {
++            self.policy.as_mut().unwrap().begin(canonical_op,obj)
++                .map_err(|code|EngineError::new(code,"Account policy stopped action"))?;
++            if canonical_op!="navigate" && !self.safe_page(timeout_ms) {
++                self.policy.as_mut().unwrap().finish(false,true);
++                return Err(EngineError::new("HANDOFF_REQUIRED","Check page and authorization"));
++            }
++            guarded=if canonical_op=="fill" {
++                let mut args=obj.clone();args.insert("browse".into(),json!(true));Some(args)
++            }else{None};
++            guarded.as_ref().unwrap_or(obj)
++        }else{obj};
++        let outcome=(|| {
+         match canonical_op {
+             "ping" => Ok(OpSuccess {
+                 data: json!({
+@@ -900,6 +922,21 @@
+             "replay" => self.op_replay(obj),
+             _ => Err(EngineError::new("UNSUPPORTED_OP", "Unsupported operation")),
+         }
++        })();
++        if protected {
++            let blocked=outcome.as_ref().is_err_and(|e|e.code=="HANDOFF_REQUIRED")
++                ||outcome.as_ref().is_ok_and(|v|v.data["status"].as_u64().is_some_and(|n|n>=400))
++                || !self.safe_page(timeout_ms);
++            self.policy.as_mut().unwrap().finish(outcome.is_ok(),blocked);
++            if blocked{return Err(EngineError::new("HANDOFF_REQUIRED","Review challenge, destination or response"))}
++        }
++        outcome
++    }
++
++    fn safe_page(&mut self,timeout:u64)->bool{
++        let Some(page)=self.policy.as_ref().and_then(|p|p.page.clone()) else{return false};
++        self.chrome.is_some() && self.call_in_world(include_str!("guard.js"),vec![json!(page)],true,false,None,timeout)
++            .is_ok_and(|r| r["result"]["value"]==true)
+     }
+ 
+     fn ensure_ready(&mut self, timeout_ms: u64) -> Result<(), EngineError> {
+@@ -913,7 +950,7 @@
+             return Ok(());
+         }
+         let start = Instant::now();
+-        let mut chrome = Chrome::launch()
++        let mut chrome = Chrome::launch(self.eager)
+             .map_err(|code| map_cdp_error(&code, "BROWSER_LAUNCH_FAILED", "Failed to initialize Chrome"))?;
+ 
+         if let Err(code) = chrome
+@@ -1382,8 +1419,13 @@
+         let d_start = Instant::now();
+         if browse {self.browse_ready(false,timeout_ms)?;}
+         self.has_ref_group = true;
++        // Keep metadata and handles from one synchronous DOM snapshot.
++        static PACKED:std::sync::OnceLock<String>=std::sync::OnceLock::new();
++        let script=if browse {crate::browse::DISCOVER} else {PACKED.get_or_init(||format!(
++            "function(opts){{const a=({})(opts);a.__nxMeta=JSON.stringify(({}).call(a,opts.maxItems));return a}}",
++            JS_DISCOVER_ELEMENTS,JS_COLLECT_DISCOVER_META))};
+         let array_res = self.call_in_world(
+-            if browse {crate::browse::DISCOVER} else {JS_DISCOVER_ELEMENTS},
++            script,
+             vec![json!({ "maxItems": limit, "showHidden": include_hidden })],
+             false,
+             false,
+@@ -1399,13 +1441,7 @@
+         let dispatch_ms = elapsed_ms(d_start);
+ 
+         let c_start = Instant::now();
+-        let mut metadata = if browse {None} else {
+-            match self.call_on_object(&array_object_id, JS_COLLECT_DISCOVER_META,
+-                                      vec![json!(limit)],true,timeout_ms) {
+-                Ok(mut v) => Some(v["result"]["value"].take()),
+-                Err(e) => { self.release_object(&array_object_id); return Err(e); }
+-            }
+-        };
++        let mut metadata:Option<Value> = None;
+ 
+         let props_res = {
+             let chrome = self
+@@ -1423,8 +1459,7 @@
+                 )
+                 .map_err(|c| map_cdp_error(&c, "INTERNAL_ERROR", "Failed to read element properties"))
+         };
+-        // Browse returns its metadata alongside handles. The reference group owns this array.
+-        if !browse { self.release_object(&array_object_id); }
++        // The reference group owns the array until the next discovery.
+         let props_val = props_res?;
+ 
+         let mut index_to_oid: HashMap<usize, String> = HashMap::new();
+@@ -1434,7 +1469,7 @@
+                     Some(n) => n,
+                     None => continue,
+                 };
+-                if browse && name == "__nxMeta" {
++                if name == "__nxMeta" {
+                     metadata = prop["value"]["value"].as_str().and_then(|raw| serde_json::from_str(raw).ok());
+                 }
+                 if let Ok(idx) = name.parse::<usize>() {
+@@ -1737,15 +1772,23 @@
+         let y = prep_val.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+ 
+         {
+-            let chrome = self
+-                .chrome
+-                .as_mut()
+-                .ok_or_else(|| EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running"))?;
+             for (evt_type, button, click_count) in [
+                 ("mouseMoved", "none", 0),
+                 ("mousePressed", "left", 1),
+                 ("mouseReleased", "left", 1),
+             ] {
++                if self.policy.is_some() && evt_type=="mousePressed" {
++                    let hit=self.call_on_object(object_id,
++                        "function(x,y){return this.isConnected&&!this.matches(':disabled,[aria-disabled=true]')&&this.contains(document.elementFromPoint(x,y))}",
++                        vec![json!(x),json!(y)],true,timeout_ms)?;
++                    if hit["result"]["value"]!=true || !self.safe_page(timeout_ms){
++                        return Err(EngineError::new("HANDOFF_REQUIRED","Target changed before press"));
++                    }
++                }
++            let chrome = self
++                .chrome
++                .as_mut()
++                .ok_or_else(|| EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running"))?;
+                 let mut params = json!({
+                     "type": evt_type,
+                     "x": x,
+@@ -1800,6 +1843,10 @@
+ 
+         let browse=browse_requested(obj)?;
+         self.ensure_ready(timeout_ms)?;
++        if self.policy.is_some(){
++            self.chrome.as_mut().unwrap().call("Page.bringToFront",json!({}),timeout_ms)
++                .map_err(|_|EngineError::new("HANDOFF_REQUIRED","Unable to activate page"))?;
++        }
+         if browse {self.browse_ready(true,timeout_ms)?;}
+         let resolved = self.resolve_target(&target,timeout_ms)?;
+ 
+@@ -1844,6 +1891,15 @@
+             .get("hadText")
+             .and_then(Value::as_bool)
+             .unwrap_or(false);
++
++        if self.policy.is_some() {
++            let focused=self.call_on_object(object_id,
++                "function(){return document.hasFocus() && this.isConnected && document.activeElement===this && !this.matches(':disabled,[readonly],[type=password i],[autocomplete*=one-time-code i]')}",
++                vec![],true,timeout_ms)?;
++            if focused["result"]["value"]!=true || !self.safe_page(timeout_ms) {
++                return Err(EngineError::new("HANDOFF_REQUIRED","Field changed before input"));
++            }
++        }
+ 
+         {
+             let chrome = self
+--- /dev/null
++++ b/guard.js
+@@ -0,0 +1,6 @@
++function(page) {
++  // Only a boolean crosses the CDP boundary.
++  if (location.href!==page || document.readyState==='loading' || !document.body) return false;
++  if(document.querySelector('iframe,frame,input[type=password],[autocomplete*="one-time-code" i],[autocomplete^="cc-" i],[id*="captcha" i],[name*="captcha" i],[data-automation="prohibited"],[data-nexus-handoff]')) return false;
++  return !/captcha|one.time (?:pass|code)|verify (?:your|you are)|additional authentication|two.factor|confirm payment|session (?:has )?expired|sign in again|account (?:warning|restricted|locked|suspended)|unusual activity|too many requests|rate limit|access denied|(?:automation|automated access|bots?) (?:is |are )?(?:not (?:allowed|permitted)|restricted|prohibited)/i.test(document.body.innerText);
++}
+--- a/main.rs
++++ b/main.rs
+@@ -1,3 +1,5 @@
++mod protection;
++mod workflow;
+ mod browse;
+ mod program;
+ mod ir;
+@@ -38,6 +40,9 @@
+     params: Map<String, Value>,
+     worker_grant: Option<String>,
+     fixture_api: bool,
++    policy: Option<protection::Policy>,
++    precision: bool,
++    eager: bool,
+ }
+ 
+ fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+@@ -182,6 +187,11 @@
+ 
+ Options:
+   --interactive, -i        Force interactive line prompt mode
++  --human [--pace fast|balanced|conservative]   Pace website actions
++  --allow-page URL [--allow-field '#id'] [--allow-click '#id'] [--allow-tab]
++  --actions-per-minute N    Session budget for the granted page
++  --eager-input-tasks       Opt into earlier page task execution after input
++  --scheduler eco|precision Absolute deadline timer configuration
+   --fixture-api            Grant only the bundled JSONL health check
+   --jsonl                  Force JSONL streaming mode
+   --compact                Emit token-saving compact JSON output (JSONL and replay)
+@@ -223,6 +233,10 @@
+     let mut compact = false;
+     let mut replay_file: Option<String> = None;
+     let mut params = Map::new();
++    let mut config=protection::Config::default();
++    let mut precision=false;
++    let mut eager=false;
++    let bad=||("MALFORMED_INPUT".to_string(),"Invalid protection or scheduling options".to_string());
+     let mut fixture_api = false;
+     let mut worker_grant: Option<String> = None;
+ 
+@@ -235,6 +249,21 @@
+             }
+             "--interactive" | "-i" => {
+                 mode = Some(Mode::Interactive);
++            }
++            "--eager-input-tasks"=>eager=true,
++            "--human"=>config.human=true,
++            "--allow-tab"=>config.tab=true,
++            "--pace"|"--allow-page"|"--allow-field"|"--allow-click"|"--actions-per-minute"|"--scheduler"=>{
++                i+=1;
++                let v=args.get(i).ok_or_else(bad)?.clone();
++                match arg.as_str(){
++                    "--pace"=>config.pace=Some(v),
++                    "--allow-page"=>config.page=Some(v),
++                    "--allow-field"=>config.field=Some(v),
++                    "--allow-click"=>config.click=Some(v),
++                    "--actions-per-minute"=>config.limit=Some(v.parse().map_err(|_|bad())?),
++                    _=>precision=match v.as_str(){"eco"=>false,"precision"=>true,_=>return Err(bad())}
++                }
+             }
+             "--fixture-api" => fixture_api = true,
+             "--jsonl" => {
+@@ -321,7 +350,11 @@
+     if fixture_api && resolved_mode != Mode::Jsonl {
+         return Err(("MALFORMED_INPUT".into(), "Fixture API requires JSONL".into()));
+     }
++    if eager && !matches!(resolved_mode,Mode::Jsonl|Mode::Interactive|Mode::SandboxProbe){return Err(bad())}
++    let policy=config.build().map_err(|_|bad())?;
++    if (precision||policy.is_some())&&!matches!(resolved_mode,Mode::Interactive|Mode::Jsonl){return Err(bad())}
+     Ok(CliOpts {
++        policy, precision, eager,
+         mode: resolved_mode,
+         compact,
+         replay_file,
+@@ -1164,6 +1197,7 @@
+     cmd: &Value,
+     term_flag: &AtomicBool,
+ ) -> Value {
++    if matches!(cmd.get("op").and_then(Value::as_str),Some("workflow"|"resume")){return workflow::run(engine,cmd,term_flag);}
+     if cmd.get("op").and_then(Value::as_str)==Some("program") { return program::run(engine,cmd,term_flag); }
+     let is_replay = cmd
+         .get("op")
+@@ -1486,8 +1520,9 @@
+     bools_ok && nnp_ok && seccomp_ok && filters_ok && renderers > 0 && verified == Some(renderers)
+ }
+ 
+-fn run_sandbox_probe() -> ExitCode {
++fn run_sandbox_probe(eager:bool) -> ExitCode {
+     let mut engine = engine::Engine::new();
++    engine.eager=eager;
+     let result = engine.sandbox();
+     let _ = engine.execute(&json!({ "op": "exit" }));
+ 
+@@ -1542,13 +1577,17 @@
+             let code = worker::run(grant);
+             ExitCode::from((code & 0xff) as u8)
+         }
+-        Mode::SandboxProbe => run_sandbox_probe(),
++        Mode::SandboxProbe => run_sandbox_probe(opts.eager),
+         Mode::Replay | Mode::Jsonl | Mode::Interactive => {
+             let term_flag = Arc::new(AtomicBool::new(false));
+             let _ = flag::register(SIGINT, Arc::clone(&term_flag));
+             let _ = flag::register(SIGTERM, Arc::clone(&term_flag));
+ 
+             let mut engine = engine::Engine::new();
++            let mut opts=opts;
++            engine.policy=opts.policy.take();
++            engine.precision=opts.precision;
++            engine.eager=opts.eager;
+             if opts.fixture_api {
+                 engine.fixture_api = worker::FixtureServer::grant();
+                 if engine.fixture_api.is_none() { return ExitCode::FAILURE; }
+--- a/program.rs
++++ b/program.rs
+@@ -95,7 +95,7 @@
+     {
+         let offset = u32::from_le_bytes(inst[1..].try_into().unwrap());
+         let deadline = origin + u64::from(offset) * 1000;
+-        if !until(deadline, stop) {
++        if !scheduled(deadline, stop, engine.precision) {
+             return fail("SESSION_CLOSED", "Interrupted or clock unavailable", i);
+         }
+         if offset > 0 {
+@@ -202,3 +202,29 @@
+     }
+     false
+ }
++
++// Linux timer slack is per thread. Restore it before dispatch or launching Chrome.
++pub(crate) fn scheduled(deadline: u64, stop: &AtomicBool, precision: bool) -> bool {
++    if !precision || mono_ns() >= deadline {
++        return until(deadline, stop);
++    }
++    let saved = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) };
++    if saved <= 0 || unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong) } != 0 {
++        return false;
++    }
++    let ok = until(deadline, stop);
++    let restored = unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, saved as libc::c_ulong) };
++    restored == 0 && ok
++}
++
++#[test]
++fn restores_thread_slack_on_success_and_cancellation() {
++    let orig = unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) };
++    for cancelled in [false, true] {
++        assert_eq!(
++            scheduled(mono_ns() + 2_000_000, &AtomicBool::new(cancelled), true),
++            !cancelled
++        );
++        assert_eq!(unsafe { libc::prctl(libc::PR_GET_TIMERSLACK) }, orig);
++    }
++}
+--- /dev/null
++++ b/protection.rs
+@@ -0,0 +1,258 @@
++// Launcher-owned grants. JSON, workflow operands and DOM content cannot add grants.
++use serde_json::{json, Map, Value};
++use std::time::{Duration, Instant};
++use url::Url;
++
++#[derive(Default)]
++pub struct Config {
++    pub human: bool,
++    pub pace: Option<String>,
++    pub page: Option<String>,
++    pub field: Option<String>,
++    pub click: Option<String>,
++    pub limit: Option<u32>,
++    pub tab: bool,
++}
++pub fn id(s: &str) -> bool {
++    s.starts_with('#')
++        && s.len() > 1
++        && s.len() <= 96
++        && s.as_bytes()[1].is_ascii_alphabetic()
++        && s[1..]
++            .bytes()
++            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
++}
++impl Config {
++    pub fn build(self) -> Result<Option<Policy>, ()> {
++        if self.pace.is_some() && !self.human {
++            return Err(());
++        }
++        let gap = match self.pace.as_deref() {
++            Some("fast") => 50,
++            Some("balanced") => 200,
++            Some("conservative") => 600,
++            None if self.human => 200,
++            None => 0,
++            _ => return Err(()),
++        };
++        if self.page.is_none()
++            && (self.click.is_some() || self.field.is_some() || self.tab || self.limit.is_some())
++        {
++            return Err(());
++        }
++        if !self.human && self.page.is_none() {
++            return Ok(None);
++        }
++        for s in [&self.click, &self.field].into_iter().flatten() {
++            if !id(s) {
++                return Err(());
++            }
++        }
++        let limit = self.limit.unwrap_or(30);
++        if !(1..=120).contains(&limit) {
++            return Err(());
++        }
++        let page = self
++            .page
++            .map(|s| {
++                let u = Url::parse(&s).map_err(|_| ())?;
++                if !u.username().is_empty()
++                    || u.password().is_some()
++                    || u.fragment().is_some()
++                    || u.query().is_some()
++                    || !(u.scheme() == "https"
++                        || (u.scheme() == "http" && u.host_str() == Some("127.0.0.1")))
++                {
++                    return Err(());
++                }
++                Ok(u.to_string())
++            })
++            .transpose()?;
++        Ok(Some(Policy {
++            page,
++            field: self.field,
++            click: self.click,
++            tab: self.tab,
++            gap,
++            limit,
++            actions: Vec::new(),
++            failures: 0,
++            halted: false,
++            spent: false,
++            delay_us: 0,
++            sequence: 0,
++            last: None,
++        }))
++    }
++}
++pub struct Policy {
++    pub page: Option<String>,
++    field: Option<String>,
++    click: Option<String>,
++    tab: bool,
++    gap: u64,
++    limit: u32,
++    actions: Vec<Instant>,
++    failures: u32,
++    halted: bool,
++    spent: bool,
++    pub delay_us: u64,
++    sequence: u64,
++    last: Option<Instant>,
++}
++impl Policy {
++    pub fn permits(&self, op: &str, target: Option<&str>) -> bool {
++        match op {
++            "click" => self.click.is_some() && target == self.click.as_deref(),
++            "fill" => self.field.is_some() && target == self.field.as_deref(),
++            "press" => self.tab && target.is_none(),
++            _ => false,
++        }
++    }
++    pub fn begin(&mut self, op: &str, obj: &Map<String, Value>) -> Result<(), &'static str> {
++        self.delay_us = 0;
++        if self.halted {
++            return Err("HANDOFF_REQUIRED");
++        }
++        if op == "fill" && !obj.get("value").is_some_and(Value::is_string) {
++            return Err("ACCESS_DENIED");
++        }
++        if op == "navigate" {
++            let url = obj
++                .get("url")
++                .and_then(Value::as_str)
++                .and_then(|s| Url::parse(s).ok())
++                .ok_or("ACCESS_DENIED")?;
++            if url.query().is_some()
++                || url.fragment().is_some()
++                || !url.username().is_empty()
++                || url.password().is_some()
++                || !(url.scheme() == "https"
++                    || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1")))
++            {
++                return Err("ACCESS_DENIED");
++            }
++            if self.page.as_ref().is_some_and(|p| p != url.as_str()) {
++                return Err("ACCESS_DENIED");
++            }
++            if self.page.is_none() {
++                self.page = Some(url.to_string())
++            }
++        } else {
++            if !self.permits(op, obj.get("target").and_then(Value::as_str))
++                || obj.contains_key("selector")
++                || obj.contains_key("ref")
++                || (op == "press"
++                    && (obj.contains_key("target")
++                        || obj.get("key").and_then(Value::as_str) != Some("Tab")))
++            {
++                return Err("ACCESS_DENIED");
++            }
++            if op == "click" && self.spent {
++                return Err("DUPLICATE_BLOCKED");
++            }
++        }
++        let now = Instant::now();
++        self.actions
++            .retain(|t| now.duration_since(*t) < Duration::from_secs(60));
++        if self.actions.len() >= self.limit as usize {
++            return Err("BUDGET_EXHAUSTED");
++        }
++        if let Some(last) = self.last {
++            let gap = self.gap.max(match self.failures {
++                0 => 0,
++                1 => 500,
++                _ => 2000,
++            });
++            let wait = Duration::from_millis(gap).saturating_sub(last.elapsed());
++            if !wait.is_zero() {
++                if wait.as_millis()
++                    >= obj.get("timeoutMs").and_then(Value::as_u64).unwrap_or(5000) as u128
++                {
++                    return Err("TIMEOUT");
++                }
++                let t = Instant::now();
++                std::thread::sleep(wait);
++                self.delay_us = t.elapsed().as_micros() as u64;
++            }
++        }
++        if op == "click" {
++            self.spent = true
++        }
++        self.sequence += 1;
++        self.actions.push(Instant::now());
++        Ok(())
++    }
++    pub fn finish(&mut self, ok: bool, handoff: bool) {
++        self.last = Some(Instant::now());
++        self.failures = if ok { 0 } else { self.failures + 1 };
++        self.halted |= handoff || self.failures >= 3;
++    }
++    pub fn report(&self) -> Value {
++        json!({"sequence":self.sequence,"pacingUs":self.delay_us,"failures":self.failures,"handoff":self.halted,"clickConsumed":self.spent})
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn policy_rejects_ambiguous_authority() {
++        for page in [
++            "http://example.org/",
++            "https://user@example.org/",
++            "https://example.org/?private",
++        ] {
++            assert!(Config {
++                page: Some(page.into()),
++                ..Default::default()
++            }
++            .build()
++            .is_err());
++        }
++        assert!(Config {
++            click: Some("#charge".into()),
++            ..Default::default()
++        }
++        .build()
++        .is_err());
++        assert!(!id("#a, #b"));
++        assert!(!id("#a:focus"));
++    }
++
++    #[test]
++    fn failed_attempt_consumes_grant_and_opens_breaker() {
++        let mut policy = Config {
++            page: Some("https://example.org/".into()),
++            click: Some("#submit".into()),
++            ..Default::default()
++        }
++        .build()
++        .unwrap()
++        .unwrap();
++        let args = json!({"target":"#submit"});
++        let cmd = args.as_object().unwrap();
++        policy.begin("click", cmd).unwrap();
++        policy.finish(false, false);
++        assert_eq!(policy.begin("click", cmd), Err("DUPLICATE_BLOCKED"));
++        policy.finish(false, false);
++        policy.finish(false, false);
++        assert_eq!(policy.begin("click", cmd), Err("HANDOFF_REQUIRED"));
++    }
++    #[test]
++    fn pacing_is_explicit() {
++        for (pace, ms) in [("fast", 50), ("balanced", 200), ("conservative", 600)] {
++            let policy = Config {
++                human: true,
++                pace: Some(pace.to_string()),
++                ..Default::default()
++            }
++            .build()
++            .unwrap()
++            .unwrap();
++            assert_eq!(policy.gap, ms);
++        }
++        assert!(Config::default().build().unwrap().is_none());
++    }
++}
+--- a/worker.rs
++++ b/worker.rs
+@@ -646,13 +646,17 @@
+ }
+ 
+ pub(crate) struct FixtureServer {
++    capability:Option<Arc<String>>,
+     port: u16,
+     stop: Arc<AtomicBool>,
+     handle: Option<JoinHandle<()>>,
+ }
+ 
+ impl FixtureServer {
+-    fn start() -> Result<Self, WorkerError> {
++    fn start() -> Result<Self, WorkerError> { Self::bind(None) }
++
++    fn bind(capability:Option<Arc<String>>) -> Result<Self, WorkerError> {
++        let auth=capability.clone();
+         let listener = TcpListener::bind("127.0.0.1:0")
+             .map_err(|_| WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
+         let port = listener
+@@ -670,12 +674,13 @@
+                 if let Ok(mut sock) = stream {
+                     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                     let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+-                    handle_fixture_connection(&mut sock);
++                    handle_fixture_connection(&mut sock,auth.as_deref());
+                 }
+             }
+         });
+ 
+         Ok(Self {
++            capability,
+             port,
+             stop,
+             handle: Some(handle),
+@@ -697,7 +702,7 @@
+     }
+ }
+ 
+-fn handle_fixture_connection(sock: &mut TcpStream) {
++fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&String>) {
+     let mut req_buf = [0u8; 4096];
+     let mut total = 0usize;
+     while total < req_buf.len() {
+@@ -713,6 +718,9 @@
+         }
+     }
+ 
++    if let Some(expected)=auth{
++        if &req_buf[..total]!=expected.as_bytes(){return}
++    }
+     let req_line = std::str::from_utf8(&req_buf[..total])
+         .unwrap_or("")
+         .lines()
+@@ -1388,14 +1396,22 @@
+ 
+ // Only the launcher can grant this contract. No URL, headers, redirects or credentials.
+ impl FixtureServer {
+-    pub(crate) fn grant() -> Option<Self> { Self::start().ok() }
++    pub(crate) fn grant() -> Option<Self> {
++        // Session-local capability for the fixture only. No caller credential material.
++        let mut key=[0u8;32];
++        std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
++        let token:String=key.iter().map(|b|format!("{b:02x}")).collect();
++        let req=format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
++        Self::bind(Some(Arc::new(req))).ok()
++    }
+ 
+     pub(crate) fn health(&self) -> std::io::Result<bool> {
+         let timeout = Duration::from_millis(500);
+         let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), timeout)?;
+         sock.set_read_timeout(Some(timeout))?;
+         sock.set_write_timeout(Some(timeout))?;
+-        sock.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
++        let Some(req)=&self.capability else{return Ok(false)};
++        sock.write_all(req.as_bytes())?;
+         let mut bytes = Vec::new();
+         sock.take(1024).read_to_end(&mut bytes)?;
+         Ok(bytes == b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}")
+--- /dev/null
++++ b/workflow.rs
+@@ -0,0 +1,260 @@
++// Bounded bytecode with forward branches. Only a failed text assertion can branch.
++// Unroll loops before executing anything. Never automatically retry input.
++use crate::{engine::Engine, make_error_response, program, protection};
++use serde::Deserialize;
++use serde_json::{json, Value};
++use std::sync::atomic::{AtomicBool, Ordering};
++
++#[derive(Deserialize)]
++#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
++enum Step {
++    Fill {
++        target: String,
++        value: String,
++    },
++    Click {
++        target: String,
++    },
++    Tab {},
++    Observe {},
++    At {
++        us: u64,
++    },
++    Wait {
++        target: String,
++        text: String,
++        ms: u64,
++    },
++    Assert {
++        target: String,
++        equals: String,
++    },
++    When {
++        target: String,
++        equals: String,
++        then: Vec<Step>,
++        #[serde(default)]
++        otherwise: Vec<Step>,
++    },
++    Repeat {
++        count: u8,
++        steps: Vec<Step>,
++    },
++    Health {},
++    Checkpoint {},
++}
++pub struct Checkpoint {
++    code: Vec<Instr>,
++    pc: usize,
++    start: u64,
++}
++enum Instr {
++    Pause,
++    Run(Value),
++    Branch(Value, usize),
++    Jump(usize),
++    At(u64),
++}
++fn compile(steps: &[Step], out: &mut Vec<Instr>, depth: u8, engine: &Engine) -> Option<()> {
++    if depth > 6 {
++        return None;
++    }
++    for step in steps {
++        if out.len() >= 128 {
++            return None;
++        }
++        let allowed = |op, target| {
++            engine
++                .policy
++                .as_ref()
++                .is_some_and(|p| p.permits(op, target))
++        };
++        let cmd = match step {
++            Step::Fill { target, value }
++                if allowed("fill", Some(target.as_str())) && value.len() <= 4096 =>
++            {
++                json!({"op":"fill","target":target,"value":value,"browse":true})
++            }
++            Step::Click { target } if allowed("click", Some(target.as_str())) => {
++                json!({"op":"click","target":target})
++            }
++            Step::Tab {} if allowed("press", None) => json!({"op":"press","key":"Tab"}),
++            Step::Checkpoint {} if depth == 0 => {
++                out.push(Instr::Pause);
++                continue;
++            }
++            Step::Health {} if engine.fixture_api.is_some() => {
++                json!({"op":"api","contract":"fixture.health"})
++            }
++            Step::Observe {} => json!({"op":"observe"}),
++            Step::Wait { target, text, ms }
++                if protection::id(target) && !text.is_empty() && (10..=5000).contains(ms) =>
++            {
++                json!({"op":"wait","event":"text","target":target,"text":text,"timeoutMs":ms})
++            }
++            Step::Assert { target, equals } if protection::id(target) => {
++                json!({"op":"assert","target":target,"equals":equals})
++            }
++            Step::At { us } if *us <= 5_000_000 => {
++                out.push(Instr::At(*us));
++                continue;
++            }
++            Step::Repeat { count, steps } if (1..=16).contains(count) && !steps.is_empty() => {
++                for _ in 0..*count {
++                    compile(steps, out, depth + 1, engine)?
++                }
++                continue;
++            }
++            Step::When {
++                target,
++                equals,
++                then,
++                otherwise,
++            } if protection::id(target) => {
++                let pos = out.len();
++                out.push(Instr::Jump(0));
++                compile(then, out, depth + 1, engine)?;
++                let end = out.len();
++                out.push(Instr::Jump(0));
++                out[pos] = Instr::Branch(
++                    json!({"op":"assert","target":target,"equals":equals}),
++                    end + 1,
++                );
++                compile(otherwise, out, depth + 1, engine)?;
++                out[end] = Instr::Jump(out.len());
++                continue;
++            }
++            _ => return None,
++        };
++        out.push(Instr::Run(cmd));
++    }
++    (out.len() <= 128).then_some(())
++}
++
++pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
++    let fail = |code, pc| {
++        make_error_response(
++            cmd.get("id").cloned(),
++            Some("workflow"),
++            code,
++            "Workflow stopped",
++            Some(json!({"pc":pc,"modelCalls":0,"retrySafe":false})),
++        )
++    };
++    let (mut code, mut pc, start) = if cmd["op"] == "resume" {
++        if !cmd
++            .as_object()
++            .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "id" | "op")))
++        {
++            return fail("INVALID_WORKFLOW", 0);
++        }
++        let Some(saved) = engine.paused.take() else {
++            return fail("NO_CHECKPOINT", 0);
++        };
++        (saved.code, saved.pc, saved.start)
++    } else {
++        let mut code = Vec::new();
++        let valid = cmd.as_object().is_some_and(|obj| {
++            obj.keys()
++                .all(|k| matches!(k.as_str(), "id" | "op" | "steps"))
++        }) && serde_json::from_value::<Vec<Step>>(cmd["steps"].clone())
++            .ok()
++            .and_then(|steps| compile(&steps, &mut code, 0, engine))
++            .is_some();
++        if !valid || code.is_empty() {
++            return fail("INVALID_WORKFLOW", 0);
++        }
++        for (i, inst) in code.iter().enumerate() {
++            // Resume only a verification suffix. Never save or replay an input.
++            if matches!(inst, Instr::Pause)
++                && (i + 1 == code.len()
++                    || code[i + 1..].iter().any(|v| match v {
++                        Instr::Run(cmd) => {
++                            !matches!(cmd["op"].as_str(), Some("observe" | "wait" | "assert"))
++                        }
++                        Instr::Pause => true,
++                        _ => false,
++                    }))
++            {
++                return fail("INVALID_WORKFLOW", 0);
++            }
++        }
++        engine.paused = None;
++        (code, 0, program::mono_ns())
++    };
++    let mut log = Vec::new();
++    let mut pacing = 0;
++    while pc < code.len() {
++        let elapsed = (program::mono_ns() - start) / 1000;
++        if elapsed >= 9_990_000 || stop.load(Ordering::Relaxed) {
++            return fail("INTERRUPTED", pc);
++        }
++        let mut args = match &code[pc] {
++            Instr::Pause => {
++                for item in &mut code[..=pc] {
++                    *item = Instr::Jump(0)
++                }
++                engine.paused = Some(Checkpoint {
++                    code,
++                    pc: pc + 1,
++                    start,
++                });
++                return json!({"id":cmd["id"],"op":"workflow","ok":true,"modelCalls":0,
++                    "result":{"paused":true,"next":pc+1,"pacingUs":pacing,"timeline":log}});
++            }
++            Instr::At(offset) => {
++                if !program::scheduled(start + offset * 1000, stop, engine.precision) {
++                    return fail("INTERRUPTED", pc);
++                }
++                pc += 1;
++                continue;
++            }
++            Instr::Jump(dest) => {
++                pc = *dest;
++                continue;
++            }
++            Instr::Branch(cmd, _) | Instr::Run(cmd) => cmd.clone(),
++        };
++        if args["op"] != "api" {
++            args["timeoutMs"] = json!(args["timeoutMs"]
++                .as_u64()
++                .unwrap_or(5000)
++                .min(10000 - elapsed / 1000));
++        }
++        let r = engine.execute(&args);
++        let ok = r["ok"] == true;
++        let delay = if matches!(args["op"].as_str(), Some("click" | "fill" | "press")) {
++            r["policy"]["pacingUs"].as_u64().unwrap_or(0)
++        } else {
++            0
++        };
++        pacing += delay;
++        log.push(json!([
++            pc,
++            elapsed,
++            (program::mono_ns() - start) / 1000,
++            delay,
++            ok
++        ]));
++        if !ok {
++            if let Instr::Branch(_, dest) = &code[pc] {
++                if r["error"]["code"] == "ASSERTION_FAILED" {
++                    pc = *dest;
++                    continue;
++                }
++            }
++            let reason = match r["error"]["code"].as_str() {
++                Some("HANDOFF_REQUIRED") => "HANDOFF_REQUIRED",
++                Some("BUDGET_EXHAUSTED") => "BUDGET_EXHAUSTED",
++                Some("DUPLICATE_BLOCKED") => "DUPLICATE_BLOCKED",
++                _ => "WORKFLOW_FAILED",
++            };
++            return fail(reason, pc);
++        }
++        pc += 1;
++    }
++    if program::mono_ns() - start > 10_000_000_000 {
++        return fail("TIMEOUT", pc);
++    }
++    json!({"id":cmd["id"],"op":"workflow","ok":true,"modelCalls":0,"result":{"executed":log.len(),"pacingUs":pacing,"timeline":log}})
++}

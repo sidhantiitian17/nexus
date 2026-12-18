@@ -1,0 +1,580 @@
+--- a/browse-fill.js
++++ b/browse-fill.js
+@@ -5,7 +5,28 @@
+   if (!node.matches('textarea,input:is([type=text i],[type=search i],[type=url i],[type=tel i],[type=email i],:not([type]))')
+       || h.isSecret(node) || node.matches('[autocomplete*="password" i],[autocomplete*="one-time-code" i]')) return denied;
+   if (await h.checkStates(node,["visible","enabled","editable"])!=="ok") return denied;
+-  await h.scrollIntoView(node);
++  // Only accept a single box strictly inside an unclipped top-level viewport.
++  // Anything complex goes through Browse's asynchronous viewportRatio.
++  const simpleViewport = () => {
++    if (window !== top || document.visibilityState !== "visible" ||
++        node.getRootNode() !== document || node.getClientRects().length !== 1 ||
++        !window.visualViewport || visualViewport.scale !== 1 ||
++        visualViewport.offsetLeft || visualViewport.offsetTop) return false;
++    const r=node.getBoundingClientRect();
++    if (!(r.width>0 && r.height>0 && r.left>=1 && r.top>=1 &&
++          r.right<Math.min(document.documentElement.clientWidth,visualViewport.width)-1 &&
++          r.bottom<Math.min(document.documentElement.clientHeight,visualViewport.height)-1)) return false;
++    for(let el=node;el;el=el.parentElement) {
++      const s=getComputedStyle(el);
++      if (el.shadowRoot || el.getAnimations().length || s.transform!=="none" ||
++          s.translate!=="none" || s.rotate!=="none" || s.scale!=="none" ||
++          s.clipPath!=="none" || s.clip!=="auto" || s.maskImage!=="none" ||
++          s.contain!=="none" || s.contentVisibility!=="visible" ||
++          (el!==node && (s.overflowX!=="visible" || s.overflowY!=="visible"))) return false;
++    }
++    return true;
++  };
++  if (!simpleViewport()) await h.scrollIntoView(node);
+   const point=h.clickPoint(node);
+   if (!point?.inViewport || h.hitTest(node,point.x,point.y)!=="done") return denied;
+   if (await h.checkStates(node,["visible","enabled","editable"])!=="ok" || h.isSecret(node)) return denied;
+--- a/cdp.rs
++++ b/cdp.rs
+@@ -471,6 +471,8 @@
+             return Err("CDP_CLOSED".to_string());
+         }
+ 
++        #[cfg(test)]
++        let _span=crate::engine::timeline::command(method,&params);
+         let id = self.next_id;
+         self.next_id = self.next_id.wrapping_add(1);
+ 
+@@ -487,10 +489,14 @@
+         frame.push(0);
+ 
+         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
++        #[cfg(test)]
++        if method == "Runtime.callFunctionOn" {
++            crate::engine::timeline::dispatch();
++        }
+         self.write_all_deadline(&frame, deadline)?;
+ 
+         loop {
+-            let msg = self.read_frame_deadline(deadline)?;
++            let mut msg = self.read_frame_deadline(deadline)?;
+             if let Some(msg_id) = msg.get("id").and_then(|v| v.as_u64()) {
+                 if msg_id == id {
+                     if let Some(err) = msg.get("error") {
+@@ -499,8 +505,8 @@
+                         }
+                     }
+                     return Ok(msg
+-                        .get("result")
+-                        .cloned()
++                        .get_mut("result")
++                        .map(Value::take)
+                         .unwrap_or_else(|| Value::Object(Map::new())));
+                 }
+                 continue;
+@@ -578,16 +584,19 @@
+             .ok_or_else(|| "CDP_CLOSED".to_string())?;
+ 
+         let mut tmp = [0u8; 8192];
++        let mut scanned = 0;
+         loop {
+-            if let Some(pos) = self.read_buf.iter().position(|&b| b == 0) {
+-                let frame = self.read_buf[..pos].to_vec();
++            if let Some(offset) = self.read_buf[scanned..].iter().position(|&b| b == 0) {
++                let pos = scanned + offset;
++                let parsed = serde_json::from_slice(&self.read_buf[..pos]);
+                 self.read_buf.drain(..=pos);
+-                if frame.is_empty() {
++                if pos == 0 {
++                    scanned = 0;
+                     continue;
+                 }
+-                return serde_json::from_slice(&frame)
+-                    .map_err(|_| "CDP_PROTOCOL_ERROR".to_string());
+-            }
++                return parsed.map_err(|_| "CDP_PROTOCOL_ERROR".to_string());
++            }
++            scanned = self.read_buf.len();
+ 
+             let timeout = poll_timeout_ms(deadline)?;
+             let mut pfd = libc::pollfd {
+@@ -643,6 +652,11 @@
+ }
+ 
+ fn sanitize_incoming_event(msg: Value) -> Option<Value> {
++    #[cfg(test)]
++    if msg["method"]=="Tracing.dataCollected" {
++        crate::engine::timeline::events(&msg["params"]["value"]);
++        return None;
++    }
+     let method = msg.get("method").and_then(Value::as_str)?;
+     if method.starts_with("Network.") {
+         if method != "Network.responseReceived" {
+--- a/engine.rs
++++ b/engine.rs
+@@ -44,7 +44,9 @@
+     '[contenteditable="true"]',
+     '[tabindex]'
+   ].join(',');
+-  const nodes = Array.from(document.querySelectorAll(selector));
++  const root = opts?.root || document;
++  const nodes = Array.from(root.querySelectorAll(selector));
++  if (root.nodeType===1 && root.matches(selector)) nodes.unshift(root);
+   const visible = [];
+   for (let i = 0; i < nodes.length; i++) {
+     if (visible.length >= maxItems + 1) break;
+@@ -112,9 +114,7 @@
+ 
+ const JS_RESOLVE_TARGET_LIST: &str = r#"function(spec) {
+   if (!spec || typeof spec !== 'object') return [];
+-  if (spec.kind === 'selector') {
+-    return Array.from(document.querySelectorAll(String(spec.selector || '')));
+-  }
++
+   if (spec.kind === 'text') {
+     const needle = String(spec.text || '');
+     if (!needle) return [];
+@@ -546,6 +546,7 @@
+ }
+ 
+ pub struct Engine {
++    pub(crate) fixture_api: Option<crate::worker::FixtureServer>,
+     snapshot: crate::ir::Snapshot,
+     chrome: Option<Chrome>,
+     closed: bool,
+@@ -554,6 +555,7 @@
+     ref_map: HashMap<String, RefEntry>,
+     has_ref_group: bool,
+     isolated_context_id: Option<i64>,
++    observer_ready: bool,
+     helpers_ready: bool,
+     form_ready: bool,
+     cold_start_ms: Option<f64>,
+@@ -566,11 +568,13 @@
+             chrome: None,
+             closed: false,
+             epoch: 0,
++            fixture_api: None,
+             snapshot: Default::default(),
+             last_ref_num: 0,
+             ref_map: HashMap::new(),
+             has_ref_group: false,
+             isolated_context_id: None,
++            observer_ready: false,
+             helpers_ready: false,
+             form_ready: false,
+             cold_start_ms: None,
+@@ -807,6 +811,7 @@
+             .as_object()
+             .ok_or_else(|| EngineError::new("MALFORMED_INPUT", "Command must be a JSON object"))?;
+ 
++        #[cfg(test)] let validation=timeline::span("validate");
+         let raw_op = obj
+             .get("op")
+             .and_then(Value::as_str)
+@@ -837,6 +842,16 @@
+             ));
+         }
+ 
++        let route = match canonical_op {
++            "api" => "api",
++            "discover" | "observe" | "extract" | "assert" | "wait" => "semantic",
++            "click" | "press" | "fill" | "navigate" => "browser",
++            _ => "control",
++        };
++        if obj.get("path").is_some_and(|p| p != route) {
++            return Err(EngineError::new("MALFORMED_INPUT","Operation path mismatch"));
++        }
++        #[cfg(test)] drop(validation);
+         match canonical_op {
+             "ping" => Ok(OpSuccess {
+                 data: json!({
+@@ -861,6 +876,18 @@
+                     confirm_ms: 0.0,
+                 })
+             }
++            "observe" => self.observe(obj,timeout_ms),
++            "api" => {
++                if obj.get("contract").and_then(Value::as_str) != Some("fixture.health") || obj.keys().any(|k| !matches!(k.as_str(),"id"|"op"|"path"|"contract")) {
++                    return Err(EngineError::new("MALFORMED_INPUT","Invalid API contract"));
++                }
++                let grant = self.fixture_api.as_ref().ok_or_else(|| EngineError::new("ACCESS_DENIED","API grant required"))?;
++                let start = Instant::now();
++                if !grant.health().unwrap_or(false) {
++                    return Err(EngineError::new("API_ERROR","Health check failed"));
++                }
++                Ok(OpSuccess { data:json!({"healthy":true}),dispatch_ms:elapsed_ms(start),confirm_ms:0.0 })
++            }
+             "reset" => self.op_reset(timeout_ms),
+             "navigate" => self.op_navigate(obj, timeout_ms),
+             "discover" => self.op_discover(obj, timeout_ms),
+@@ -991,6 +1018,7 @@
+             .and_then(Value::as_i64)
+             .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Missing executionContextId"))?;
+ 
++        self.observer_ready = false;
+         self.helpers_ready = false;
+         self.form_ready = false;
+         self.isolated_context_id = Some(ctx_id);
+@@ -1267,7 +1295,7 @@
+     }
+ 
+     // Return the sole node directly. No cached selector result can outlive a mutation.
+-    fn browse_selector(&mut self, selector: &str, timeout: u64) -> Result<ResolvedTarget, EngineError> {
++    fn unique_selector(&mut self, selector: &str, timeout: u64) -> Result<ResolvedTarget, EngineError> {
+         let reply = self.call_in_world(crate::browse::UNIQUE, vec![json!(selector)],
+             false, false, Some(TMP_OBJECT_GROUP), timeout)?;
+         let value = &reply["result"];
+@@ -1280,6 +1308,33 @@
+         let id = value["objectId"].as_str().filter(|_| value["subtype"]=="node")
+             .ok_or_else(|| EngineError::new("INTERNAL_ERROR","Expected node handle"))?;
+         Ok(ResolvedTarget {object_id: id.to_owned(), owned:true})
++    }
++
++    fn observe(&mut self,obj:&Map<String,Value>,timeout:u64)->Result<OpSuccess,EngineError>{
++        if obj.keys().any(|k| !matches!(k.as_str(),"op"|"id"|"path"|"since"|"force"|"timeoutMs"))
++            || obj.get("force").is_some_and(|v| !v.is_boolean())
++            || obj.get("since").is_some_and(|v| !v.as_str().is_some_and(|s| s.len()<=64)) {
++            return Err(EngineError::new("MALFORMED_INPUT","Invalid observation"));
++        }
++        static SCRIPT:std::sync::OnceLock<String>=std::sync::OnceLock::new();
++        let script=SCRIPT.get_or_init(||include_str!("observe.js").replace("__COLLECT__",JS_DISCOVER_ELEMENTS));
++        self.ensure_ready(timeout)?;
++        let start=Instant::now();
++        self.ensure_isolated_world(timeout)?;
++        let args=vec![obj.get("since").cloned().unwrap_or(Value::Null),
++            json!(obj.get("force").and_then(Value::as_bool).unwrap_or(false))];
++        let mut res = if self.observer_ready {
++            self.call_in_world("function(s,f){return globalThis.__nxObserve?.(s,f)}",args.clone(),true,false,None,timeout)?
++        } else {Value::Null};
++        if !self.observer_ready {
++            res=self.call_in_world(script,args,true,false,None,timeout)?;
++        }
++        if !res["result"]["value"].is_object() {
++            self.observer_ready=false;
++            return Err(EngineError::new("INTERNAL_ERROR","Observation unavailable"));
++        }
++        self.observer_ready=true;
++        Ok(OpSuccess{data:res["result"]["value"].take(),dispatch_ms:elapsed_ms(start),confirm_ms:0.0})
+     }
+ 
+     fn op_discover(
+@@ -1476,6 +1531,7 @@
+         target: &TargetSpec,
+         timeout_ms: u64,
+     ) -> Result<ResolvedTarget, EngineError> {
++        #[cfg(test)] let _span=timeline::span("resolve");
+         match target {
+             TargetSpec::Ref(ref_id) => {
+                 let entry = match self.ref_map.get(ref_id) {
+@@ -1545,7 +1601,7 @@
+                 })
+             }
+             TargetSpec::Selector(sel) => {
+-                self.resolve_query_target(json!({ "kind": "selector", "selector": sel }), timeout_ms)
++                self.unique_selector(sel, timeout_ms)
+             }
+             TargetSpec::Text(txt) => {
+                 self.resolve_query_target(json!({ "kind": "text", "text": txt }), timeout_ms)
+@@ -1745,10 +1801,7 @@
+         let browse=browse_requested(obj)?;
+         self.ensure_ready(timeout_ms)?;
+         if browse {self.browse_ready(true,timeout_ms)?;}
+-        let resolved = match &target {
+-            TargetSpec::Selector(selector) if browse => self.browse_selector(selector,timeout_ms)?,
+-            _ => self.resolve_target(&target,timeout_ms)?,
+-        };
++        let resolved = self.resolve_target(&target,timeout_ms)?;
+ 
+         // The lookup may itself have observed a document replacement.
+         if browse && !self.form_ready {
+@@ -2455,7 +2508,7 @@
+         op,
+         "ping"
+             | "navigate"
+-            | "discover"
++            | "observe" | "api" | "discover"
+             | "click"
+             | "fill"
+             | "press"
+@@ -3092,3 +3145,7 @@
+         _=>Err(EngineError::new("MALFORMED_INPUT","browse must be boolean"))
+     }
+ }
++
++#[cfg(test)]
++#[path="../../bench/timeline.rs"]
++pub(crate) mod timeline;
+--- a/main.rs
++++ b/main.rs
+@@ -37,6 +37,7 @@
+     replay_file: Option<String>,
+     params: Map<String, Value>,
+     worker_grant: Option<String>,
++    fixture_api: bool,
+ }
+ 
+ fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+@@ -181,6 +182,7 @@
+ 
+ Options:
+   --interactive, -i        Force interactive line prompt mode
++  --fixture-api            Grant only the bundled JSONL health check
+   --jsonl                  Force JSONL streaming mode
+   --compact                Emit token-saving compact JSON output (JSONL and replay)
+   --params <json>          JSON object of replay parameters
+@@ -221,6 +223,7 @@
+     let mut compact = false;
+     let mut replay_file: Option<String> = None;
+     let mut params = Map::new();
++    let mut fixture_api = false;
+     let mut worker_grant: Option<String> = None;
+ 
+     let mut i = 0;
+@@ -233,6 +236,7 @@
+             "--interactive" | "-i" => {
+                 mode = Some(Mode::Interactive);
+             }
++            "--fixture-api" => fixture_api = true,
+             "--jsonl" => {
+                 mode = Some(Mode::Jsonl);
+             }
+@@ -314,12 +318,16 @@
+         ));
+     }
+ 
++    if fixture_api && resolved_mode != Mode::Jsonl {
++        return Err(("MALFORMED_INPUT".into(), "Fixture API requires JSONL".into()));
++    }
+     Ok(CliOpts {
+         mode: resolved_mode,
+         compact,
+         replay_file,
+         params,
+         worker_grant,
++        fixture_api,
+     })
+ }
+ 
+@@ -1163,6 +1171,10 @@
+         .map(|s| s.trim().eq_ignore_ascii_case("replay"))
+         .unwrap_or(false);
+ 
++    if is_replay && cmd.get("path").is_some_and(|p| p != "control") {
++        return make_error_response(cmd.get("id").cloned(), Some("replay"),
++            "MALFORMED_INPUT", "Operation path mismatch", None);
++    }
+     if is_replay {
+         let id = cmd.get("id").cloned();
+         let Some(steps) = cmd.get("steps").and_then(|v| v.as_array()) else {
+@@ -1537,6 +1549,10 @@
+             let _ = flag::register(SIGTERM, Arc::clone(&term_flag));
+ 
+             let mut engine = engine::Engine::new();
++            if opts.fixture_api {
++                engine.fixture_api = worker::FixtureServer::grant();
++                if engine.fixture_api.is_none() { return ExitCode::FAILURE; }
++            }
+             match opts.mode {
+                 Mode::Replay => run_replay_mode(&mut engine, &opts, &term_flag),
+                 Mode::Jsonl => run_stream_mode(&mut engine, false, opts.compact, &term_flag),
+--- /dev/null
++++ b/observe.js
+@@ -0,0 +1,61 @@
++// Top-document light DOM only. No handles, names, text, field values or URLs.
++function(since, force) {
++  if (!globalThis.__nxObserve) {
++    const collect = (__COLLECT__);
++    const nonce = Array.from(crypto.getRandomValues(new Uint32Array(4)), n=>n.toString(16).padStart(8,'0')).join('');
++    let generation=0, candidates, previous, full=true, invalid=true;
++    const dirty=new Set();
++    const mark = records => {
++      for (const r of records) {
++        invalid=true;
++        if (r.type==='childList' || ['role','tabindex','href','type','contenteditable'].includes(r.attributeName)) {
++          if (dirty.size>=64 || r.target===document) full=true;
++          else dirty.add(r.target);
++        }
++      }
++    };
++    const observer=new MutationObserver(mark);
++    observer.observe(document,{subtree:true,childList:true,attributes:true,characterData:true});
++    for (const ev of ['input','change','reset','load','pageshow','focusin','focusout','resize','scroll'])
++      addEventListener(ev,()=>{invalid=true},true);
++    globalThis.__nxObserve=(since,force)=>{
++      mark(observer.takeRecords());
++      if (force || full || (dirty.size && candidates.length>256)) {
++        candidates=collect({showHidden:true,maxItems:256});
++        full=false;
++      } else if (dirty.size) {
++        const roots=[...dirty].filter(r=>r.getRootNode()===document);
++        const next=new Set(candidates.filter(el=>el.getRootNode()===document && !roots.some(r=>r.contains(el))));
++        for (const root of roots) {
++          for (const el of collect({root,showHidden:true,maxItems:256})) next.add(el);
++          if(next.size>256) break;
++        }
++        candidates=next.size>256 ? collect({showHidden:true,maxItems:256}) :
++          [...next].sort((a,b)=>a===b?0:a.compareDocumentPosition(b)&4?-1:1);
++      }
++      // Property writes and stylesheet edits need not generate mutation records.
++      const rows=[];
++      for (const el of candidates.slice(0,256)) {
++        const css=getComputedStyle(el), r=el.getBoundingClientRect();
++        const role=el.getAttribute('role');
++        rows.push([
++          ['A','INPUT','BUTTON','SELECT','TEXTAREA'].indexOf(el.tagName),
++          ['button','link','textbox','checkbox','radio'].indexOf(role),
++          Number(css.display!=='none' && css.visibility==='visible' && !!(r.width||r.height)),
++          Number(el.matches(':disabled,[aria-disabled="true"]')),
++          Number(el.matches(':checked,[aria-checked="true"]')),
++          Number(el.matches('[readonly],[aria-readonly="true"]')),
++          Number(!!el.closest('[aria-hidden="true"],[inert]')),
++          Number(document.activeElement===el)
++        ]);
++      }
++      const signature=JSON.stringify(rows);
++      if (invalid || signature!==previous || dirty.size) generation++;
++      dirty.clear(); invalid=false; previous=signature;
++      const revision=nonce+'-'+generation;
++      if (!force && since===revision) return {revision,unchanged:true};
++      return {revision,unchanged:false,rows,truncated:candidates.length>256};
++    };
++  }
++  return globalThis.__nxObserve(since,force);
++}
+--- a/program.rs
++++ b/program.rs
+@@ -4,7 +4,7 @@
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::{Duration, Instant};
+ 
+-const OPS: [&str; 5] = ["ping", "discover", "wait", "extract", "assert"];
++const OPS: [&str; 6] = ["ping", "discover", "wait", "extract", "assert", "observe"];
+ struct Program {
+     code: Vec<u8>,
+     operands: Vec<Value>,
+@@ -43,6 +43,7 @@
+             // Keep this observation-only interface narrower than the normal CLI.
+             let allowed: &[&str] = match OPS[opcode] {
+                 "ping" => &[],
++                "observe" => &["since", "force"],
+                 "discover" => &["delta", "limit"],
+                 "wait" => &["event", "target", "text", "state"],
+                 "extract" => &["target", "maxBytes"],
+@@ -82,6 +83,7 @@
+         return fail("MALFORMED_INPUT", "Invalid observation program", 0);
+     };
+     let start = Instant::now();
++    let origin = mono_ns();
+     let mut last = Value::Null;
+     let mut late = 0;
+     let n = program.operands.len();
+@@ -92,22 +94,12 @@
+         .enumerate()
+     {
+         let offset = u32::from_le_bytes(inst[1..].try_into().unwrap());
+-        let deadline = start + Duration::from_micros(offset as u64);
+-        loop {
+-            if stop.load(Ordering::Relaxed) {
+-                return fail("SESSION_CLOSED", "Interrupted", i);
+-            }
+-            if start.elapsed() >= Duration::from_secs(10) {
+-                return fail("TIMEOUT", "Program deadline exceeded", i);
+-            }
+-            let left = deadline.saturating_duration_since(Instant::now());
+-            if left.is_zero() {
+-                break;
+-            }
+-            std::thread::sleep(left.min(Duration::from_millis(10)));
++        let deadline = origin + u64::from(offset) * 1000;
++        if !until(deadline, stop) {
++            return fail("SESSION_CLOSED", "Interrupted or clock unavailable", i);
+         }
+         if offset > 0 {
+-            late = late.max(deadline.elapsed().as_micros());
++            late = late.max(u128::from((mono_ns() - deadline) / 1000));
+         }
+         args["op"] = json!(OPS[inst[0] as usize]);
+         let remaining = 10000 - start.elapsed().as_millis().min(10000) as u64;
+@@ -171,3 +163,42 @@
+         );
+     }
+ }
++
++pub(crate) fn mono_ns() -> u64 {
++    let mut ts = libc::timespec {
++        tv_sec: 0,
++        tv_nsec: 0,
++    };
++    assert_eq!(
++        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) },
++        0
++    );
++    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
++}
++
++// Absolute slices keep signal cancellation bounded without accumulating drift.
++pub(crate) fn until(deadline: u64, stop: &AtomicBool) -> bool {
++    while !stop.load(Ordering::Relaxed) {
++        let now = mono_ns();
++        if now >= deadline {
++            return true;
++        }
++        let next = deadline.min(now + 10_000_000);
++        let ts = libc::timespec {
++            tv_sec: (next / 1_000_000_000) as _,
++            tv_nsec: (next % 1_000_000_000) as _,
++        };
++        let rc = unsafe {
++            libc::clock_nanosleep(
++                libc::CLOCK_MONOTONIC,
++                libc::TIMER_ABSTIME,
++                &ts,
++                std::ptr::null_mut(),
++            )
++        };
++        if rc != 0 && rc != libc::EINTR {
++            return false;
++        }
++    }
++    false
++}
+--- a/worker.rs
++++ b/worker.rs
+@@ -645,7 +645,7 @@
+     Ok(diag)
+ }
+ 
+-struct FixtureServer {
++pub(crate) struct FixtureServer {
+     port: u16,
+     stop: Arc<AtomicBool>,
+     handle: Option<JoinHandle<()>>,
+@@ -682,7 +682,7 @@
+         })
+     }
+ 
+-    fn base_url(&self) -> String {
++    pub(crate) fn base_url(&self) -> String {
+         format!("http://127.0.0.1:{}/", self.port)
+     }
+ }
+@@ -1382,3 +1382,22 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++pub(crate) fn local_fixture() -> FixtureServer { FixtureServer::start().unwrap() }
++
++// Only the launcher can grant this contract. No URL, headers, redirects or credentials.
++impl FixtureServer {
++    pub(crate) fn grant() -> Option<Self> { Self::start().ok() }
++
++    pub(crate) fn health(&self) -> std::io::Result<bool> {
++        let timeout = Duration::from_millis(500);
++        let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), timeout)?;
++        sock.set_read_timeout(Some(timeout))?;
++        sock.set_write_timeout(Some(timeout))?;
++        sock.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
++        let mut bytes = Vec::new();
++        sock.take(1024).read_to_end(&mut bytes)?;
++        Ok(bytes == b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}")
++    }
++}

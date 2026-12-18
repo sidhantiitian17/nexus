@@ -1,0 +1,130 @@
+{
+  "C": {
+    "bytes": 2116616,
+    "sha256": "5ba4ffec1c35948ec5ffcbe1bcaf5869de311da862439d0de2c045db0c3f5b1b",
+    "coldNavigateMs": {
+      "n": 3,
+      "p50": 568.558
+    },
+    "start": {
+      "clientKiB": 3420,
+      "visibleTreePssKiB": 362910,
+      "processes": 14,
+      "cpuTicks": 93
+    },
+    "extractReply": {
+      "bytes": 197,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 1000,
+      "p50": 0.483,
+      "p95": 1.343,
+      "p99": 1.457,
+      "p999": 1.546
+    },
+    "discoverReply": {
+      "bytes": 927,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 1000,
+      "p50": 4.2,
+      "p95": 4.796,
+      "p99": 5.617,
+      "p999": 7.114
+    },
+    "workflowReply": {
+      "bytes": 734,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 1000,
+      "p50": 35.025,
+      "p95": 50.839,
+      "p99": 51.377,
+      "p999": 51.734
+    },
+    "end": {
+      "clientKiB": 4944,
+      "visibleTreePssKiB": 280869,
+      "processes": 11,
+      "cpuTicks": 2564
+    }
+  },
+  "N": {
+    "bytes": 2140944,
+    "sha256": "b455fddbd6b258ff983c88b9c1bd32bf59c59314a99813a1eac9e6ea4eae5eed",
+    "coldNavigateMs": {
+      "n": 3,
+      "p50": 562.166
+    },
+    "start": {
+      "clientKiB": 3256,
+      "visibleTreePssKiB": 267232,
+      "processes": 14,
+      "cpuTicks": 94
+    },
+    "extractReply": {
+      "bytes": 197,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 1000,
+      "p50": 0.507,
+      "p95": 1.452,
+      "p99": 1.53,
+      "p999": 1.588
+    },
+    "discoverReply": {
+      "bytes": 927,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 1000,
+      "p50": 4.176,
+      "p95": 4.866,
+      "p99": 5.754,
+      "p999": 6.625
+    },
+    "workflowReply": {
+      "bytes": 731,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 1000,
+      "p50": 33.319,
+      "p95": 34.403,
+      "p99": 34.791,
+      "p999": 37.799
+    },
+    "end": {
+      "clientKiB": 4924,
+      "visibleTreePssKiB": 282742,
+      "processes": 11,
+      "cpuTicks": 2405
+    },
+    "fullReply": {
+      "bytes": 331,
+      "tokens": 178
+    },
+    "unchangedReply": {
+      "bytes": 189,
+      "tokens": 73
+    },
+    "unchangedMs": {
+      "n": 1000,
+      "p50": 0.213,
+      "p95": 0.258,
+      "p99": 0.32,
+      "p999": 0.762
+    },
+    "forcedMs": {
+      "n": 1000,
+      "p50": 0.239,
+      "p95": 0.286,
+      "p99": 0.368,
+      "p999": 1.018
+    }
+  }
+}

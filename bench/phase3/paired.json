@@ -1,0 +1,124 @@
+{
+  "C": {
+    "bytes": 2116616,
+    "sha256": "5ba4ffec1c35948ec5ffcbe1bcaf5869de311da862439d0de2c045db0c3f5b1b",
+    "coldNavigateMs": {
+      "n": 3,
+      "p50": 625.172
+    },
+    "start": {
+      "clientKiB": 3436,
+      "visibleTreePssKiB": 367414,
+      "processes": 14,
+      "cpuTicks": 101
+    },
+    "extractReply": {
+      "bytes": 198,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 0.448,
+      "p95": 0.549,
+      "p99": 0.566
+    },
+    "discoverReply": {
+      "bytes": 926,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 1.491,
+      "p95": 1.76,
+      "p99": 1.867
+    },
+    "workflowReply": {
+      "bytes": 731,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 100,
+      "p50": 49.949,
+      "p95": 50.777,
+      "p99": 51.364
+    },
+    "end": {
+      "clientKiB": 4952,
+      "visibleTreePssKiB": 294731,
+      "processes": 14,
+      "cpuTicks": 606
+    }
+  },
+  "N": {
+    "bytes": 2140568,
+    "sha256": "0903e9c7d9407fb0f0b5127dea6cb2319a9f8ba36b526a89491e739aa8dcf6e9",
+    "coldNavigateMs": {
+      "n": 3,
+      "p50": 608.223
+    },
+    "start": {
+      "clientKiB": 3188,
+      "visibleTreePssKiB": 268013,
+      "processes": 14,
+      "cpuTicks": 93
+    },
+    "extractReply": {
+      "bytes": 197,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 0.44,
+      "p95": 0.524,
+      "p99": 0.545
+    },
+    "discoverReply": {
+      "bytes": 926,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 1.41,
+      "p95": 1.653,
+      "p99": 1.784
+    },
+    "workflowReply": {
+      "bytes": 733,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 100,
+      "p50": 33.335,
+      "p95": 34.007,
+      "p99": 50.319
+    },
+    "end": {
+      "clientKiB": 4860,
+      "visibleTreePssKiB": 294393,
+      "processes": 14,
+      "cpuTicks": 547
+    },
+    "fullReply": {
+      "bytes": 331,
+      "tokens": 176
+    },
+    "unchangedReply": {
+      "bytes": 188,
+      "tokens": 71
+    },
+    "unchangedMs": {
+      "n": 1000,
+      "p50": 1.415,
+      "p95": 1.59,
+      "p99": 1.775,
+      "p999": 2.667
+    },
+    "forcedMs": {
+      "n": 1000,
+      "p50": 1.485,
+      "p95": 1.673,
+      "p99": 2.067,
+      "p999": 4.735
+    }
+  }
+}

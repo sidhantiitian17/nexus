@@ -1,0 +1,29 @@
+{
+  "name": "nexus-browser-runtime",
+  "version": "0.1.0",
+  "description": "Low-latency terminal browser runtime over CDP/playwright-core with interactive, JSONL, and deterministic replay modes",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "nexus": "./bin/nexus"
+  },
+  "scripts": {
+    "start": "./bin/nexus",
+    "build:native": "bash ./scripts/native-build.sh",
+    "test:native": "bash ./scripts/native-test.sh",
+    "bench:native": "node bench/native-oracle.mjs",
+    "test:unit": "node --test test/unit.test.js test/isolation.test.js test/input.test.js",
+    "test:e2e": "node --test test/browser.e2e.test.js",
+    "test:worker": "node --test test/deployment.test.js test/stages.test.js test/worker.test.js test/pipes.test.js",
+    "test": "node --test test/unit.test.js test/isolation.test.js test/input.test.js test/browser.e2e.test.js",
+    "bench": "node ./bench/benchmark.js",
+    "bench:stages": "node ./bench/stages.js",
+    "package:worker": "node ./scripts/package-worker.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

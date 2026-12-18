@@ -1,0 +1,242 @@
+{
+  "A": {
+    "bytes": 1662704,
+    "sha256": "8622d8507a452e73b0a03e77c9655a2c0a715dca1d49565c0c9fb2f31864e86a",
+    "coldMs": {
+      "n": 3,
+      "p50": 872.493
+    },
+    "idle": {
+      "clientKiB": 3216,
+      "visibleTreePssKiB": 369225,
+      "processes": 14,
+      "cpuTicks": 114
+    },
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 1000,
+      "p50": 1.417,
+      "p95": 1.571,
+      "p99": 1.668,
+      "p999": 1.813
+    },
+    "discoverReply": {
+      "bytes": 923,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 1000,
+      "p50": 5.92,
+      "p95": 6.608,
+      "p99": 6.87,
+      "p999": 7.759
+    },
+    "unchangedReply": {
+      "bytes": 319,
+      "tokens": 112
+    },
+    "unchangedMs": {
+      "n": 1000,
+      "p50": 5.966,
+      "p95": 6.576,
+      "p99": 6.948,
+      "p999": 9.326
+    },
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 1000,
+      "p50": 9.805,
+      "p95": 10.662,
+      "p99": 11.142,
+      "p999": 17.688
+    },
+    "workflowReply": {
+      "bytes": 734,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 1000,
+      "p50": 50.079,
+      "p95": 51.016,
+      "p99": 51.849,
+      "p999": 66.237
+    },
+    "post": {
+      "clientKiB": 3252,
+      "visibleTreePssKiB": 264722,
+      "processes": 11,
+      "cpuTicks": 9226
+    },
+    "activeClientKiB": {
+      "n": 5,
+      "p50": 3252
+    },
+    "discoveryCpuPctOneCore": 100.98
+  },
+  "B": {
+    "bytes": 2113184,
+    "sha256": "01be18c9487f38528bea297348d0995c224cfa8747e4bea936b0e3321ca4d0fe",
+    "coldMs": {
+      "n": 3,
+      "p50": 1387.591
+    },
+    "idle": {
+      "clientKiB": 4896,
+      "visibleTreePssKiB": 278623,
+      "processes": 14,
+      "cpuTicks": 137
+    },
+    "extractReply": {
+      "bytes": 198,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 1000,
+      "p50": 1.397,
+      "p95": 1.554,
+      "p99": 1.627,
+      "p999": 2.728
+    },
+    "discoverReply": {
+      "bytes": 925,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 1000,
+      "p50": 11.876,
+      "p95": 13.649,
+      "p99": 14.987,
+      "p999": 15.809
+    },
+    "unchangedReply": {
+      "bytes": 320,
+      "tokens": 112
+    },
+    "unchangedMs": {
+      "n": 1000,
+      "p50": 11.887,
+      "p95": 13.801,
+      "p99": 14.531,
+      "p999": 21.779
+    },
+    "fillReply": {
+      "bytes": 166,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 1000,
+      "p50": 52.097,
+      "p95": 59.357,
+      "p99": 59.968,
+      "p999": 62.413
+    },
+    "workflowReply": {
+      "bytes": 734,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 1000,
+      "p50": 83.281,
+      "p95": 84.214,
+      "p99": 85.318,
+      "p999": 100.615
+    },
+    "post": {
+      "clientKiB": 4936,
+      "visibleTreePssKiB": 270212,
+      "processes": 11,
+      "cpuTicks": 17355
+    },
+    "activeClientKiB": {
+      "n": 5,
+      "p50": 4936
+    },
+    "discoveryCpuPctOneCore": 105.05
+  },
+  "C": {
+    "bytes": 2116616,
+    "sha256": "5ba4ffec1c35948ec5ffcbe1bcaf5869de311da862439d0de2c045db0c3f5b1b",
+    "coldMs": {
+      "n": 3,
+      "p50": 1042.519
+    },
+    "idle": {
+      "clientKiB": 4904,
+      "visibleTreePssKiB": 245952,
+      "processes": 14,
+      "cpuTicks": 180
+    },
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 1000,
+      "p50": 1.443,
+      "p95": 1.593,
+      "p99": 1.708,
+      "p999": 3.026
+    },
+    "discoverReply": {
+      "bytes": 925,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 1000,
+      "p50": 4.464,
+      "p95": 5.121,
+      "p99": 5.591,
+      "p999": 7.44
+    },
+    "unchangedReply": {
+      "bytes": 319,
+      "tokens": 112
+    },
+    "unchangedMs": {
+      "n": 1000,
+      "p50": 4.475,
+      "p95": 5.081,
+      "p99": 6.008,
+      "p999": 13.957
+    },
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 1000,
+      "p50": 8.097,
+      "p95": 23.125,
+      "p99": 23.775,
+      "p999": 24.23
+    },
+    "workflowReply": {
+      "bytes": 735,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 1000,
+      "p50": 49.947,
+      "p95": 50.991,
+      "p99": 51.578,
+      "p999": 53.329
+    },
+    "post": {
+      "clientKiB": 4928,
+      "visibleTreePssKiB": 243581,
+      "processes": 11,
+      "cpuTicks": 7869
+    },
+    "activeClientKiB": {
+      "n": 5,
+      "p50": 4928
+    },
+    "discoveryCpuPctOneCore": 110.21
+  }
+}

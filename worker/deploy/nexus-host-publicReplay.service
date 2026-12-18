@@ -1,0 +1,69 @@
+# Hardened systemd oneshot unit for host-owned Nexus supervisor: publicReplay.
+# DISABLED by default unless an explicit reviewed outbound policy AND independently enforced
+# egress restriction to the fixed example.com HTTPS endpoint (including DNS) are confirmed.
+# Creating the policy marker alone does NOT enable network egress (IPAddressDeny=any remains active).
+# Do NOT grant unrestricted egress (never use IPAddressAllow=any).
+# Do not enable at boot; invoke explicitly only after reviewing egress rules:
+#   sudo systemctl start nexus-host-publicReplay.service
+
+[Unit]
+Description=Nexus Isolated Host Browser Supervisor (publicReplay)
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/nexus-host/public-replay-egress.policy
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+DynamicUser=yes
+WorkingDirectory=/opt/nexus-host
+ReadOnlyPaths=/opt/nexus-host
+ExecStart=/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 HOME=/tmp TMPDIR=/tmp /usr/bin/node /opt/nexus-host/worker/supervisor.js --grant publicReplay --timeout-ms 30000 --max-old-space-mb 384
+StandardInput=data
+StandardInputText={"id":"host","op":"publicReplay"}
+StandardOutput=journal
+StandardError=journal
+
+# Privilege, environment, and filesystem isolation (no credentials)
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @obsolete @debug @raw-io @reboot @swap @module @cpu-emulation
+# Chrome's Linux namespace sandbox requires seccomp, chroot, prctl/clone/unshare, and user/pid/net namespaces only.
+SystemCallFilter=chroot seccomp prctl clone clone3 unshare
+RestrictNamespaces=user pid net
+
+# Explicit systemd cgroup cleanup, resource ceilings, and time bounds
+KillMode=control-group
+KillSignal=SIGTERM
+SendSIGKILL=yes
+TimeoutStartSec=45
+TimeoutStopSec=10
+MemoryMax=1G
+TasksMax=128
+CPUQuota=100%
+LimitNOFILE=1024
+
+# Default-deny all network egress until an explicit reviewed drop-in
+# restricts outbound TCP 443 to the reviewed example.com destination only.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any

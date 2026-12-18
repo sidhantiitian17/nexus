@@ -1,0 +1,227 @@
+{
+  "A": {
+    "bytes": 1662704,
+    "sha256": "8622d8507a452e73b0a03e77c9655a2c0a715dca1d49565c0c9fb2f31864e86a",
+    "coldMs": {
+      "n": 3,
+      "p50": 1449.747
+    },
+    "idle": {
+      "clientKiB": 3216,
+      "visibleTreePssKiB": 367143,
+      "processes": 14,
+      "cpuTicks": 96
+    },
+    "extractReply": {
+      "bytes": 198,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.105,
+      "p95": 1.467,
+      "p99": 1.971
+    },
+    "discoverReply": {
+      "bytes": 922,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 6.032,
+      "p95": 6.634,
+      "p99": 6.796
+    },
+    "unchangedReply": {
+      "bytes": 310,
+      "tokens": 103
+    },
+    "unchangedMs": {
+      "n": 100,
+      "p50": 6.07,
+      "p95": 6.488,
+      "p99": 6.644
+    },
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 9.8,
+      "p95": 10.699,
+      "p99": 11.246
+    },
+    "workflowReply": {
+      "bytes": 735,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 100,
+      "p50": 49.808,
+      "p95": 50.91,
+      "p99": 51.418
+    },
+    "post": {
+      "clientKiB": 3252,
+      "visibleTreePssKiB": 229501,
+      "processes": 11,
+      "cpuTicks": 1334
+    },
+    "activeClientKiB": {
+      "n": 5,
+      "p50": 3252
+    },
+    "discoveryCpuPctOneCore": 119.87
+  },
+  "B": {
+    "bytes": 2113184,
+    "sha256": "01be18c9487f38528bea297348d0995c224cfa8747e4bea936b0e3321ca4d0fe",
+    "coldMs": {
+      "n": 3,
+      "p50": 1515.694
+    },
+    "idle": {
+      "clientKiB": 4932,
+      "visibleTreePssKiB": 279750,
+      "processes": 14,
+      "cpuTicks": 108
+    },
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.055,
+      "p95": 1.43,
+      "p99": 1.598
+    },
+    "discoverReply": {
+      "bytes": 926,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 12.367,
+      "p95": 14.874,
+      "p99": 15.63
+    },
+    "unchangedReply": {
+      "bytes": 311,
+      "tokens": 103
+    },
+    "unchangedMs": {
+      "n": 100,
+      "p50": 11.927,
+      "p95": 12.847,
+      "p99": 14.028
+    },
+    "fillReply": {
+      "bytes": 166,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 41.009,
+      "p95": 56.969,
+      "p99": 58.189
+    },
+    "workflowReply": {
+      "bytes": 736,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 100,
+      "p50": 83.248,
+      "p95": 84.263,
+      "p99": 84.6
+    },
+    "post": {
+      "clientKiB": 4932,
+      "visibleTreePssKiB": 254867,
+      "processes": 11,
+      "cpuTicks": 2230
+    },
+    "activeClientKiB": {
+      "n": 5,
+      "p50": 4932
+    },
+    "discoveryCpuPctOneCore": 93.77
+  },
+  "C": {
+    "bytes": 2116616,
+    "sha256": "5ba4ffec1c35948ec5ffcbe1bcaf5869de311da862439d0de2c045db0c3f5b1b",
+    "coldMs": {
+      "n": 3,
+      "p50": 1499.695
+    },
+    "idle": {
+      "clientKiB": 4908,
+      "visibleTreePssKiB": 244664,
+      "processes": 14,
+      "cpuTicks": 148
+    },
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.081,
+      "p95": 1.429,
+      "p99": 1.491
+    },
+    "discoverReply": {
+      "bytes": 923,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 4.715,
+      "p95": 5.545,
+      "p99": 5.816
+    },
+    "unchangedReply": {
+      "bytes": 310,
+      "tokens": 103
+    },
+    "unchangedMs": {
+      "n": 100,
+      "p50": 4.567,
+      "p95": 5.116,
+      "p99": 5.733
+    },
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 16.643,
+      "p95": 23.719,
+      "p99": 24.474
+    },
+    "workflowReply": {
+      "bytes": 734,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 100,
+      "p50": 50.093,
+      "p95": 51.226,
+      "p99": 52.844
+    },
+    "post": {
+      "clientKiB": 4928,
+      "visibleTreePssKiB": 236361,
+      "processes": 11,
+      "cpuTicks": 1258
+    },
+    "activeClientKiB": {
+      "n": 5,
+      "p50": 4928
+    },
+    "discoveryCpuPctOneCore": 102.63
+  }
+}

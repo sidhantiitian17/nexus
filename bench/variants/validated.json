@@ -1,0 +1,146 @@
+{
+  "A": {
+    "sha256": "8622d8507a452e73b0a03e77c9655a2c0a715dca1d49565c0c9fb2f31864e86a",
+    "bytes": 1662704,
+    "discoverFirstMs": 2.797,
+    "discoverReply": {
+      "bytes": 926,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 2.228,
+      "p95": 2.959,
+      "p99": 3.246
+    },
+    "fillFirstMs": 7.131,
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 9.72,
+      "p95": 10.574,
+      "p99": 10.896
+    },
+    "extractFirstMs": 2.471,
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.427,
+      "p95": 1.539,
+      "p99": 1.568
+    },
+    "workflowFirstMs": 43.109,
+    "workflowReply": {
+      "bytes": 733,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 30,
+      "p50": 49.792,
+      "p95": 51.324
+    },
+    "parity": true
+  },
+  "B": {
+    "sha256": "01be18c9487f38528bea297348d0995c224cfa8747e4bea936b0e3321ca4d0fe",
+    "bytes": 2113184,
+    "discoverFirstMs": 12.135,
+    "discoverReply": {
+      "bytes": 928,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 4.546,
+      "p95": 5.542,
+      "p99": 6.055
+    },
+    "fillFirstMs": 31.528,
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 40.282,
+      "p95": 56.776,
+      "p99": 57.809
+    },
+    "extractFirstMs": 2.124,
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.342,
+      "p95": 1.48,
+      "p99": 1.535
+    },
+    "workflowFirstMs": 84.123,
+    "workflowReply": {
+      "bytes": 735,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 30,
+      "p50": 82.842,
+      "p95": 84.211
+    },
+    "parity": true
+  },
+  "C": {
+    "sha256": "5ba4ffec1c35948ec5ffcbe1bcaf5869de311da862439d0de2c045db0c3f5b1b",
+    "bytes": 2116616,
+    "discoverFirstMs": 11.834,
+    "discoverReply": {
+      "bytes": 928,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 1.709,
+      "p95": 2.177,
+      "p99": 2.301
+    },
+    "fillFirstMs": 27.519,
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 17.843,
+      "p95": 23.846,
+      "p99": 24.731
+    },
+    "extractFirstMs": 1.858,
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.393,
+      "p95": 1.514,
+      "p99": 1.599
+    },
+    "workflowFirstMs": 49.825,
+    "workflowReply": {
+      "bytes": 734,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 30,
+      "p50": 50.089,
+      "p95": 51.054
+    },
+    "parity": true
+  }
+}

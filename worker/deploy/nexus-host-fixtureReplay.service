@@ -1,0 +1,65 @@
+# Hardened systemd oneshot unit for host-owned Nexus supervisor: fixtureReplay.
+# Install from a reviewed bundle in /opt/nexus-host (root-owned, read-only).
+# Do not enable at boot; invoke explicitly via:
+#   sudo systemctl start nexus-host-fixtureReplay.service
+
+[Unit]
+Description=Nexus Isolated Host Browser Supervisor (fixtureReplay)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+DynamicUser=yes
+WorkingDirectory=/opt/nexus-host
+ReadOnlyPaths=/opt/nexus-host
+ExecStart=/usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LANG=C.UTF-8 HOME=/tmp TMPDIR=/tmp /usr/bin/node /opt/nexus-host/worker/supervisor.js --grant fixtureReplay --timeout-ms 30000 --max-old-space-mb 384
+StandardInput=data
+StandardInputText={"id":"host","op":"fixtureReplay"}
+StandardOutput=journal
+StandardError=journal
+
+# Privilege, environment, and filesystem isolation (no credentials)
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @obsolete @debug @raw-io @reboot @swap @module @cpu-emulation
+# Chrome's Linux namespace sandbox requires seccomp, chroot, prctl/clone/unshare, and user/pid/net namespaces only.
+SystemCallFilter=chroot seccomp prctl clone clone3 unshare
+RestrictNamespaces=user pid net
+
+# Explicit systemd cgroup cleanup, resource ceilings, and time bounds
+KillMode=control-group
+KillSignal=SIGTERM
+SendSIGKILL=yes
+TimeoutStartSec=45
+TimeoutStopSec=10
+MemoryMax=1G
+TasksMax=128
+CPUQuota=100%
+LimitNOFILE=1024
+
+# Loopback-only network isolation
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost

@@ -1,0 +1,183 @@
+diff -ruN .nexus/runtime/abc/A-src/browse-discover.js .nexus/runtime/abc/B-src/browse-discover.js
+--- .nexus/runtime/abc/A-src/browse-discover.js	1970-01-01 05:30:00.000000000 +0530
++++ .nexus/runtime/abc/B-src/browse-discover.js	2026-12-17 22:01:46.570559452 +0530
+@@ -0,0 +1,29 @@
++function(opts) {
++  const snapshot = globalThis.__nxPage.capture({
++    interactive:true, compact:true, maxCandidates:2000, maxItems:opts.maxItems, depth:12
++  });
++  const nodes = [], metadata = [];
++  let skipped = false;
++  for (const entry of snapshot.entries) {
++    // A semantic entry alone cannot confer action authority. Require an
++    // unambiguous live CSS target in this document. Never return selectors.
++    if (!entry.selector) continue;
++    if (entry.iframe) { skipped = true; continue; }
++    let list;
++    try { list = document.querySelectorAll(entry.selector); }
++    catch { skipped = true; continue; }
++    if (list.length !== 1) { skipped = true; continue; }
++    const node = list[0];
++    const sensitive = node.matches('input[type=password i],[autocomplete*="password" i],[autocomplete*="one-time-code" i]');
++    nodes.push(node);
++    metadata.push({
++      tag:node.localName, type:node.getAttribute("type")?.slice(0,64)||null,
++      id:sensitive?null:node.id.slice(0,128)||null,
++      role:String(entry.role||"").slice(0,64),
++      name:sensitive || node.readOnly || node.isContentEditable ? "" : String(entry.name||"").slice(0,256),
++      disabled:!!node.disabled||node.getAttribute("aria-disabled")==="true"
++    });
++  }
++  nodes.__nxMeta = {metadata, truncated:!!snapshot.truncated||skipped,url:location.href};
++  return nodes;
++}
+diff -ruN .nexus/runtime/abc/A-src/browse-fill.js .nexus/runtime/abc/B-src/browse-fill.js
+--- .nexus/runtime/abc/A-src/browse-fill.js	1970-01-01 05:30:00.000000000 +0530
++++ .nexus/runtime/abc/B-src/browse-fill.js	2026-12-17 22:00:27.271640544 +0530
+@@ -0,0 +1,13 @@
++async function() {
++  const h=globalThis.__nxPage, node=this;
++  const denied={ok:false,reason:"unavailable"};
++  if (!node.isConnected) return {ok:false,reason:"detached"};
++  if (!node.matches('textarea,input:is([type=text i],[type=search i],[type=url i],[type=tel i],[type=email i],:not([type]))')
++      || h.isSecret(node) || node.matches('[autocomplete*="password" i],[autocomplete*="one-time-code" i]')) return denied;
++  if (await h.checkStates(node,["visible","enabled","editable"])!=="ok") return denied;
++  const hadText=node.value.length>0;
++  // Only select ordinary text. Nexus sends the actual value via Input.insertText.
++  if (h.fill(node,"")!=="needsinput" || !h.isFocused(node) || !node.isConnected ||
++      h.isSecret(node) || node.disabled || node.readOnly) return denied;
++  return {ok:true,hadText};
++}
+diff -ruN .nexus/runtime/abc/A-src/browse.rs .nexus/runtime/abc/B-src/browse.rs
+--- .nexus/runtime/abc/A-src/browse.rs	1970-01-01 05:30:00.000000000 +0530
++++ .nexus/runtime/abc/B-src/browse.rs	2026-12-17 22:00:27.265639700 +0530
+@@ -0,0 +1,17 @@
++// Nexus compatibility layer. No caller-supplied source enters a declaration.
++#[path="../vendor/browse/src/scripts.rs"]
++#[allow(dead_code)]
++mod upstream;
++use std::sync::LazyLock;
++
++pub static BOOT: LazyLock<String> = LazyLock::new(|| format!(
++    "function(){{if(!globalThis.__nxPage) Object.defineProperty(globalThis,'__nxPage',{{value:({}\n)}});return true;}}",
++    upstream::helpers().trim().trim_end_matches(';')
++));
++pub static INSTALL: LazyLock<String> = LazyLock::new(|| format!(
++    "function(){{return ({}).call(globalThis.__nxPage)}}",upstream::install_injected(1)
++));
++
++pub const DISCOVER:&str=include_str!("browse-discover.js");
++pub const META:&str="function(){return this.__nxMeta}";
++pub const PREPARE:&str=include_str!("browse-fill.js");
+diff -ruN .nexus/runtime/abc/A-src/engine.rs .nexus/runtime/abc/B-src/engine.rs
+--- .nexus/runtime/abc/A-src/engine.rs	2026-12-17 21:46:02.115759872 +0530
++++ .nexus/runtime/abc/B-src/engine.rs	2026-12-17 22:00:27.304326765 +0530
+@@ -1090,6 +1090,7 @@
+     ) -> Result<Value, EngineError> {
+         let call_args: Vec<Value> = args.into_iter().map(|v| json!({ "value": v })).collect();
+         let params = json!({
++            "awaitPromise": fn_decl == crate::browse::PREPARE,
+             "objectId": object_id,
+             "functionDeclaration": fn_decl,
+             "arguments": call_args,
+@@ -1239,6 +1240,16 @@
+         })
+     }
+ 
++    fn browse_ready(&mut self, form:bool, timeout:u64)->Result<(),EngineError>{
++        self.call_in_world(&crate::browse::BOOT,vec![],true,false,None,timeout)
++            .map_err(|_|EngineError::new("INTERNAL_ERROR","Semantic helper initialization failed"))?;
++        if form {
++            self.call_in_world(&crate::browse::INSTALL,vec![],true,false,None,timeout)
++                .map_err(|_|EngineError::new("INTERNAL_ERROR","Form helper initialization failed"))?;
++        }
++        Ok(())
++    }
++
+     fn op_discover(
+         &mut self,
+         obj: &Map<String, Value>,
+@@ -1274,15 +1285,18 @@
+             .and_then(Value::as_bool)
+             .unwrap_or(false);
+ 
++        let browse = browse_requested(obj)?;
++        if browse && include_hidden { return Err(EngineError::new("MALFORMED_INPUT","Semantic capture requires visible targets")); }
+         self.ensure_ready(timeout_ms)?;
+         self.clear_refs();
+         self.epoch += 1;
+         let current_epoch = self.epoch;
+ 
+         let d_start = Instant::now();
++        if browse {self.browse_ready(false,timeout_ms)?;}
+         self.has_ref_group = true;
+         let array_res = self.call_in_world(
+-            JS_DISCOVER_ELEMENTS,
++            if browse {crate::browse::DISCOVER} else {JS_DISCOVER_ELEMENTS},
+             vec![json!({ "maxItems": limit, "showHidden": include_hidden })],
+             false,
+             false,
+@@ -1300,7 +1314,7 @@
+         let c_start = Instant::now();
+         let meta_res = self.call_on_object(
+             &array_object_id,
+-            JS_COLLECT_DISCOVER_META,
++            if browse {crate::browse::META} else {JS_COLLECT_DISCOVER_META},
+             vec![json!(limit)],
+             true,
+             timeout_ms,
+@@ -1403,7 +1417,7 @@
+         if delta {
+             let world=self.isolated_context_id.ok_or_else(||EngineError::new("STALE_REF","Document changed"))?;
+             let count=elements.len();
+-            let patch=self.snapshot.update(world,limit,include_hidden,current_epoch,elements);
++            let patch=self.snapshot.update(world,if browse {limit+MAX_DISCOVER_LIMIT} else {limit},include_hidden,current_epoch,elements);
+             return Ok(OpSuccess {data:json!({"epoch":current_epoch,"count":count,"truncated":truncated,"delta":patch}),
+                 dispatch_ms, confirm_ms:elapsed_ms(c_start)});
+         }
+@@ -1705,10 +1719,12 @@
+         let value = value_to_string(raw_val);
+         let target = normalize_target(extract_target_value(obj)?)?;
+ 
++        let browse=browse_requested(obj)?;
+         self.ensure_ready(timeout_ms)?;
++        if browse {self.browse_ready(true,timeout_ms)?;}
+         let resolved = self.resolve_target(&target, timeout_ms)?;
+ 
+-        let result = self.op_fill_inner(&resolved.object_id, &value, timeout_ms);
++        let result = self.op_fill_inner(&resolved.object_id, &value, browse,timeout_ms);
+         if resolved.owned {
+             self.release_object(&resolved.object_id);
+         }
+@@ -1722,10 +1738,11 @@
+         &mut self,
+         object_id: &str,
+         value: &str,
++        browse: bool,
+         timeout_ms: u64,
+     ) -> Result<OpSuccess, EngineError> {
+         let d_start = Instant::now();
+-        let prep = self.call_on_object(object_id, JS_PREPARE_FILL, vec![], true, timeout_ms)?;
++        let prep = self.call_on_object(object_id, if browse {crate::browse::PREPARE} else {JS_PREPARE_FILL}, vec![], true, timeout_ms)?;
+         let prep_val = prep
+             .get("result")
+             .and_then(|r| r.get("value"))
+@@ -3037,3 +3054,10 @@
+     }
+     false
+ }
++
++fn browse_requested(obj:&Map<String,Value>)->Result<bool,EngineError>{
++    match obj.get("browse"){
++        None=>Ok(false),Some(Value::Bool(v))=>Ok(*v),
++        _=>Err(EngineError::new("MALFORMED_INPUT","browse must be boolean"))
++    }
++}
+diff -ruN .nexus/runtime/abc/A-src/main.rs .nexus/runtime/abc/B-src/main.rs
+--- .nexus/runtime/abc/A-src/main.rs	2026-12-17 21:40:51.104921242 +0530
++++ .nexus/runtime/abc/B-src/main.rs	2026-12-17 22:00:27.301765702 +0530
+@@ -1,3 +1,4 @@
++mod browse;
+ mod program;
+ mod ir;
+ mod cdp;

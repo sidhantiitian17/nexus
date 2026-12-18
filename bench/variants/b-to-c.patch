@@ -1,0 +1,223 @@
+--- a/browse-discover.js
++++ b/browse-discover.js
+@@ -24,6 +24,6 @@
+       disabled:!!node.disabled||node.getAttribute("aria-disabled")==="true"
+     });
+   }
+-  nodes.__nxMeta = {metadata, truncated:!!snapshot.truncated||skipped,url:location.href};
++  nodes.__nxMeta = JSON.stringify({metadata, truncated:!!snapshot.truncated||skipped,url:location.href});
+   return nodes;
+ }
+--- a/browse.rs
++++ b/browse.rs
+@@ -1,17 +1,22 @@
+ // Nexus compatibility layer. No caller-supplied source enters a declaration.
+-#[path="../vendor/browse/src/scripts.rs"]
++#[path = "../vendor/browse/src/scripts.rs"]
+ #[allow(dead_code)]
+ mod upstream;
+ use std::sync::LazyLock;
+ 
+-pub static BOOT: LazyLock<String> = LazyLock::new(|| format!(
++pub static BOOT: LazyLock<String> = LazyLock::new(|| {
++    format!(
+     "function(){{if(!globalThis.__nxPage) Object.defineProperty(globalThis,'__nxPage',{{value:({}\n)}});return true;}}",
+     upstream::helpers().trim().trim_end_matches(';')
+-));
+-pub static INSTALL: LazyLock<String> = LazyLock::new(|| format!(
+-    "function(){{return ({}).call(globalThis.__nxPage)}}",upstream::install_injected(1)
+-));
++)
++});
++pub static INSTALL: LazyLock<String> = LazyLock::new(|| {
++    format!(
++        "function(){{return ({}).call(globalThis.__nxPage)}}",
++        upstream::install_injected(1)
++    )
++});
+ 
+-pub const DISCOVER:&str=include_str!("browse-discover.js");
+-pub const META:&str="function(){return this.__nxMeta}";
+-pub const PREPARE:&str=include_str!("browse-fill.js");
++pub const DISCOVER: &str = include_str!("browse-discover.js");
++pub const PREPARE: &str = include_str!("browse-fill.js");
++pub const UNIQUE:&str="function(selector){const nodes=document.querySelectorAll(selector);return nodes.length===1 ? nodes[0] : nodes.length;}";
+--- a/engine.rs
++++ b/engine.rs
+@@ -554,6 +554,8 @@
+     ref_map: HashMap<String, RefEntry>,
+     has_ref_group: bool,
+     isolated_context_id: Option<i64>,
++    helpers_ready: bool,
++    form_ready: bool,
+     cold_start_ms: Option<f64>,
+ }
+ 
+@@ -569,6 +571,8 @@
+             ref_map: HashMap::new(),
+             has_ref_group: false,
+             isolated_context_id: None,
++            helpers_ready: false,
++            form_ready: false,
+             cold_start_ms: None,
+         }
+     }
+@@ -987,6 +991,8 @@
+             .and_then(Value::as_i64)
+             .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Missing executionContextId"))?;
+ 
++        self.helpers_ready = false;
++        self.form_ready = false;
+         self.isolated_context_id = Some(ctx_id);
+         Ok(ctx_id)
+     }
+@@ -1032,6 +1038,11 @@
+                     self.snapshot.invalidate();
+                     self.isolated_context_id = None;
+                     let new_ctx = self.ensure_isolated_world(timeout_ms)?;
++                    // An unsolicited document replacement invalidates the old isolated world.
++                    // Only rehydrate read-only helpers here, never redispatch an input action.
++                    if fn_decl == crate::browse::DISCOVER || fn_decl == crate::browse::INSTALL.as_str() {
++                        self.browse_ready(false, timeout_ms)?;
++                    }
+                     let retry_args: Vec<Value> = call_args;
+                     let mut retry_params = json!({
+                         "executionContextId": new_ctx,
+@@ -1240,14 +1251,35 @@
+         })
+     }
+ 
+-    fn browse_ready(&mut self, form:bool, timeout:u64)->Result<(),EngineError>{
+-        self.call_in_world(&crate::browse::BOOT,vec![],true,false,None,timeout)
+-            .map_err(|_|EngineError::new("INTERNAL_ERROR","Semantic helper initialization failed"))?;
+-        if form {
+-            self.call_in_world(&crate::browse::INSTALL,vec![],true,false,None,timeout)
+-                .map_err(|_|EngineError::new("INTERNAL_ERROR","Form helper initialization failed"))?;
++    fn browse_ready(&mut self, form: bool, timeout: u64) -> Result<(), EngineError> {
++        self.ensure_isolated_world(timeout)?;
++        if !self.helpers_ready {
++            self.call_in_world(&crate::browse::BOOT, vec![], true, false, None, timeout)
++                .map_err(|_| EngineError::new("INTERNAL_ERROR", "Semantic helper initialization failed"))?;
++            self.helpers_ready = true;
++        }
++        if form && !self.form_ready {
++            self.call_in_world(&crate::browse::INSTALL, vec![], true, false, None, timeout)
++                .map_err(|_| EngineError::new("INTERNAL_ERROR", "Form helper initialization failed"))?;
++            self.form_ready = true;
+         }
+         Ok(())
++    }
++
++    // Return the sole node directly. No cached selector result can outlive a mutation.
++    fn browse_selector(&mut self, selector: &str, timeout: u64) -> Result<ResolvedTarget, EngineError> {
++        let reply = self.call_in_world(crate::browse::UNIQUE, vec![json!(selector)],
++            false, false, Some(TMP_OBJECT_GROUP), timeout)?;
++        let value = &reply["result"];
++        if let Some(n) = value["value"].as_u64() {
++            if n == 0 { return Err(EngineError::new("TARGET_NOT_FOUND", "Target element not found")); }
++            return Err(EngineError::with_details("AMBIGUOUS_TARGET",
++                format!("Ambiguous target matched {} elements; refine target or use discover ref", n),
++                json!({"count":n})));
++        }
++        let id = value["objectId"].as_str().filter(|_| value["subtype"]=="node")
++            .ok_or_else(|| EngineError::new("INTERNAL_ERROR","Expected node handle"))?;
++        Ok(ResolvedTarget {object_id: id.to_owned(), owned:true})
+     }
+ 
+     fn op_discover(
+@@ -1312,34 +1344,13 @@
+         let dispatch_ms = elapsed_ms(d_start);
+ 
+         let c_start = Instant::now();
+-        let meta_res = self.call_on_object(
+-            &array_object_id,
+-            if browse {crate::browse::META} else {JS_COLLECT_DISCOVER_META},
+-            vec![json!(limit)],
+-            true,
+-            timeout_ms,
+-        );
+-        let meta_val = match meta_res {
+-            Ok(v) => v,
+-            Err(e) => {
+-                self.release_object(&array_object_id);
+-                return Err(e);
++        let mut metadata = if browse {None} else {
++            match self.call_on_object(&array_object_id, JS_COLLECT_DISCOVER_META,
++                                      vec![json!(limit)],true,timeout_ms) {
++                Ok(mut v) => Some(v["result"]["value"].take()),
++                Err(e) => { self.release_object(&array_object_id); return Err(e); }
+             }
+         };
+-
+-        let meta_payload = meta_val
+-            .get("result")
+-            .and_then(|r| r.get("value"))
+-            .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Missing discover metadata"))?;
+-        let truncated = meta_payload
+-            .get("truncated")
+-            .and_then(Value::as_bool)
+-            .unwrap_or(false);
+-        let metadata_arr = meta_payload
+-            .get("metadata")
+-            .and_then(Value::as_array)
+-            .cloned()
+-            .unwrap_or_default();
+ 
+         let props_res = {
+             let chrome = self
+@@ -1357,7 +1368,8 @@
+                 )
+                 .map_err(|c| map_cdp_error(&c, "INTERNAL_ERROR", "Failed to read element properties"))
+         };
+-        self.release_object(&array_object_id);
++        // Browse returns its metadata alongside handles. The reference group owns this array.
++        if !browse { self.release_object(&array_object_id); }
+         let props_val = props_res?;
+ 
+         let mut index_to_oid: HashMap<usize, String> = HashMap::new();
+@@ -1367,6 +1379,9 @@
+                     Some(n) => n,
+                     None => continue,
+                 };
++                if browse && name == "__nxMeta" {
++                    metadata = prop["value"]["value"].as_str().and_then(|raw| serde_json::from_str(raw).ok());
++                }
+                 if let Ok(idx) = name.parse::<usize>() {
+                     if let Some(oid) = prop
+                         .get("value")
+@@ -1379,6 +1394,14 @@
+             }
+         }
+ 
++        let mut meta_payload = metadata.ok_or_else(||EngineError::new("INTERNAL_ERROR","Missing semantic metadata"))?;
++        let truncated = meta_payload["truncated"].as_bool().unwrap_or(false);
++        let Value::Array(metadata_arr) = meta_payload["metadata"].take() else {
++            return Err(EngineError::new("INTERNAL_ERROR","Malformed semantic metadata"));
++        };
++        if metadata_arr.len() > limit || (browse && metadata_arr.len()!=index_to_oid.len()) {
++            return Err(EngineError::new("INTERNAL_ERROR","Semantic handle mismatch"));
++        }
+         let mut elements = Vec::with_capacity(metadata_arr.len());
+         for (i, meta) in metadata_arr.iter().enumerate() {
+             let oid = match index_to_oid.remove(&i) {
+@@ -1722,9 +1745,17 @@
+         let browse=browse_requested(obj)?;
+         self.ensure_ready(timeout_ms)?;
+         if browse {self.browse_ready(true,timeout_ms)?;}
+-        let resolved = self.resolve_target(&target, timeout_ms)?;
+-
+-        let result = self.op_fill_inner(&resolved.object_id, &value, browse,timeout_ms);
++        let resolved = match &target {
++            TargetSpec::Selector(selector) if browse => self.browse_selector(selector,timeout_ms)?,
++            _ => self.resolve_target(&target,timeout_ms)?,
++        };
++
++        // The lookup may itself have observed a document replacement.
++        if browse && !self.form_ready {
++            if resolved.owned { self.release_object(&resolved.object_id); }
++            return Err(EngineError::new("STALE_REF","Document changed before fill"));
++        }
++        let result = self.op_fill_inner(&resolved.object_id, &value, browse, timeout_ms);
+         if resolved.owned {
+             self.release_object(&resolved.object_id);
+         }

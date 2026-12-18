@@ -1,0 +1,7 @@
+{"id":"r1","op":"navigate","url":"{{url}}","timeoutMs":5000}
+{"id":"r2","op":"discover","timeoutMs":3000}
+{"id":"r3","op":"fill","target":"#query-input","value":"{{query}}","timeoutMs":3000}
+{"id":"r4","op":"click","target":"#submit-btn","timeoutMs":3000}
+{"id":"r5","op":"wait","event":"text","target":"#result-status","text":"ready","timeoutMs":3000}
+{"id":"r6","op":"extract","target":"#result-value","mode":"text","maxBytes":256,"timeoutMs":2000}
+{"id":"r7","op":"assert","target":"#result-value","equals":"{{expected}}","timeoutMs":2000}

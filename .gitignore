@@ -1,0 +1,31 @@
+# Dependencies and npm local cache
+node_modules/
+.npm-cache/
+npm-debug.log*
+
+# Nexus runtime artifacts, temp profiles, and logs
+.nexus/runtime/
+.nexus/tmp/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*.swo
+
+# Local configuration, personal assistants and credentials
+.aws/
+.codex/
+.agents/
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.log
+__pycache__/
+*.pyc
+target/
+research/browse/
+
+.nexus/
+.venv/

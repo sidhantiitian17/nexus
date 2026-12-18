@@ -1,0 +1,98 @@
+{
+  "A": {
+    "sha256": "8622d8507a452e73b0a03e77c9655a2c0a715dca1d49565c0c9fb2f31864e86a",
+    "bytes": 1662704,
+    "discoverFirstMs": 2.89,
+    "discoverReply": {
+      "bytes": 925,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 2.033,
+      "p95": 2.431,
+      "p99": 2.536
+    },
+    "fillFirstMs": 5.117,
+    "fillReply": {
+      "bytes": 165,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 9.67,
+      "p95": 10.664,
+      "p99": 10.813
+    },
+    "extractFirstMs": 1.989,
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.379,
+      "p95": 1.509,
+      "p99": 1.522
+    },
+    "workflowFirstMs": 50.493,
+    "workflowReply": {
+      "bytes": 735,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 30,
+      "p50": 49.936,
+      "p95": 50.502
+    },
+    "parity": true
+  },
+  "B": {
+    "sha256": "01be18c9487f38528bea297348d0995c224cfa8747e4bea936b0e3321ca4d0fe",
+    "bytes": 2113184,
+    "discoverFirstMs": 13.119,
+    "discoverReply": {
+      "bytes": 927,
+      "tokens": 272
+    },
+    "discoverMs": {
+      "n": 100,
+      "p50": 4.274,
+      "p95": 4.98,
+      "p99": 5.413
+    },
+    "fillFirstMs": 30.557,
+    "fillReply": {
+      "bytes": 167,
+      "tokens": 56
+    },
+    "fillMs": {
+      "n": 100,
+      "p50": 39.604,
+      "p95": 43.031,
+      "p99": 44.473
+    },
+    "extractFirstMs": 1.857,
+    "extractReply": {
+      "bytes": 199,
+      "tokens": 66
+    },
+    "extractMs": {
+      "n": 100,
+      "p50": 1.435,
+      "p95": 1.553,
+      "p99": 1.59
+    },
+    "workflowFirstMs": 80.382,
+    "workflowReply": {
+      "bytes": 736,
+      "tokens": 254
+    },
+    "workflowMs": {
+      "n": 30,
+      "p50": 83.285,
+      "p95": 84.812
+    },
+    "parity": true
+  }
+}

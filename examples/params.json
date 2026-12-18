@@ -1,0 +1,5 @@
+{
+  "url": "http://127.0.0.1:0/",
+  "query": "alpha-42",
+  "expected": "ECHO:alpha-42"
+}

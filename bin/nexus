@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
+LOCAL_BIN="$ROOT_DIR/.nexus/runtime/target/release/nexus"
+TRUSTED_BIN="/opt/nexus-host/nexus"
+
+if [ -x "$LOCAL_BIN" ]; then
+  exec "$LOCAL_BIN" "$@"
+fi
+
+if [ -x "$TRUSTED_BIN" ]; then
+  exec "$TRUSTED_BIN" "$@"
+fi
+
+printf '%s\n' "nexus: native binary not found at $LOCAL_BIN or $TRUSTED_BIN; run npm run build:native" >&2
+exit 127

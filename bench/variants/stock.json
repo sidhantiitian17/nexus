@@ -1,0 +1,102 @@
+{
+  "isolated": true,
+  "version": "0.4.0",
+  "executableBytes": 12347680,
+  "chrome": "Chrome/158.0.8127.18",
+  "renderers": 7,
+  "firstNavigationMs": 2384.7,
+  "pageRenderers": 8,
+  "idleKiB": {
+    "relay": 12756,
+    "connector": 8640
+  },
+  "extractReply": {
+    "bytes": 119,
+    "tokens": 36
+  },
+  "extractMs": {
+    "n": 1000,
+    "p50": 8.174,
+    "p95": 8.936,
+    "p99": 9.402,
+    "p999": 11.299
+  },
+  "extractResources": {
+    "cpuTicks": 397,
+    "wallMs": 8606,
+    "clientRelayKiB": {
+      "n": 200,
+      "p50": 21900,
+      "p95": 21972,
+      "p99": 21980
+    },
+    "cpuPctOneCore": 46.13
+  },
+  "discoverReply": {
+    "bytes": 367,
+    "tokens": 125
+  },
+  "discoverMs": {
+    "n": 1000,
+    "p50": 8.545,
+    "p95": 9.594,
+    "p99": 10.528,
+    "p999": 13.962
+  },
+  "discoverResources": {
+    "cpuTicks": 369,
+    "wallMs": 8987,
+    "clientRelayKiB": {
+      "n": 200,
+      "p50": 22160,
+      "p95": 22204,
+      "p99": 22204
+    },
+    "cpuPctOneCore": 41.06
+  },
+  "fillReply": {
+    "bytes": 410,
+    "tokens": 143
+  },
+  "fillMs": {
+    "n": 100,
+    "p50": 246.415,
+    "p95": 248.771,
+    "p99": 249.463
+  },
+  "fillResources": {
+    "cpuTicks": 146,
+    "wallMs": 25652,
+    "clientRelayKiB": {
+      "n": 20,
+      "p50": 22856,
+      "p95": 22860
+    },
+    "cpuPctOneCore": 5.69
+  },
+  "workflowReply": {
+    "bytes": 1182,
+    "tokens": 420
+  },
+  "workflowMs": {
+    "n": 100,
+    "p50": 1043.027,
+    "p95": 1958.126,
+    "p99": 1999.16
+  },
+  "workflowResources": {
+    "cpuTicks": 306,
+    "wallMs": 117004,
+    "clientRelayKiB": {
+      "n": 20,
+      "p50": 23032,
+      "p95": 23116
+    },
+    "cpuPctOneCore": 2.62
+  },
+  "afterKiB": {
+    "relay": 14436,
+    "connector": 8652
+  },
+  "finalRenderers": 6
+}
