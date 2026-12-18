@@ -1,3 +1,5 @@
+mod broker;
+mod artifact;
 mod protection;
 mod workflow;
 mod browse;
@@ -1197,7 +1199,28 @@ fn execute_command(
     cmd: &Value,
     term_flag: &AtomicBool,
 ) -> Value {
-    if matches!(cmd.get("op").and_then(Value::as_str),Some("workflow"|"resume")){return workflow::run(engine,cmd,term_flag);}
+    match cmd["op"].as_str(){
+        Some("revokeFixture")=>{
+            if cmd.as_object().is_some_and(|o|o.keys().all(|k|matches!(k.as_str(),"op"|"id"))){
+                let revoked=engine.fixture_api.take().is_some();
+                return json!({"id":cmd["id"],"op":"revokeFixture","ok":true,"modelCalls":0,"result":{"revoked":revoked}})
+            }
+            return make_error_response(cmd.get("id").cloned(),Some("revokeFixture"),"MALFORMED_INPUT","Invalid parameters",None)
+        }
+        Some("compile"|"invoke"|"subscribe"|"unsubscribe"|"forget"|"listen")=>{
+            let r=artifact::command(engine,cmd,term_flag);
+            return artifact::emit(engine,cmd,r,term_flag)
+        }
+        Some("workflow"|"resume")=>{
+            let r=workflow::run(engine,cmd,term_flag);
+            return artifact::emit(engine,cmd,r,term_flag)
+        }
+        Some("api")=>{
+            let r=engine.execute(cmd);
+            return artifact::emit(engine,cmd,r,term_flag)
+        }
+        _=>()
+    }
     if cmd.get("op").and_then(Value::as_str)==Some("program") { return program::run(engine,cmd,term_flag); }
     let is_replay = cmd
         .get("op")

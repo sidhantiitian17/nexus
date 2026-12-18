@@ -646,23 +646,28 @@ fn run_sandbox_probe() -> Result<Value, WorkerError> {
 }
 
 pub(crate) struct FixtureServer {
-    capability:Option<Arc<String>>,
+    capability:Option<crate::broker::Grant>,
     port: u16,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl FixtureServer {
-    fn start() -> Result<Self, WorkerError> { Self::bind(None) }
+    fn start() -> Result<Self, WorkerError> { Self::bind(false) }
 
-    fn bind(capability:Option<Arc<String>>) -> Result<Self, WorkerError> {
-        let auth=capability.clone();
+    fn bind(protected:bool) -> Result<Self, WorkerError> {
+
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|_| WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
         let port = listener
             .local_addr()
             .map_err(|_| WorkerError::new(WorkerErrorCode::ExecutionFailed))?
             .port();
+        let (capability,auth)=if protected{
+            let (grant,verifier)=crate::broker::Grant::issue(port)
+                .ok_or_else(||WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
+            (Some(grant),Some(verifier))
+        }else{(None,None)};
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
 
@@ -674,7 +679,7 @@ impl FixtureServer {
                 if let Ok(mut sock) = stream {
                     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
                     let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
-                    handle_fixture_connection(&mut sock,auth.as_deref());
+                    handle_fixture_connection(&mut sock,auth.as_ref());
                 }
             }
         });
@@ -702,8 +707,8 @@ impl Drop for FixtureServer {
     }
 }
 
-fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&String>) {
-    let mut req_buf = [0u8; 4096];
+fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&ring::digest::Digest>) {
+    let mut req_buf = zeroize::Zeroizing::new([0u8; 4096]);
     let mut total = 0usize;
     while total < req_buf.len() {
         match sock.read(&mut req_buf[total..]) {
@@ -719,7 +724,7 @@ fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&String>) {
     }
 
     if let Some(expected)=auth{
-        if &req_buf[..total]!=expected.as_bytes(){return}
+        if ring::digest::digest(&ring::digest::SHA256,&req_buf[..total]).as_ref()!=expected.as_ref(){return}
     }
     let req_line = std::str::from_utf8(&req_buf[..total])
         .unwrap_or("")
@@ -1397,12 +1402,7 @@ pub(crate) fn local_fixture() -> FixtureServer { FixtureServer::start().unwrap()
 // Only the launcher can grant this contract. No URL, headers, redirects or credentials.
 impl FixtureServer {
     pub(crate) fn grant() -> Option<Self> {
-        // Session-local capability for the fixture only. No caller credential material.
-        let mut key=[0u8;32];
-        std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
-        let token:String=key.iter().map(|b|format!("{b:02x}")).collect();
-        let req=format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
-        Self::bind(Some(Arc::new(req))).ok()
+        Self::bind(true).ok()
     }
 
     pub(crate) fn health(&self) -> std::io::Result<bool> {
@@ -1411,7 +1411,7 @@ impl FixtureServer {
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
         let Some(req)=&self.capability else{return Ok(false)};
-        sock.write_all(req.as_bytes())?;
+        req.send(&mut sock)?;
         let mut bytes = Vec::new();
         sock.take(1024).read_to_end(&mut bytes)?;
         Ok(bytes == b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}")

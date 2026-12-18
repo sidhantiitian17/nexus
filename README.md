@@ -6,7 +6,7 @@ Chrome DevTools Protocol pipes. Start with [AGENTS.md](AGENTS.md),
 
 ## Fresh checkout
 
-Linux x86-64 and Google Chrome at `/usr/bin/google-chrome` are required
+Linux x86-64 and Google Chrome at `/opt/google/chrome/chrome` are required
 for browser execution. Install a C compiler, linker and common build tools.
 Use the project-local Rust installer below on a new machine. The first
 build fetches the locked dependencies. No host deployment is needed.
@@ -27,6 +27,40 @@ in a virtual environment before running them. The initial tokenizer setup
 requires network access. Stock Browse comparison requires separate research
 dependencies. See [UPSTREAM.md](UPSTREAM.md) for the pinned revision.
 
+
+## Phase 5 development interface
+
+A version 1 recipe binds booleans, integers or strings to instruction fields.
+Use only non-secret values. Save the recipe and returned digest in your own
+project file. In a new process send the same compile request with the
+expected digest to rebuild the session-local plan under current grants.
+Compiled instructions are never loaded as untrusted bytecode.
+
+```json
+{"op":"compile","recipe":{"version":1,"bindings":{"offset":1000},"steps":[{"op":"at","us":{"var":"offset"}}]}}
+```
+
+Use the returned digest in the following commands in the same JSONL session.
+
+```json
+{"op":"invoke","digest":"<digest>"}
+{"op":"subscribe","digest":"<digest>","event":{"kind":"deadline","afterUs":5000}}
+{"op":"listen","digest":"<digest>"}
+{"op":"unsubscribe","digest":"<digest>"}
+{"op":"forget","digest":"<digest>"}
+```
+
+Up to 16 plans may be cached per process. Text and mutation subscriptions
+use browser events during an explicit listen. Deadline offsets start at
+listen. Health and completed subscriptions react to successful top-level
+commands. Reactions do not recurse. Use separate processes for independent
+concurrent sessions. Only read-only waits may use `retryWait` with 1–3 attempts.
+
+The opt-in fixture health request uses a destination-bound encrypted
+in-memory capability. `{"op":"revokeFixture"}` drops that grant for the
+session. There is no credential import, external API discovery or model
+provider connection in this build. See [verification](bench/PHASE5.md)
+and [remaining work](TASKS.md).
 
 ## Phase 4 controls
 

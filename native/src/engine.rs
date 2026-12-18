@@ -546,6 +546,7 @@ struct OpSuccess {
 }
 
 pub struct Engine {
+    pub(crate) store:crate::artifact::Store,
     pub(crate) policy:Option<crate::protection::Policy>,
     pub(crate) precision:bool,
     pub(crate) eager:bool,
@@ -572,6 +573,7 @@ impl Engine {
             chrome: None,
             closed: false,
             epoch: 0,
+            store:Default::default(),
             policy:None,precision:false,eager:false,paused:None,
             fixture_api: None,
             snapshot: Default::default(),

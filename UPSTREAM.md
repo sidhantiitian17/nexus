@@ -67,7 +67,7 @@ Use guarded.json for the corrected two-way baseline and validated.json for
 the three-way parity run.
 
 Reconstruct variants with `bash scripts/build-abc.sh`. The script reverses
-bench/variants/phase3-to-phase4.patch, c-to-phase3.patch, b-to-c.patch and a-to-b.patch on temporary copies and verifies
+bench/variants/phase4-to-phase5.patch, phase3-to-phase4.patch, c-to-phase3.patch, b-to-c.patch and a-to-b.patch on temporary copies and verifies
 all source digests before building. Use --check for source verification only.
 The scripts expect the project-local Rust environment and existing locked
 dependencies. Run python3 bench/abc.py for parity, python3 bench/profile_abc.py

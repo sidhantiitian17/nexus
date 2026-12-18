@@ -40,6 +40,12 @@ enum Step {
         count: u8,
         steps: Vec<Step>,
     },
+    RetryWait {
+        target: String,
+        text: String,
+        ms: u64,
+        attempts: u8,
+    },
     Health {},
     Checkpoint {},
 }
@@ -48,7 +54,9 @@ pub struct Checkpoint {
     pc: usize,
     start: u64,
 }
-enum Instr {
+#[derive(Clone)]
+pub(crate) enum Instr {
+    Retry(Value, u8),
     Pause,
     Run(Value),
     Branch(Value, usize),
@@ -87,6 +95,22 @@ fn compile(steps: &[Step], out: &mut Vec<Instr>, depth: u8, engine: &Engine) -> 
                 json!({"op":"api","contract":"fixture.health"})
             }
             Step::Observe {} => json!({"op":"observe"}),
+            Step::RetryWait {
+                target,
+                text,
+                ms,
+                attempts,
+            } if protection::id(target)
+                && !text.is_empty()
+                && (10..=2000).contains(ms)
+                && (1..=3).contains(attempts) =>
+            {
+                out.push(Instr::Retry(
+                    json!({"op":"wait","event":"text","target":target,"text":text,"timeoutMs":ms}),
+                    *attempts,
+                ));
+                continue;
+            }
             Step::Wait { target, text, ms }
                 if protection::id(target) && !text.is_empty() && (10..=5000).contains(ms) =>
             {
@@ -131,6 +155,30 @@ fn compile(steps: &[Step], out: &mut Vec<Instr>, depth: u8, engine: &Engine) -> 
     (out.len() <= 128).then_some(())
 }
 
+pub(crate) fn prepare(engine: &Engine, raw: &Value) -> Option<Vec<Instr>> {
+    let steps = serde_json::from_value::<Vec<Step>>(raw.clone()).ok()?;
+    let mut code = Vec::new();
+    compile(&steps, &mut code, 0, engine)?;
+    if code.is_empty() {
+        return None;
+    }
+    for (i, inst) in code.iter().enumerate() {
+        // Resume only a verification suffix. Never save or replay an input.
+        if matches!(inst, Instr::Pause)
+            && (i + 1 == code.len()
+                || code[i + 1..].iter().any(|v| match v {
+                    Instr::Run(cmd) => {
+                        !matches!(cmd["op"].as_str(), Some("observe" | "wait" | "assert"))
+                    }
+                    Instr::Pause => true,
+                    _ => false,
+                }))
+        {
+            return None;
+        }
+    }
+    Some(code)
+}
 pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
     let fail = |code, pc| {
         make_error_response(
@@ -141,7 +189,7 @@ pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
             Some(json!({"pc":pc,"modelCalls":0,"retrySafe":false})),
         )
     };
-    let (mut code, mut pc, start) = if cmd["op"] == "resume" {
+    let (code, pc, start) = if cmd["op"] == "resume" {
         if !cmd
             .as_object()
             .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "id" | "op")))
@@ -153,34 +201,36 @@ pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
         };
         (saved.code, saved.pc, saved.start)
     } else {
-        let mut code = Vec::new();
-        let valid = cmd.as_object().is_some_and(|obj| {
-            obj.keys()
+        if !cmd.as_object().is_some_and(|o| {
+            o.keys()
                 .all(|k| matches!(k.as_str(), "id" | "op" | "steps"))
-        }) && serde_json::from_value::<Vec<Step>>(cmd["steps"].clone())
-            .ok()
-            .and_then(|steps| compile(&steps, &mut code, 0, engine))
-            .is_some();
-        if !valid || code.is_empty() {
+        }) {
             return fail("INVALID_WORKFLOW", 0);
         }
-        for (i, inst) in code.iter().enumerate() {
-            // Resume only a verification suffix. Never save or replay an input.
-            if matches!(inst, Instr::Pause)
-                && (i + 1 == code.len()
-                    || code[i + 1..].iter().any(|v| match v {
-                        Instr::Run(cmd) => {
-                            !matches!(cmd["op"].as_str(), Some("observe" | "wait" | "assert"))
-                        }
-                        Instr::Pause => true,
-                        _ => false,
-                    }))
-            {
-                return fail("INVALID_WORKFLOW", 0);
-            }
-        }
+        let Some(code) = prepare(engine, &cmd["steps"]) else {
+            return fail("INVALID_WORKFLOW", 0);
+        };
         engine.paused = None;
         (code, 0, program::mono_ns())
+    };
+    execute(engine, cmd, stop, code, pc, start)
+}
+pub(crate) fn execute(
+    engine: &mut Engine,
+    cmd: &Value,
+    stop: &AtomicBool,
+    mut code: Vec<Instr>,
+    mut pc: usize,
+    start: u64,
+) -> Value {
+    let fail = |code, pc| {
+        make_error_response(
+            cmd.get("id").cloned(),
+            Some("workflow"),
+            code,
+            "Workflow stopped",
+            Some(json!({"pc":pc,"modelCalls":0,"retrySafe":false})),
+        )
     };
     let mut log = Vec::new();
     let mut pacing = 0;
@@ -213,7 +263,7 @@ pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
                 pc = *dest;
                 continue;
             }
-            Instr::Branch(cmd, _) | Instr::Run(cmd) => cmd.clone(),
+            Instr::Retry(cmd, _) | Instr::Branch(cmd, _) | Instr::Run(cmd) => cmd.clone(),
         };
         if args["op"] != "api" {
             args["timeoutMs"] = json!(args["timeoutMs"]
@@ -237,6 +287,12 @@ pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
             ok
         ]));
         if !ok {
+            if let Instr::Retry(_, left) = &mut code[pc] {
+                if *left > 1 && r["error"]["code"] == "TIMEOUT" {
+                    *left -= 1;
+                    continue;
+                }
+            }
             if let Instr::Branch(_, dest) = &code[pc] {
                 if r["error"]["code"] == "ASSERTION_FAILED" {
                     pc = *dest;

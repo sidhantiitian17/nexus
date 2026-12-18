@@ -32,4 +32,13 @@ Include this file, the Browse MIT text and the files under
 native/notices with any release containing these helpers. Keep the headers
 in source distributions. The research-only Browse executable, Rust driver
 harness, npm and tokenizer tooling are separate builds and are excluded from
-this runtime inventory. No new Cargo dependency was added to Nexus.
+this runtime inventory. The Phase 4 import did not add a Cargo dependency.
+
+## Phase 5 native dependencies
+
+The Phase 5 draft adds ring for artifact hashes and authenticated encryption,
+and zeroize for temporary secret buffers. See the locked versions in
+native/Cargo.lock. Distribution notices include the full ring and BoringSSL
+texts and nested license files in native/notices/ring-0.17.14, plus
+native/notices/zeroize-1.9.1, native/notices/getrandom-0.2.17 and
+native/notices/untrusted-0.9.0.

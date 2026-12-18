@@ -1,0 +1,952 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9,6 +9,16 @@
+ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+ 
+ [[package]]
++name = "cc"
++version = "1.11.2"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "33ef9e3e8154a45c7a95cff4c1299702106ad94062d7bb85fdc5d3a5afd91d45"
++dependencies = [
++ "find-msvc-tools",
++ "shlex",
++]
++
++[[package]]
+ name = "cfg-if"
+ version = "1.0.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -32,7 +42,7 @@
+ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+ dependencies = [
+  "libc",
+- "windows-sys",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -42,12 +52,29 @@
+ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+ 
+ [[package]]
++name = "find-msvc-tools"
++version = "0.1.15"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
++
++[[package]]
+ name = "form_urlencoded"
+ version = "1.2.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
+ dependencies = [
+  "percent-encoding",
++]
++
++[[package]]
++name = "getrandom"
++version = "0.2.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
++dependencies = [
++ "cfg-if",
++ "libc",
++ "wasi",
+ ]
+ 
+ [[package]]
+@@ -200,11 +227,13 @@
+ version = "0.1.0"
+ dependencies = [
+  "libc",
++ "ring",
+  "serde",
+  "serde_json",
+  "signal-hook",
+  "tempfile",
+  "url",
++ "zeroize",
+ ]
+ 
+ [[package]]
+@@ -253,6 +282,20 @@
+ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+ 
+ [[package]]
++name = "ring"
++version = "0.17.14"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a4689e6c2294d81e88dc6261c768b63bc4fcdb852be6d1352498b114f61383b7"
++dependencies = [
++ "cc",
++ "cfg-if",
++ "getrandom 0.2.17",
++ "libc",
++ "untrusted",
++ "windows-sys 0.52.0",
++]
++
++[[package]]
+ name = "rustix"
+ version = "1.1.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -262,7 +305,7 @@
+  "errno",
+  "libc",
+  "linux-raw-sys",
+- "windows-sys",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -309,6 +352,12 @@
+ ]
+ 
+ [[package]]
++name = "shlex"
++version = "2.0.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
++
++[[package]]
+ name = "signal-hook"
+ version = "0.3.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -369,10 +418,10 @@
+ checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+ dependencies = [
+  "fastrand",
+- "getrandom",
++ "getrandom 0.4.4",
+  "once_cell",
+  "rustix",
+- "windows-sys",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -390,6 +439,12 @@
+ version = "1.0.27"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
++
++[[package]]
++name = "untrusted"
++version = "0.9.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
+ 
+ [[package]]
+ name = "url"
+@@ -419,6 +474,12 @@
+ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
+ 
+ [[package]]
++name = "wasi"
++version = "0.11.1+wasi-snapshot-preview1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
++
++[[package]]
+ name = "windows-link"
+ version = "0.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -426,12 +487,85 @@
+ 
+ [[package]]
+ name = "windows-sys"
++version = "0.52.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
++dependencies = [
++ "windows-targets",
++]
++
++[[package]]
++name = "windows-sys"
+ version = "0.61.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
+ dependencies = [
+  "windows-link",
+ ]
++
++[[package]]
++name = "windows-targets"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
++dependencies = [
++ "windows_aarch64_gnullvm",
++ "windows_aarch64_msvc",
++ "windows_i686_gnu",
++ "windows_i686_gnullvm",
++ "windows_i686_msvc",
++ "windows_x86_64_gnu",
++ "windows_x86_64_gnullvm",
++ "windows_x86_64_msvc",
++]
++
++[[package]]
++name = "windows_aarch64_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "32a4622180e7a0ec044bb555404c800bc9fd9ec262ec147edd5989ccd0c02cd3"
++
++[[package]]
++name = "windows_aarch64_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "09ec2a7bb152e2252b53fa7803150007879548bc709c039df7627cabbd05d469"
++
++[[package]]
++name = "windows_i686_gnu"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8e9b5ad5ab802e97eb8e295ac6720e509ee4c243f69d781394014ebfe8bbfa0b"
++
++[[package]]
++name = "windows_i686_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "0eee52d38c090b3caa76c563b86c3a4bd71ef1a819287c19d586d7334ae8ed66"
++
++[[package]]
++name = "windows_i686_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "240948bc05c5e7c6dabba28bf89d89ffce3e303022809e73deaefe4f6ec56c66"
++
++[[package]]
++name = "windows_x86_64_gnu"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "147a5c80aabfbf0c7d901cb5895d1de30ef2907eb21fbbab29ca94c5b08b1a78"
++
++[[package]]
++name = "windows_x86_64_gnullvm"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "24d5b23dc417412679681396f2b49f3de8c1473deb516bd34410872eff51ed0d"
++
++[[package]]
++name = "windows_x86_64_msvc"
++version = "0.52.6"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+ 
+ [[package]]
+ name = "writeable"
+@@ -484,6 +618,12 @@
+ ]
+ 
+ [[package]]
++name = "zeroize"
++version = "1.9.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e13084392c5e4bc371903e2935a5eaeed24905a7511356b883835e18a78f6879"
++
++[[package]]
+ name = "zerotrie"
+ version = "0.2.5"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -10,3 +10,5 @@
+ signal-hook = "0.3"
+ tempfile = "3"
+ url = "2"
++ring = "0.17.14"
++zeroize = "1.9.0"
+--- /dev/null
++++ b/src/artifact.rs
+@@ -0,0 +1,289 @@
++// Portable artifacts contain validated, non-secret recipes. Raw opcodes are never trusted.
++use crate::{engine::Engine, make_error_response, program, workflow};
++use serde::Deserialize;
++use serde_json::{json, Value};
++use std::{collections::BTreeMap, sync::atomic::AtomicBool};
++
++#[derive(Default)]
++pub struct Store {
++    plans: BTreeMap<String, Vec<workflow::Instr>>,
++    subscriptions: BTreeMap<String, Event>,
++}
++#[derive(Deserialize, Clone)]
++#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
++enum Event {
++    Text {
++        target: String,
++        text: String,
++        ms: u64,
++    },
++    Mutation {
++        target: String,
++        ms: u64,
++    },
++    Deadline {
++        #[serde(rename = "afterUs")]
++        after: u64,
++    },
++    Health {},
++    Completed {},
++}
++impl Event {
++    fn valid(&self) -> bool {
++        match self {
++            Event::Text { target, text, ms } => {
++                crate::protection::id(target)
++                    && !text.is_empty()
++                    && text.len() <= 512
++                    && (10..=5000).contains(ms)
++            }
++            Event::Mutation { target, ms } => {
++                crate::protection::id(target) && (10..=5000).contains(ms)
++            }
++            Event::Deadline { after } => *after <= 5_000_000,
++            _ => true,
++        }
++    }
++}
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Recipe {
++    version: u32,
++    #[serde(default)]
++    bindings: BTreeMap<String, Value>,
++    steps: Vec<Value>,
++}
++fn scalar(v: &Value) -> bool {
++    v.is_boolean() || v.is_i64() || v.as_str().is_some_and(|s| s.len() <= 4096)
++}
++fn resolve(
++    v: &mut Value,
++    vars: &BTreeMap<String, Value>,
++    depth: usize,
++    budget: &mut usize,
++) -> Option<()> {
++    if depth > 20 {
++        return None;
++    }
++    match v {
++        Value::Object(o) if o.contains_key("var") => {
++            if o.len() != 1 {
++                return None;
++            }
++            let x = vars.get(o["var"].as_str()?)?;
++            *budget = budget.checked_sub(x.as_str().map_or(8, str::len))?;
++            *v = x.clone()
++        }
++        Value::Object(o) => {
++            for (k, x) in o {
++                if matches!(k.as_str(), "op" | "target") && !x.is_string() {
++                    return None;
++                }
++                resolve(x, vars, depth + 1, budget)?;
++            }
++        }
++        Value::Array(a) => {
++            for x in a {
++                resolve(x, vars, depth + 1, budget)?
++            }
++        }
++        _ => {}
++    }
++    Some(())
++}
++fn lower(steps: Vec<Value>, depth: usize) -> Option<Vec<Value>> {
++    if depth > 6 {
++        return None;
++    }
++    let mut out = vec![];
++    for mut step in steps {
++        match step["op"].as_str()? {
++            "choose" => {
++                let obj = step.as_object()?;
++                if obj.len() != 4 {
++                    return None;
++                }
++                let flag = obj.get("condition")?.as_bool()?;
++                let left = lower(obj.get("then")?.as_array()?.clone(), depth + 1)?;
++                let right = lower(obj.get("otherwise")?.as_array()?.clone(), depth + 1)?;
++                out.extend(if flag { left } else { right });
++            }
++            _ => {
++                for key in ["then", "otherwise", "steps"] {
++                    if let Some(val) = step.get_mut(key) {
++                        *val = Value::Array(lower(val.take().as_array()?.clone(), depth + 1)?);
++                    }
++                }
++                out.push(step)
++            }
++        }
++        if out.len() > 128 {
++            return None;
++        }
++    }
++    Some(out)
++}
++fn digest(raw: &[u8]) -> String {
++    ring::digest::digest(&ring::digest::SHA256, raw)
++        .as_ref()
++        .iter()
++        .map(|x| format!("{x:02x}"))
++        .collect()
++}
++fn prepare(engine: &Engine, recipe: &Value) -> Option<(String, Vec<workflow::Instr>)> {
++    let bytes = serde_json::to_vec(recipe).ok()?;
++    if bytes.len() > 65536 {
++        return None;
++    }
++    let mut r: Recipe = serde_json::from_value(recipe.clone()).ok()?;
++    if r.version != 1 || r.bindings.len() > 32 || !r.bindings.values().all(scalar) {
++        return None;
++    }
++    let mut budget = 65536;
++    for v in &mut r.steps {
++        resolve(v, &r.bindings, 0, &mut budget)?
++    }
++    let steps = lower(r.steps, 0)?;
++    let code = workflow::prepare(engine, &Value::Array(steps))?;
++    Some((digest(&bytes), code))
++}
++fn fail(cmd: &Value, reason: &'static str) -> Value {
++    make_error_response(
++        cmd.get("id").cloned(),
++        cmd["op"].as_str(),
++        reason,
++        "Artifact operation stopped",
++        None,
++    )
++}
++pub fn command(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
++    let invalid = || fail(cmd, "INVALID_ARTIFACT");
++    let op = cmd["op"].as_str().unwrap_or("");
++    let exact = |fields: &[&str]| {
++        cmd.as_object().is_some_and(|o| {
++            o.keys()
++                .all(|k| matches!(k.as_str(), "op" | "id") || fields.contains(&k.as_str()))
++        })
++    };
++    let success = |r: Value| json!({"op":op,"id":cmd["id"],"ok":true,"result":r,"modelCalls":0});
++    if op == "compile" {
++        if !exact(&["recipe", "digest"]) {
++            return invalid();
++        }
++        let Some((key, code)) = prepare(engine, &cmd["recipe"]) else {
++            return invalid();
++        };
++        if cmd.get("digest").is_some_and(|v| v != &key) {
++            return invalid();
++        }
++        let plans = &mut engine.store.plans;
++        if plans.len() >= 16 && !plans.contains_key(&key) {
++            return fail(cmd, "STORE_FULL");
++        }
++        let count = code.len();
++        plans.insert(key.clone(), code);
++        return success(json!({"digest":key,"instructions":count,"version":1}));
++    }
++    let Some(key) = cmd["digest"].as_str() else {
++        return invalid();
++    };
++    if !engine.store.plans.contains_key(key) {
++        return invalid();
++    }
++    if op == "subscribe" && exact(&["digest", "event"]) {
++        let Ok(ev) = serde_json::from_value::<Event>(cmd["event"].clone()) else {
++            return invalid();
++        };
++        if !ev.valid() || matches!(ev, Event::Health {}) && engine.fixture_api.is_none() {
++            return invalid();
++        }
++        engine.store.subscriptions.insert(key.to_owned(), ev);
++        return success(json!({"armed":true}));
++    }
++    if !exact(&["digest"]) {
++        return invalid();
++    }
++    match op {
++        "forget" => {
++            engine.store.plans.remove(key);
++            engine.store.subscriptions.remove(key);
++            success(json!({"removed":true}))
++        }
++        "unsubscribe" => {
++            success(json!({"removed":engine.store.subscriptions.remove(key).is_some()}))
++        }
++        "listen" => {
++            let Some(ev) = engine.store.subscriptions.get(key).cloned() else {
++                return invalid();
++            };
++            let wait = match ev {
++                Event::Text { target, text, ms } => {
++                    json!({"op":"wait","event":"text","target":target,"text":text,"timeoutMs":ms})
++                }
++                Event::Mutation { target, ms } => {
++                    json!({"op":"wait","event":"dom_change","target":target,"timeoutMs":ms})
++                }
++                Event::Deadline { after } => {
++                    if !program::scheduled(
++                        program::mono_ns() + after * 1000,
++                        stop,
++                        engine.precision,
++                    ) {
++                        return fail(cmd, "INTERRUPTED");
++                    }
++                    Value::Null
++                }
++                _ => return invalid(),
++            };
++            if !wait.is_null() && engine.execute(&wait)["ok"] != true {
++                return fail(cmd, "EVENT_MISSED");
++            }
++            execute(engine, cmd, key, stop)
++        }
++        "invoke" => execute(engine, cmd, key, stop),
++        _ => invalid(),
++    }
++}
++fn execute(engine: &mut Engine, cmd: &Value, key: &str, stop: &AtomicBool) -> Value {
++    let code = engine.store.plans[key].clone();
++    engine.paused = None;
++    workflow::execute(engine, cmd, stop, code, 0, program::mono_ns())
++}
++// Only top-level successful commands emit events. Reactions cannot recurse.
++pub fn emit(engine: &mut Engine, cmd: &Value, mut result: Value, stop: &AtomicBool) -> Value {
++    if result["ok"] != true
++        || engine.store.subscriptions.is_empty()
++        || result["result"]["paused"] == true
++    {
++        return result;
++    }
++    let keys: Vec<_> = engine
++        .store
++        .subscriptions
++        .iter()
++        .filter(|(_, ev)| match ev {
++            Event::Health {} => cmd["op"] == "api" && result["result"]["healthy"] == true,
++            Event::Completed {} => {
++                matches!(cmd["op"].as_str(), Some("workflow" | "resume" | "invoke"))
++            }
++            _ => false,
++        })
++        .map(|(k, _)| k.clone())
++        .collect();
++    let mut records = vec![];
++    for key in keys {
++        if stop.load(std::sync::atomic::Ordering::Relaxed) {
++            break;
++        }
++        let response = execute(engine, cmd, &key, stop);
++        let ok = response["ok"] == true;
++        records.push(json!({"digest":key,"ok":ok,"code":response["error"]["code"]}));
++        if !ok || response["result"]["paused"] == true {
++            break;
++        }
++    }
++    if !records.is_empty() {
++        result["reactions"] = Value::Array(records)
++    }
++    result
++}
+--- /dev/null
++++ b/src/broker.rs
+@@ -0,0 +1,81 @@
++// Session-only fixture grant. The caller can request an operation, never a token.
++use ring::{
++    aead, digest,
++    rand::{SecureRandom, SystemRandom},
++};
++use std::{
++    io::{self, Write},
++    net::{Ipv4Addr, SocketAddr, TcpStream},
++};
++use zeroize::Zeroizing;
++
++pub struct Grant {
++    key: aead::LessSafeKey,
++    sealed: Vec<u8>,
++    nonce: [u8; 12],
++    destination: SocketAddr,
++}
++impl Grant {
++    pub fn issue(port: u16) -> Option<(Self, digest::Digest)> {
++        let rand = SystemRandom::new();
++        let mut raw = Zeroizing::new([0u8; 32]);
++        rand.fill(&mut raw[..]).ok()?;
++        let key = aead::LessSafeKey::new(aead::UnboundKey::new(&aead::AES_256_GCM, &raw[..]).ok()?);
++        let mut nonce = [0; 12];
++        rand.fill(&mut nonce).ok()?;
++        rand.fill(&mut raw[..]).ok()?;
++        let mut req = Zeroizing::new(Vec::with_capacity(256));
++        req.extend_from_slice(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ");
++        for b in raw.iter() {
++            write!(req, "{b:02x}").ok()?;
++        }
++        req.extend_from_slice(b"\r\nConnection: close\r\n\r\n");
++        let verifier = digest::digest(&digest::SHA256, &req);
++        // One encryption per fresh key. The listener retains only the request digest.
++        key.seal_in_place_append_tag(
++            aead::Nonce::assume_unique_for_key(nonce),
++            aead::Aad::from(port.to_be_bytes()),
++            &mut *req,
++        )
++        .ok()?;
++        Some((
++            Self {
++                key,
++                sealed: std::mem::take(&mut *req),
++                nonce,
++                destination: (Ipv4Addr::LOCALHOST, port).into(),
++            },
++            verifier,
++        ))
++    }
++    pub fn send(&self, sock: &mut TcpStream) -> io::Result<()> {
++        if sock.peer_addr()? != self.destination {
++            return Err(io::ErrorKind::PermissionDenied.into());
++        }
++        let mut buf = Zeroizing::new(self.sealed.clone());
++        let req = self
++            .key
++            .open_in_place(
++                aead::Nonce::assume_unique_for_key(self.nonce),
++                aead::Aad::from(self.destination.port().to_be_bytes()),
++                &mut buf,
++            )
++            .map_err(|_| io::ErrorKind::PermissionDenied)?;
++        sock.write_all(req)
++    }
++}
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn rejects_wrong_endpoint_and_ciphertext() {
++        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
++        let addr = listener.local_addr().unwrap();
++        let mut sock = TcpStream::connect(addr).unwrap();
++        let (other, _) = Grant::issue(addr.port() ^ 1).unwrap();
++        assert!(other.send(&mut sock).is_err());
++        let (mut grant, _) = Grant::issue(addr.port()).unwrap();
++        grant.sealed[0] ^= 1;
++        assert!(grant.send(&mut sock).is_err());
++    }
++}
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -546,6 +546,7 @@
+ }
+ 
+ pub struct Engine {
++    pub(crate) store:crate::artifact::Store,
+     pub(crate) policy:Option<crate::protection::Policy>,
+     pub(crate) precision:bool,
+     pub(crate) eager:bool,
+@@ -572,6 +573,7 @@
+             chrome: None,
+             closed: false,
+             epoch: 0,
++            store:Default::default(),
+             policy:None,precision:false,eager:false,paused:None,
+             fixture_api: None,
+             snapshot: Default::default(),
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,5 @@
++mod broker;
++mod artifact;
+ mod protection;
+ mod workflow;
+ mod browse;
+@@ -1197,7 +1199,28 @@
+     cmd: &Value,
+     term_flag: &AtomicBool,
+ ) -> Value {
+-    if matches!(cmd.get("op").and_then(Value::as_str),Some("workflow"|"resume")){return workflow::run(engine,cmd,term_flag);}
++    match cmd["op"].as_str(){
++        Some("revokeFixture")=>{
++            if cmd.as_object().is_some_and(|o|o.keys().all(|k|matches!(k.as_str(),"op"|"id"))){
++                let revoked=engine.fixture_api.take().is_some();
++                return json!({"id":cmd["id"],"op":"revokeFixture","ok":true,"modelCalls":0,"result":{"revoked":revoked}})
++            }
++            return make_error_response(cmd.get("id").cloned(),Some("revokeFixture"),"MALFORMED_INPUT","Invalid parameters",None)
++        }
++        Some("compile"|"invoke"|"subscribe"|"unsubscribe"|"forget"|"listen")=>{
++            let r=artifact::command(engine,cmd,term_flag);
++            return artifact::emit(engine,cmd,r,term_flag)
++        }
++        Some("workflow"|"resume")=>{
++            let r=workflow::run(engine,cmd,term_flag);
++            return artifact::emit(engine,cmd,r,term_flag)
++        }
++        Some("api")=>{
++            let r=engine.execute(cmd);
++            return artifact::emit(engine,cmd,r,term_flag)
++        }
++        _=>()
++    }
+     if cmd.get("op").and_then(Value::as_str)==Some("program") { return program::run(engine,cmd,term_flag); }
+     let is_replay = cmd
+         .get("op")
+--- a/src/worker.rs
++++ b/src/worker.rs
+@@ -646,23 +646,28 @@
+ }
+ 
+ pub(crate) struct FixtureServer {
+-    capability:Option<Arc<String>>,
++    capability:Option<crate::broker::Grant>,
+     port: u16,
+     stop: Arc<AtomicBool>,
+     handle: Option<JoinHandle<()>>,
+ }
+ 
+ impl FixtureServer {
+-    fn start() -> Result<Self, WorkerError> { Self::bind(None) }
+-
+-    fn bind(capability:Option<Arc<String>>) -> Result<Self, WorkerError> {
+-        let auth=capability.clone();
++    fn start() -> Result<Self, WorkerError> { Self::bind(false) }
++
++    fn bind(protected:bool) -> Result<Self, WorkerError> {
++
+         let listener = TcpListener::bind("127.0.0.1:0")
+             .map_err(|_| WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
+         let port = listener
+             .local_addr()
+             .map_err(|_| WorkerError::new(WorkerErrorCode::ExecutionFailed))?
+             .port();
++        let (capability,auth)=if protected{
++            let (grant,verifier)=crate::broker::Grant::issue(port)
++                .ok_or_else(||WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
++            (Some(grant),Some(verifier))
++        }else{(None,None)};
+         let stop = Arc::new(AtomicBool::new(false));
+         let stop_flag = Arc::clone(&stop);
+ 
+@@ -674,7 +679,7 @@
+                 if let Ok(mut sock) = stream {
+                     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                     let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+-                    handle_fixture_connection(&mut sock,auth.as_deref());
++                    handle_fixture_connection(&mut sock,auth.as_ref());
+                 }
+             }
+         });
+@@ -702,8 +707,8 @@
+     }
+ }
+ 
+-fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&String>) {
+-    let mut req_buf = [0u8; 4096];
++fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&ring::digest::Digest>) {
++    let mut req_buf = zeroize::Zeroizing::new([0u8; 4096]);
+     let mut total = 0usize;
+     while total < req_buf.len() {
+         match sock.read(&mut req_buf[total..]) {
+@@ -719,7 +724,7 @@
+     }
+ 
+     if let Some(expected)=auth{
+-        if &req_buf[..total]!=expected.as_bytes(){return}
++        if ring::digest::digest(&ring::digest::SHA256,&req_buf[..total]).as_ref()!=expected.as_ref(){return}
+     }
+     let req_line = std::str::from_utf8(&req_buf[..total])
+         .unwrap_or("")
+@@ -1397,12 +1402,7 @@
+ // Only the launcher can grant this contract. No URL, headers, redirects or credentials.
+ impl FixtureServer {
+     pub(crate) fn grant() -> Option<Self> {
+-        // Session-local capability for the fixture only. No caller credential material.
+-        let mut key=[0u8;32];
+-        std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut key).ok()?;
+-        let token:String=key.iter().map(|b|format!("{b:02x}")).collect();
+-        let req=format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
+-        Self::bind(Some(Arc::new(req))).ok()
++        Self::bind(true).ok()
+     }
+ 
+     pub(crate) fn health(&self) -> std::io::Result<bool> {
+@@ -1411,7 +1411,7 @@
+         sock.set_read_timeout(Some(timeout))?;
+         sock.set_write_timeout(Some(timeout))?;
+         let Some(req)=&self.capability else{return Ok(false)};
+-        sock.write_all(req.as_bytes())?;
++        req.send(&mut sock)?;
+         let mut bytes = Vec::new();
+         sock.take(1024).read_to_end(&mut bytes)?;
+         Ok(bytes == b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}")
+--- a/src/workflow.rs
++++ b/src/workflow.rs
+@@ -40,6 +40,12 @@
+         count: u8,
+         steps: Vec<Step>,
+     },
++    RetryWait {
++        target: String,
++        text: String,
++        ms: u64,
++        attempts: u8,
++    },
+     Health {},
+     Checkpoint {},
+ }
+@@ -48,7 +54,9 @@
+     pc: usize,
+     start: u64,
+ }
+-enum Instr {
++#[derive(Clone)]
++pub(crate) enum Instr {
++    Retry(Value, u8),
+     Pause,
+     Run(Value),
+     Branch(Value, usize),
+@@ -87,6 +95,22 @@
+                 json!({"op":"api","contract":"fixture.health"})
+             }
+             Step::Observe {} => json!({"op":"observe"}),
++            Step::RetryWait {
++                target,
++                text,
++                ms,
++                attempts,
++            } if protection::id(target)
++                && !text.is_empty()
++                && (10..=2000).contains(ms)
++                && (1..=3).contains(attempts) =>
++            {
++                out.push(Instr::Retry(
++                    json!({"op":"wait","event":"text","target":target,"text":text,"timeoutMs":ms}),
++                    *attempts,
++                ));
++                continue;
++            }
+             Step::Wait { target, text, ms }
+                 if protection::id(target) && !text.is_empty() && (10..=5000).contains(ms) =>
+             {
+@@ -131,6 +155,30 @@
+     (out.len() <= 128).then_some(())
+ }
+ 
++pub(crate) fn prepare(engine: &Engine, raw: &Value) -> Option<Vec<Instr>> {
++    let steps = serde_json::from_value::<Vec<Step>>(raw.clone()).ok()?;
++    let mut code = Vec::new();
++    compile(&steps, &mut code, 0, engine)?;
++    if code.is_empty() {
++        return None;
++    }
++    for (i, inst) in code.iter().enumerate() {
++        // Resume only a verification suffix. Never save or replay an input.
++        if matches!(inst, Instr::Pause)
++            && (i + 1 == code.len()
++                || code[i + 1..].iter().any(|v| match v {
++                    Instr::Run(cmd) => {
++                        !matches!(cmd["op"].as_str(), Some("observe" | "wait" | "assert"))
++                    }
++                    Instr::Pause => true,
++                    _ => false,
++                }))
++        {
++            return None;
++        }
++    }
++    Some(code)
++}
+ pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
+     let fail = |code, pc| {
+         make_error_response(
+@@ -141,7 +189,7 @@
+             Some(json!({"pc":pc,"modelCalls":0,"retrySafe":false})),
+         )
+     };
+-    let (mut code, mut pc, start) = if cmd["op"] == "resume" {
++    let (code, pc, start) = if cmd["op"] == "resume" {
+         if !cmd
+             .as_object()
+             .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "id" | "op")))
+@@ -153,34 +201,36 @@
+         };
+         (saved.code, saved.pc, saved.start)
+     } else {
+-        let mut code = Vec::new();
+-        let valid = cmd.as_object().is_some_and(|obj| {
+-            obj.keys()
++        if !cmd.as_object().is_some_and(|o| {
++            o.keys()
+                 .all(|k| matches!(k.as_str(), "id" | "op" | "steps"))
+-        }) && serde_json::from_value::<Vec<Step>>(cmd["steps"].clone())
+-            .ok()
+-            .and_then(|steps| compile(&steps, &mut code, 0, engine))
+-            .is_some();
+-        if !valid || code.is_empty() {
++        }) {
+             return fail("INVALID_WORKFLOW", 0);
+         }
+-        for (i, inst) in code.iter().enumerate() {
+-            // Resume only a verification suffix. Never save or replay an input.
+-            if matches!(inst, Instr::Pause)
+-                && (i + 1 == code.len()
+-                    || code[i + 1..].iter().any(|v| match v {
+-                        Instr::Run(cmd) => {
+-                            !matches!(cmd["op"].as_str(), Some("observe" | "wait" | "assert"))
+-                        }
+-                        Instr::Pause => true,
+-                        _ => false,
+-                    }))
+-            {
+-                return fail("INVALID_WORKFLOW", 0);
+-            }
+-        }
++        let Some(code) = prepare(engine, &cmd["steps"]) else {
++            return fail("INVALID_WORKFLOW", 0);
++        };
+         engine.paused = None;
+         (code, 0, program::mono_ns())
++    };
++    execute(engine, cmd, stop, code, pc, start)
++}
++pub(crate) fn execute(
++    engine: &mut Engine,
++    cmd: &Value,
++    stop: &AtomicBool,
++    mut code: Vec<Instr>,
++    mut pc: usize,
++    start: u64,
++) -> Value {
++    let fail = |code, pc| {
++        make_error_response(
++            cmd.get("id").cloned(),
++            Some("workflow"),
++            code,
++            "Workflow stopped",
++            Some(json!({"pc":pc,"modelCalls":0,"retrySafe":false})),
++        )
+     };
+     let mut log = Vec::new();
+     let mut pacing = 0;
+@@ -213,7 +263,7 @@
+                 pc = *dest;
+                 continue;
+             }
+-            Instr::Branch(cmd, _) | Instr::Run(cmd) => cmd.clone(),
++            Instr::Retry(cmd, _) | Instr::Branch(cmd, _) | Instr::Run(cmd) => cmd.clone(),
+         };
+         if args["op"] != "api" {
+             args["timeoutMs"] = json!(args["timeoutMs"]
+@@ -237,6 +287,12 @@
+             ok
+         ]));
+         if !ok {
++            if let Instr::Retry(_, left) = &mut code[pc] {
++                if *left > 1 && r["error"]["code"] == "TIMEOUT" {
++                    *left -= 1;
++                    continue;
++                }
++            }
+             if let Instr::Branch(_, dest) = &code[pc] {
+                 if r["error"]["code"] == "ASSERTION_FAILED" {
+                     pc = *dest;
