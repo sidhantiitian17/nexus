@@ -166,6 +166,20 @@ export class MockBrowserDriver {
       interactive: false,
       connected: true,
     });
+    this.elements.set('#submit-count', {
+      selector: '#submit-count',
+      tag: 'div',
+      type: null,
+      role: 'status',
+      id: 'submit-count',
+      label: 'Submit Count',
+      value: '',
+      text: '0',
+      visible: true,
+      disabled: false,
+      interactive: false,
+      connected: true,
+    });
     this.title = `Mock Fixture (${url})`;
   }
 
@@ -292,6 +306,8 @@ export class MockBrowserDriver {
       const input = this.elements.get('#query-input');
       const status = this.elements.get('#result-status');
       const result = this.elements.get('#result-value');
+      const count = this.elements.get('#submit-count');
+      if (count) count.text = String(Number(count.text || '0') + 1);
       status.text = 'pending';
       const delay = this.options.delayedUpdateMs ?? 15;
       const submittedValue = input?.value ?? '';
@@ -299,7 +315,7 @@ export class MockBrowserDriver {
         this.pendingTimers.delete(timer);
         if (this.closed) return;
         status.text = 'ready';
-        result.text = `ECHO:${submittedValue}`;
+        result.text = `RESULT:${submittedValue}`;
         this.events.emit('dom_change');
       }, delay);
       this.pendingTimers.add(timer);
