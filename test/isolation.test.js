@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
-import { PlaywrightBrowserDriver } from '../src/driver-playwright.js';
+import { launchTimeoutFor, PlaywrightBrowserDriver } from '../src/driver-playwright.js';
 import { ErrorCode } from '../src/errors.js';
 import { NexusExecutor } from '../src/executor.js';
 import {
@@ -468,6 +468,19 @@ test('security: rejects URL userinfo and redacts CDP endpoint secrets', () => {
   );
   assert.ok(!scrubbed.includes('canary-uuid'));
   assert.ok(!scrubbed.includes('canary-cdp-secret'));
+});
+
+test('launch timeout stays strictly inside the operation deadline', () => {
+  // Regression: launch/connect previously received the full operation
+  // deadline, so BROWSER_LAUNCH_FAILED vs TIMEOUT depended on machine load.
+  for (const deadline of [10, 60, 100, 250, 1500, 5000, 10000, 60000]) {
+    const launch = launchTimeoutFor(deadline);
+    assert.ok(launch >= 1, `launch budget for ${deadline}ms must be positive`);
+    assert.ok(launch < deadline, `launch budget ${launch} must be < deadline ${deadline}`);
+  }
+  assert.equal(launchTimeoutFor(1500), 1200);
+  assert.equal(launchTimeoutFor(5000), 4500);
+  assert.equal(launchTimeoutFor(10000), 9500);
 });
 
 test('driver CDP isolation: never exposes CDP endpoint secrets in getInfo, ping, or launch errors', async () => {

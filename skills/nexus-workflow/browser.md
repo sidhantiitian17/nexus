@@ -1,9 +1,10 @@
 # First terminal browser release
 
 Use this as the implementation brief for Antigravity. You are the sole
-implementer. Execute directly, without recursive delegation.
+implementer. Execute directly, without recursive delegation. Preserve Nexus.md.
 Work in this workspace. Do not publish or use personal browser profiles.
 
+Read Nexus.md around lines 242–286, 879, 3059–3084 and 3140–3154.
 Reuse installed Chromium or Chrome and a maintained automation client.
 Evaluate existing browser CLIs before adding a wrapper. Prefer a warm
 process over per-action launches. Document the dependency and license choice.

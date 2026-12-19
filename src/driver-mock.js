@@ -1,4 +1,9 @@
 import { EventEmitter } from 'node:events';
+import {
+  documentReplacedDetails,
+  lifecycleSatisfied,
+  replacementDecision,
+} from './document-identity.js';
 import { ErrorCode, NexusError } from './errors.js';
 import { cleanupSessionDir, createIsolatedSessionDir } from './isolation.js';
 import { elapsedMs, nowNs } from './metrics.js';
@@ -26,6 +31,46 @@ export class MockBrowserDriver {
     this.elements = new Map();
     this.events = new EventEmitter();
     this.pendingTimers = new Set();
+    // Document identity model (mirrors CDP frame/loader identity):
+    // navigate and simulated replacements mint a fresh loaderId.
+    this.frameId = 'main-frame';
+    this.loaderSeq = 0;
+    this.loaderId = null;
+    this.readyState = 'complete';
+  }
+
+  /** Current document identity, shaped like a CDP frame-tree read. */
+  getDocumentIdentity() {
+    return {
+      frameId: this.frameId,
+      loaderId: this.loaderId,
+      url: this.url,
+      readyState: this.readyState,
+    };
+  }
+
+  /** Test affordance: move the current document's readyState. */
+  setReadyState(state) {
+    this.readyState = state;
+    this.events.emit('document_change');
+  }
+
+  /**
+   * Test affordance: replace the current document (JS redirect / meta
+   * refresh / foreign swap) without a navigate command. Reconciles
+   * engine state the way a real replacement does: epoch bump, refs
+   * cleared, fresh loader identity.
+   */
+  simulateDocumentReplacement(url, { readyState = 'loading' } = {}) {
+    const safeUrl = validateNavigationUrl(url);
+    this.refMap.clear();
+    this.epoch += 1;
+    this.url = safeUrl;
+    this.loaderId = `loader-${++this.loaderSeq}`;
+    this.readyState = readyState;
+    this._seedFixtureDom(safeUrl);
+    this.events.emit('document_change');
+    this.events.emit('dom_change');
   }
 
   getInfo() {
@@ -166,6 +211,20 @@ export class MockBrowserDriver {
       interactive: false,
       connected: true,
     });
+    this.elements.set('#submit-count', {
+      selector: '#submit-count',
+      tag: 'div',
+      type: null,
+      role: 'status',
+      id: 'submit-count',
+      label: 'Submit Count',
+      value: '',
+      text: '0',
+      visible: true,
+      disabled: false,
+      interactive: false,
+      connected: true,
+    });
     this.title = `Mock Fixture (${url})`;
   }
 
@@ -176,7 +235,10 @@ export class MockBrowserDriver {
     this.refMap.clear();
     this.epoch += 1;
     this.url = safeUrl;
+    this.loaderId = `loader-${++this.loaderSeq}`;
+    this.readyState = 'complete';
     this._seedFixtureDom(safeUrl);
+    this.events.emit('document_change');
     const dispatchMs = elapsedMs(dispatchStart);
     return {
       data: {
@@ -292,6 +354,8 @@ export class MockBrowserDriver {
       const input = this.elements.get('#query-input');
       const status = this.elements.get('#result-status');
       const result = this.elements.get('#result-value');
+      const count = this.elements.get('#submit-count');
+      if (count) count.text = String(Number(count.text || '0') + 1);
       status.text = 'pending';
       const delay = this.options.delayedUpdateMs ?? 15;
       const submittedValue = input?.value ?? '';
@@ -299,7 +363,7 @@ export class MockBrowserDriver {
         this.pendingTimers.delete(timer);
         if (this.closed) return;
         status.text = 'ready';
-        result.text = `ECHO:${submittedValue}`;
+        result.text = `RESULT:${submittedValue}`;
         this.events.emit('dom_change');
       }, delay);
       this.pendingTimers.add(timer);
@@ -366,11 +430,154 @@ export class MockBrowserDriver {
     };
   }
 
+  /**
+   * Standalone lifecycle wait, document-fenced (WAIT-FOLLOW-STOP-01
+   * parity): completes only on the document first observed. A
+   * mid-wait replacement reconciles state and fails explicitly with
+   * value-free DOCUMENT_REPLACED; the caller re-waits on the new
+   * document. Identity and readyState are read as a sandwich
+   * (identity, readyState, identity) and discarded if the loader
+   * changed in between, mirroring the native engine.
+   */
+  async _waitDocumentLifecycle(event, timeoutMs) {
+    const deadline = Date.now() + timeoutMs;
+    let baseline = null;
+    let baselineUrl = '';
+    for (;;) {
+      const before = this.getDocumentIdentity();
+      const readyState = this.readyState;
+      const after = this.getDocumentIdentity();
+      if (before.frameId !== after.frameId || before.loaderId !== after.loaderId) {
+        continue;
+      }
+      const current = { frameId: after.frameId, loaderId: after.loaderId };
+      if (baseline === null) {
+        baseline = current;
+        baselineUrl = after.url;
+      } else {
+        const decision = replacementDecision(baseline, current);
+        if (decision === 'adopt') {
+          baseline = current;
+          baselineUrl = after.url;
+        } else if (decision === 'replaced') {
+          const details = documentReplacedDetails(baselineUrl, after.url);
+          this.refMap.clear();
+          throw new NexusError(
+            ErrorCode.DOCUMENT_REPLACED,
+            `Document was replaced while waiting for ${event}; wait again on the new document`,
+            details
+          );
+        }
+      }
+      if (lifecycleSatisfied(event, readyState)) {
+        return;
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new NexusError(ErrorCode.TIMEOUT, `Timed out waiting for ${event} after ${timeoutMs}ms`);
+      }
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.events.off('document_change', onChange);
+          resolve();
+        }, Math.min(remaining, 250));
+        const onChange = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        this.events.once('document_change', onChange);
+      });
+    }
+  }
+
+  /**
+   * Settled wait bound to the observed document (Dot 2026-12-19):
+   * resolves after quietMs with no DOM mutations on the document
+   * first observed. A mid-window replacement stops with value-free
+   * DOCUMENT_REPLACED instead of letting the new document's quiet
+   * (or silence) satisfy the old document's wait. Observed quiet
+   * is not proof that all requests finished.
+   */
+  async _waitSettled(quietMs, timeoutMs) {
+    const started = Date.now();
+    const deadline = started + timeoutMs;
+    const baseline = this.getDocumentIdentity();
+    const baselineId = { frameId: baseline.frameId, loaderId: baseline.loaderId };
+    let mutations = 0;
+    let lastActivity = started;
+    for (;;) {
+      const now = Date.now();
+      if (now - lastActivity >= quietMs) {
+        return { mutations, resources: 0, quietMs, waitedMs: now - started };
+      }
+      const remaining = deadline - now;
+      if (remaining <= 0) {
+        throw new NexusError(ErrorCode.TIMEOUT, `Timed out waiting for settled after ${timeoutMs}ms`);
+      }
+      const slice = Math.min(remaining, quietMs - (now - lastActivity), 25);
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          this.events.off('dom_change', onMutation);
+          this.events.off('document_change', onDocument);
+          resolve();
+        }, slice);
+        const onMutation = () => {
+          mutations += 1;
+          lastActivity = Date.now();
+          clearTimeout(timer);
+          this.events.off('document_change', onDocument);
+          resolve();
+        };
+        const onDocument = () => {
+          clearTimeout(timer);
+          this.events.off('dom_change', onMutation);
+          resolve();
+        };
+        this.events.once('dom_change', onMutation);
+        this.events.once('document_change', onDocument);
+      });
+      const current = this.getDocumentIdentity();
+      const decision = replacementDecision(baselineId, {
+        frameId: current.frameId,
+        loaderId: current.loaderId,
+      });
+      if (decision === 'replaced') {
+        const details = documentReplacedDetails(baseline.url, current.url);
+        this.refMap.clear();
+        throw new NexusError(
+          ErrorCode.DOCUMENT_REPLACED,
+          'Document was replaced while waiting for settled; wait again on the new document',
+          details
+        );
+      }
+      if (decision === 'adopt') {
+        baselineId.loaderId = current.loaderId;
+        baseline.url = current.url;
+      }
+    }
+  }
+
   async wait(cmd) {
     await this.ensureReady();
     const dispatchStart = nowNs();
+    if (cmd.event === 'settled') {
+      const settle = await this._waitSettled(cmd.quietMs ?? 150, cmd.timeoutMs);
+      return {
+        data: { waited: cmd.event, satisfied: true, settle },
+        dispatchMs: elapsedMs(dispatchStart),
+        confirmMs: 0,
+      };
+    }
+    if (cmd.event === 'load' || cmd.event === 'domcontentloaded') {
+      await this._waitDocumentLifecycle(cmd.event, cmd.timeoutMs);
+      return {
+        data: { waited: cmd.event, satisfied: true },
+        dispatchMs: elapsedMs(dispatchStart),
+        confirmMs: 0,
+      };
+    }
     const checkSatisfied = () => {
-      if (cmd.event === 'load' || cmd.event === 'domcontentloaded' || cmd.event === 'networkidle') {
+      if (cmd.event === 'networkidle') {
         return true;
       }
       if (cmd.event === 'selector') {

@@ -60,7 +60,7 @@ def run(keys):
         for k,p in ps.items():
             before=do(p,k,1,'discover',delta=True)[0]['delta']
             after=do(p,k,2,'discover',delta=True)[0]['delta']
-            assert not after['changed'] and before['refs']!=after['refs']
+            assert not after['changed'] and not after['added'] and not after['removed']
             do(p,k,3,'click',target='#mutate-btn')
             assert do(p,k,4,'discover')[0]['count']==5
             for sel,code in [('.dup-btn','AMBIGUOUS_TARGET'),('#absent','TARGET_NOT_FOUND')]:

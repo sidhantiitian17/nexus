@@ -4,6 +4,61 @@ function(opts) {
   });
   const nodes = [], metadata = [];
   let skipped = false;
+  // DIFF-03 node identity (see JS_COLLECT_DISCOVER_META): stable
+  // per-DOM-node token from an isolated-world WeakMap.
+  const tokStore = globalThis.__nxNodeTokens ||
+    (globalThis.__nxNodeTokens = { map: new WeakMap(), next: 1 });
+  const tokOf = function(el) {
+    let t = tokStore.map.get(el);
+    if (t === undefined) { t = tokStore.next++; tokStore.map.set(el, t); }
+    return t;
+  };
+  // REF-EFFECTIVE-DEST-01: effective destination, full length (see
+  // JS_COLLECT_DISCOVER_META in engine.rs). Must stay identical to
+  // the revalidate extraction or browse-issued refs false-positive.
+  const effectiveHref = function(hrefEl) {
+    if (!hrefEl) return null;
+    if (typeof hrefEl.href === 'string') return hrefEl.href;
+    const raw = String(hrefEl.getAttribute('href') || '');
+    try { return new URL(raw, document.baseURI).href; } catch (_) { return raw; }
+  };
+  const effectiveFormDest = function(el, tag) {
+    if (el.getAttribute('formaction') !== null &&
+        typeof el.formAction === 'string') return el.formAction;
+    const t = String(el.getAttribute('type') || '').toLowerCase();
+    const submitCapable = (tag === 'button' && (t === '' || t === 'submit')) ||
+      (tag === 'input' && (t === 'submit' || t === 'image'));
+    if (submitCapable && el.form && typeof el.form.action === 'string') {
+      return el.form.action;
+    }
+    return null;
+  };
+  // REF-REDACT-02 (Dot 2026-12-19): bound destination transfer.
+  // The 64 KiB per-destination cap counts UTF-8 bytes (JS string
+  // length counts UTF-16 units), and a 256 KiB aggregate budget
+  // bounds the whole reply, not each destination alone. Oversized
+  // destinations travel as a marker and are rejected by the
+  // guard, never truncate-compared. Must stay identical across
+  // discover, revalidate and browse-discover.
+  const byteLen = function(s) {
+    let n = 0;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c < 0x80) n += 1;
+      else if (c < 0x800) n += 2;
+      else if (c >= 0xd800 && c <= 0xdbff) { n += 4; i++; }
+      else n += 3;
+    }
+    return n;
+  };
+  let destBudget = 262144;
+  const destValue = function(s) {
+    if (s === null) return null;
+    const n = byteLen(s);
+    if (n > 65536 || n > destBudget) return { oversized: true, len: n };
+    destBudget -= n;
+    return s;
+  };
   for (const entry of snapshot.entries) {
     // A semantic entry alone cannot confer action authority. Require an
     // unambiguous live CSS target in this document. Never return selectors.
@@ -16,14 +71,18 @@ function(opts) {
     const node = list[0];
     const sensitive = node.matches('input[type=password i],[autocomplete*="password" i],[autocomplete*="one-time-code" i]');
     nodes.push(node);
+    const hrefEl = node.closest ? node.closest('a[href]') : null;
     metadata.push({
       tag:node.localName, type:node.getAttribute("type")?.slice(0,64)||null,
       id:sensitive?null:node.id.slice(0,128)||null,
       role:String(entry.role||"").slice(0,64),
       name:sensitive || node.readOnly || node.isContentEditable ? "" : String(entry.name||"").slice(0,256),
-      disabled:!!node.disabled||node.getAttribute("aria-disabled")==="true"
+      disabled:!!node.disabled||node.getAttribute("aria-disabled")==="true",
+      href:destValue(effectiveHref(hrefEl)),
+      formaction:destValue(effectiveFormDest(node, node.localName)),
+      tok:tokOf(node)
     });
   }
-  nodes.__nxMeta = JSON.stringify({metadata, truncated:!!snapshot.truncated||skipped,url:location.href});
+  nodes.__nxMeta = JSON.stringify({metadata, truncated:!!snapshot.truncated||skipped,url:location.href,title:String(document.title||"").slice(0,256),focusIndex:nodes.indexOf(document.activeElement)});
   return nodes;
 }

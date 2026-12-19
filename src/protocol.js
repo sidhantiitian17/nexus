@@ -199,7 +199,7 @@ export function validateCommand(rawCmd) {
 
     case 'wait': {
       const event = typeof rawCmd.event === 'string' ? rawCmd.event.trim() : 'selector';
-      if (!['selector', 'text', 'load', 'domcontentloaded', 'networkidle', 'dom_change'].includes(event)) {
+      if (!['selector', 'text', 'load', 'domcontentloaded', 'networkidle', 'dom_change', 'settled'].includes(event)) {
         throw new NexusError(ErrorCode.MALFORMED_INPUT, `Unsupported wait event "${event}"`);
       }
       const hasTarget = rawCmd.target !== undefined || rawCmd.ref !== undefined || rawCmd.selector !== undefined;
@@ -212,6 +212,13 @@ export function validateCommand(rawCmd) {
       if (event === 'text' && !text) {
         throw new NexusError(ErrorCode.MALFORMED_INPUT, 'wait event "text" requires "text"');
       }
+      let quietMs;
+      if (rawCmd.quietMs !== undefined) {
+        if (!Number.isInteger(rawCmd.quietMs) || rawCmd.quietMs < 10 || rawCmd.quietMs > 5000) {
+          throw new NexusError(ErrorCode.MALFORMED_INPUT, 'quietMs must be an integer between 10 and 5000');
+        }
+        quietMs = rawCmd.quietMs;
+      }
       return {
         id,
         op: 'wait',
@@ -219,6 +226,7 @@ export function validateCommand(rawCmd) {
         target,
         text,
         state,
+        quietMs,
         timeoutMs,
       };
     }

@@ -89,7 +89,9 @@ pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
     let n = program.operands.len();
     for (i, (inst, mut args)) in program
         .code
-        .chunks_exact(5)
+        .as_chunks::<5>()
+        .0
+        .iter()
         .zip(program.operands)
         .enumerate()
     {

@@ -11,7 +11,11 @@ const INJECTED: &str = include_str!("../js/injected-script.js");
 /// The helpers object for one world (js/helpers.js with the snapshot naming and capture sources filled in).
 pub fn helpers() -> &'static str {
     static SOURCE: OnceLock<String> = OnceLock::new();
-    SOURCE.get_or_init(|| HELPERS.replace("__NAMING__", NAMING).replace("__CAPTURE__", CAPTURE))
+    SOURCE.get_or_init(|| {
+        HELPERS
+            .replace("__NAMING__", NAMING)
+            .replace("__CAPTURE__", CAPTURE)
+    })
 }
 
 /// A function, called on the helpers object, that creates the world's InjectedScript once. The two listeners
@@ -40,7 +44,10 @@ pub fn install_injected(frame_seq: u32) -> String {
 pub fn parse_install_injected_frame_seq(declaration: &str) -> Option<u32> {
     const MARKER: &str = "\"frameSeq\":";
     let start = declaration.find(MARKER)? + MARKER.len();
-    let digits: String = declaration[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+    let digits: String = declaration[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
     let seq: u32 = digits.parse().ok()?;
     (declaration == install_injected(seq)).then_some(seq)
 }
