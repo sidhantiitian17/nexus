@@ -28,5 +28,11 @@ jobs:
         run: docker info
       - name: Build the gate image
         run: docker build --progress=plain -t nexus-gate .
-      - name: Run the configured gate
-        run: docker run --rm nexus-gate
+      - name: Run the configured gate with Chromium sandbox support
+        run: |
+          profile="$RUNNER_TEMP/nexus-chromium-seccomp.json"
+          curl --fail --silent --show-error --location --max-time 30 \
+            https://raw.githubusercontent.com/microsoft/playwright/3c14ce782706e0a5c474a7034e5eafbd4fe0b7a4/utils/docker/seccomp_profile.json \
+            -o "$profile"
+          test "$(git hash-object "$profile")" = fddc05fb520affb145404e6f6f647ca96af8087d
+          docker run --rm --security-opt "seccomp=$profile" nexus-gate
