@@ -326,7 +326,10 @@ fn write_pipe_response(fd: RawFd, payload: &Value) {
 }
 
 fn build_error_response(id: Option<&str>, op: Option<&str>, code: WorkerErrorCode) -> Value {
-    let safe_id = id.filter(|s| is_safe_id(s)).map(Value::from).unwrap_or(Value::Null);
+    let safe_id = id
+        .filter(|s| is_safe_id(s))
+        .map(Value::from)
+        .unwrap_or(Value::Null);
     let safe_op = op
         .filter(|s| ALLOWED_OPS.contains(s))
         .map(Value::from)
@@ -458,7 +461,8 @@ fn read_json_string(chars: &[char], idx: &mut usize) -> Result<String, WorkerErr
                     let code = u16::from_str_radix(&hex, 16)
                         .map_err(|_| WorkerError::new(WorkerErrorCode::MalformedInput))?;
                     if (0xD800..=0xDBFF).contains(&code) {
-                        if *idx + 6 <= chars.len() && chars[*idx] == '\\' && chars[*idx + 1] == 'u' {
+                        if *idx + 6 <= chars.len() && chars[*idx] == '\\' && chars[*idx + 1] == 'u'
+                        {
                             let low_hex: String = chars[*idx + 2..*idx + 6].iter().collect();
                             let low = u16::from_str_radix(&low_hex, 16)
                                 .map_err(|_| WorkerError::new(WorkerErrorCode::MalformedInput))?;
@@ -646,28 +650,31 @@ fn run_sandbox_probe() -> Result<Value, WorkerError> {
 }
 
 pub(crate) struct FixtureServer {
-    capability:Option<crate::broker::Grant>,
+    capability: Option<crate::broker::Grant>,
     port: u16,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl FixtureServer {
-    fn start() -> Result<Self, WorkerError> { Self::bind(false) }
+    fn start() -> Result<Self, WorkerError> {
+        Self::bind(false)
+    }
 
-    fn bind(protected:bool) -> Result<Self, WorkerError> {
-
+    fn bind(protected: bool) -> Result<Self, WorkerError> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .map_err(|_| WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
         let port = listener
             .local_addr()
             .map_err(|_| WorkerError::new(WorkerErrorCode::ExecutionFailed))?
             .port();
-        let (capability,auth)=if protected{
-            let (grant,verifier)=crate::broker::Grant::issue(port)
-                .ok_or_else(||WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
-            (Some(grant),Some(verifier))
-        }else{(None,None)};
+        let (capability, auth) = if protected {
+            let (grant, verifier) = crate::broker::Grant::issue(port)
+                .ok_or_else(|| WorkerError::new(WorkerErrorCode::ExecutionFailed))?;
+            (Some(grant), Some(verifier))
+        } else {
+            (None, None)
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
 
@@ -679,7 +686,7 @@ impl FixtureServer {
                 if let Ok(mut sock) = stream {
                     let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
                     let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
-                    handle_fixture_connection(&mut sock,auth.as_ref());
+                    handle_fixture_connection(&mut sock, auth.as_ref());
                 }
             }
         });
@@ -707,7 +714,7 @@ impl Drop for FixtureServer {
     }
 }
 
-fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&ring::digest::Digest>) {
+fn handle_fixture_connection(sock: &mut TcpStream, auth: Option<&ring::digest::Digest>) {
     let mut req_buf = zeroize::Zeroizing::new([0u8; 4096]);
     let mut total = 0usize;
     while total < req_buf.len() {
@@ -723,8 +730,12 @@ fn handle_fixture_connection(sock: &mut TcpStream, auth:Option<&ring::digest::Di
         }
     }
 
-    if let Some(expected)=auth{
-        if ring::digest::digest(&ring::digest::SHA256,&req_buf[..total]).as_ref()!=expected.as_ref(){return}
+    if let Some(expected) = auth {
+        if ring::digest::digest(&ring::digest::SHA256, &req_buf[..total]).as_ref()
+            != expected.as_ref()
+        {
+            return;
+        }
     }
     let req_line = std::str::from_utf8(&req_buf[..total])
         .unwrap_or("")
@@ -898,7 +909,13 @@ fn verify_fixture_replay_response(
     let compact_extract = compact_res
         .and_then(|r| r.get("extractions"))
         .and_then(Value::as_array)
-        .and_then(|arr| if arr.len() == 1 { arr[0].get("result") } else { None });
+        .and_then(|arr| {
+            if arr.len() == 1 {
+                arr[0].get("result")
+            } else {
+                None
+            }
+        });
     let compact_extract_ok = compact_extract
         .and_then(|r| r.get("text"))
         .and_then(Value::as_str)
@@ -1039,8 +1056,14 @@ fn run_benchmark(engine: &mut Engine) -> Result<Value, WorkerError> {
 
     let extract_stats = compute_stats(&extract_ms, errors, "Ms");
     let fill_stats = compute_stats(&fill_ms, errors, "Ms");
-    let extract_p50 = extract_stats.get("p50Ms").and_then(Value::as_f64).unwrap_or(f64::MAX);
-    let fill_p50 = fill_stats.get("p50Ms").and_then(Value::as_f64).unwrap_or(f64::MAX);
+    let extract_p50 = extract_stats
+        .get("p50Ms")
+        .and_then(Value::as_f64)
+        .unwrap_or(f64::MAX);
+    let fill_p50 = fill_stats
+        .get("p50Ms")
+        .and_then(Value::as_f64)
+        .unwrap_or(f64::MAX);
 
     let extract_within = extract_p50 <= 10.0;
     let fill_within = fill_p50 <= 50.0;
@@ -1198,7 +1221,12 @@ fn run_browser_stages(engine: &mut Engine) -> Result<Value, WorkerError> {
     }
 
     let total_errors = cold_errors + exec_errors + discover_errors + e2e_errors;
-    if cold_ms.is_empty() || fill_ms.is_empty() || extract_ms.is_empty() || discover_ms.is_empty() || e2e_ms.is_empty() {
+    if cold_ms.is_empty()
+        || fill_ms.is_empty()
+        || extract_ms.is_empty()
+        || discover_ms.is_empty()
+        || e2e_ms.is_empty()
+    {
         return Err(WorkerError::new(WorkerErrorCode::ExecutionFailed));
     }
 
@@ -1286,13 +1314,17 @@ fn compute_stats(samples: &[f64], errors: u64, unit_suffix: &str) -> Value {
     map.insert(format!("mean{unit_suffix}"), json!(mean_val));
     map.insert(
         format!("p50{unit_suffix}"),
-        percentile_sorted(&sorted, 50.0).map(|v| json!(v)).unwrap_or(Value::Null),
+        percentile_sorted(&sorted, 50.0)
+            .map(|v| json!(v))
+            .unwrap_or(Value::Null),
     );
     map.insert("p50Supported".to_string(), Value::Bool(p50_sup));
     map.insert(
         format!("p95{unit_suffix}"),
         if p95_sup {
-            percentile_sorted(&sorted, 95.0).map(|v| json!(v)).unwrap_or(Value::Null)
+            percentile_sorted(&sorted, 95.0)
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null)
         } else {
             Value::Null
         },
@@ -1301,7 +1333,9 @@ fn compute_stats(samples: &[f64], errors: u64, unit_suffix: &str) -> Value {
     map.insert(
         format!("p99{unit_suffix}"),
         if p99_sup {
-            percentile_sorted(&sorted, 99.0).map(|v| json!(v)).unwrap_or(Value::Null)
+            percentile_sorted(&sorted, 99.0)
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null)
         } else {
             Value::Null
         },
@@ -1310,7 +1344,9 @@ fn compute_stats(samples: &[f64], errors: u64, unit_suffix: &str) -> Value {
     map.insert(
         format!("p99_9{unit_suffix}"),
         if p99_9_sup {
-            percentile_sorted(&sorted, 99.9).map(|v| json!(v)).unwrap_or(Value::Null)
+            percentile_sorted(&sorted, 99.9)
+                .map(|v| json!(v))
+                .unwrap_or(Value::Null)
         } else {
             Value::Null
         },
@@ -1397,7 +1433,9 @@ mod tests {
 }
 
 #[cfg(test)]
-pub(crate) fn local_fixture() -> FixtureServer { FixtureServer::start().unwrap() }
+pub(crate) fn local_fixture() -> FixtureServer {
+    FixtureServer::start().unwrap()
+}
 
 // Only the launcher can grant this contract. No URL, headers, redirects or credentials.
 impl FixtureServer {
@@ -1410,7 +1448,9 @@ impl FixtureServer {
         let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), timeout)?;
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
-        let Some(req)=&self.capability else{return Ok(false)};
+        let Some(req) = &self.capability else {
+            return Ok(false);
+        };
         req.send(&mut sock)?;
         let mut bytes = Vec::new();
         sock.take(1024).read_to_end(&mut bytes)?;

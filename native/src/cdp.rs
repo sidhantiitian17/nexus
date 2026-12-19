@@ -71,9 +71,7 @@ fn poll_timeout_ms(deadline: Instant) -> Result<libc::c_int, String> {
 }
 
 fn last_errno() -> libc::c_int {
-    std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(0)
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
 pub struct Chrome {
@@ -90,7 +88,7 @@ pub struct Chrome {
 }
 
 impl Chrome {
-    pub fn launch(eager:bool) -> Result<Self, String> {
+    pub fn launch(eager: bool) -> Result<Self, String> {
         let temp_dir = tempfile::Builder::new()
             .prefix("nx-")
             .tempdir_in("/tmp")
@@ -390,11 +388,18 @@ impl Chrome {
                 if sid_ok {
                     if let (Some(fid), Some(lid)) = (frame_id, loader_id) {
                         let params = ev.get("params");
-                        let ev_fid = params.and_then(|p| p.get("frameId")).and_then(Value::as_str);
-                        let ev_lid = params.and_then(|p| p.get("loaderId")).and_then(Value::as_str);
+                        let ev_fid = params
+                            .and_then(|p| p.get("frameId"))
+                            .and_then(Value::as_str);
+                        let ev_lid = params
+                            .and_then(|p| p.get("loaderId"))
+                            .and_then(Value::as_str);
                         let ev_type = params.and_then(|p| p.get("type")).and_then(Value::as_str);
-                        if ev_type == Some("Document") && ev_fid == Some(fid) && ev_lid == Some(lid) {
-                            if let Some(st) = params.and_then(|p| p.get("status")).and_then(Value::as_u64) {
+                        if ev_type == Some("Document") && ev_fid == Some(fid) && ev_lid == Some(lid)
+                        {
+                            if let Some(st) =
+                                params.and_then(|p| p.get("status")).and_then(Value::as_u64)
+                            {
                                 matched_status = Some(st);
                             }
                         }
@@ -476,7 +481,7 @@ impl Chrome {
         }
 
         #[cfg(test)]
-        let _span=crate::engine::timeline::command(method,&params);
+        let _span = crate::engine::timeline::command(method, &params);
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
 
@@ -488,8 +493,8 @@ impl Chrome {
             obj.insert("sessionId".to_string(), Value::from(sid));
         }
 
-        let mut frame =
-            serde_json::to_vec(&Value::Object(obj)).map_err(|_| "CDP_SERIALIZE_ERROR".to_string())?;
+        let mut frame = serde_json::to_vec(&Value::Object(obj))
+            .map_err(|_| "CDP_SERIALIZE_ERROR".to_string())?;
         frame.push(0);
 
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -620,13 +625,7 @@ impl Chrome {
             }
 
             if (pfd.revents & libc::POLLIN) != 0 {
-                let n = unsafe {
-                    libc::read(
-                        fd,
-                        tmp.as_mut_ptr() as *mut libc::c_void,
-                        tmp.len(),
-                    )
-                };
+                let n = unsafe { libc::read(fd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
                 if n > 0 {
                     let count = n as usize;
                     if self.read_buf.len() + count > MAX_FRAME_BYTES {
@@ -657,7 +656,7 @@ impl Drop for Chrome {
 
 fn sanitize_incoming_event(msg: Value) -> Option<Value> {
     #[cfg(test)]
-    if msg["method"]=="Tracing.dataCollected" {
+    if msg["method"] == "Tracing.dataCollected" {
         crate::engine::timeline::events(&msg["params"]["value"]);
         return None;
     }

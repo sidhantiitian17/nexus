@@ -643,8 +643,7 @@ mod tests {
 
         let resp_raw =
             br#"{"ok":true,"id":"host","op":"benchmark","result":{"passed":true},"extra":1}"#;
-        let resp_err =
-            validate_worker_response(resp_raw, "host", "benchmark", true).unwrap_err();
+        let resp_err = validate_worker_response(resp_raw, "host", "benchmark", true).unwrap_err();
         assert_eq!(resp_err.code, SupervisorErrorCode::MalformedResponse);
     }
 
@@ -676,11 +675,27 @@ mod tests {
     #[test]
     fn rejects_empty_results_fail_closed() {
         for (op, result, expected) in [
-            ("sandboxProbe", json!({}), SupervisorErrorCode::MalformedResponse),
-            ("sandboxProbe", Value::Null, SupervisorErrorCode::MalformedResponse),
-            ("fixtureReplay", json!([]), SupervisorErrorCode::MalformedResponse),
+            (
+                "sandboxProbe",
+                json!({}),
+                SupervisorErrorCode::MalformedResponse,
+            ),
+            (
+                "sandboxProbe",
+                Value::Null,
+                SupervisorErrorCode::MalformedResponse,
+            ),
+            (
+                "fixtureReplay",
+                json!([]),
+                SupervisorErrorCode::MalformedResponse,
+            ),
             ("benchmark", json!({}), SupervisorErrorCode::WorkerFailed),
-            ("browserStages", Value::Null, SupervisorErrorCode::MalformedResponse),
+            (
+                "browserStages",
+                Value::Null,
+                SupervisorErrorCode::MalformedResponse,
+            ),
         ] {
             let raw = serde_json::to_vec(&json!({
                 "ok": true,

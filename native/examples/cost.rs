@@ -56,10 +56,7 @@ fn dispatch_stub(cmd: &Value) -> Result<u64, &'static str> {
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or("missing target")?;
-            let timeout_ms = obj
-                .get("timeoutMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(5000);
+            let timeout_ms = obj.get("timeoutMs").and_then(Value::as_u64).unwrap_or(5000);
             Ok(timeout_ms + target.len() as u64 + id.len() as u64)
         }
         "fill" => {

@@ -546,11 +546,11 @@ struct OpSuccess {
 }
 
 pub struct Engine {
-    pub(crate) store:crate::artifact::Store,
-    pub(crate) policy:Option<crate::protection::Policy>,
-    pub(crate) precision:bool,
-    pub(crate) eager:bool,
-    pub(crate) paused:Option<crate::workflow::Checkpoint>,
+    pub(crate) store: crate::artifact::Store,
+    pub(crate) policy: Option<crate::protection::Policy>,
+    pub(crate) precision: bool,
+    pub(crate) eager: bool,
+    pub(crate) paused: Option<crate::workflow::Checkpoint>,
     pub(crate) fixture_api: Option<crate::worker::FixtureServer>,
     snapshot: crate::ir::Snapshot,
     chrome: Option<Chrome>,
@@ -573,8 +573,11 @@ impl Engine {
             chrome: None,
             closed: false,
             epoch: 0,
-            store:Default::default(),
-            policy:None,precision:false,eager:false,paused:None,
+            store: Default::default(),
+            policy: None,
+            precision: false,
+            eager: false,
+            paused: None,
             fixture_api: None,
             snapshot: Default::default(),
             last_ref_num: 0,
@@ -606,7 +609,9 @@ impl Engine {
                     op_name.map(Value::String).unwrap_or(Value::Null),
                 );
                 out.insert("ok".to_string(), Value::Bool(true));
-                if let Some(policy)=&self.policy {out.insert("policy".into(),policy.report());}
+                if let Some(policy) = &self.policy {
+                    out.insert("policy".into(), policy.report());
+                }
                 out.insert("result".to_string(), success.data);
                 out.insert("modelCalls".to_string(), json!(0));
                 out.insert(
@@ -790,7 +795,8 @@ impl Engine {
             }
         }
 
-        let proc_ok = renderer_count > 0 && verified_renderers == renderer_count && all_nnp && all_seccomp;
+        let proc_ok =
+            renderer_count > 0 && verified_renderers == renderer_count && all_nnp && all_seccomp;
         let overall_ok = chrome_sandbox_ok && proc_ok;
         if !overall_ok {
             return Err("SANDBOX_FAILED".to_string());
@@ -819,7 +825,8 @@ impl Engine {
             .as_object()
             .ok_or_else(|| EngineError::new("MALFORMED_INPUT", "Command must be a JSON object"))?;
 
-        #[cfg(test)] let validation=timeline::span("validate");
+        #[cfg(test)]
+        let validation = timeline::span("validate");
         let raw_op = obj
             .get("op")
             .and_then(Value::as_str)
@@ -857,26 +864,43 @@ impl Engine {
             _ => "control",
         };
         if obj.get("path").is_some_and(|p| p != route) {
-            return Err(EngineError::new("MALFORMED_INPUT","Operation path mismatch"));
+            return Err(EngineError::new(
+                "MALFORMED_INPUT",
+                "Operation path mismatch",
+            ));
         }
-        #[cfg(test)] drop(validation);
-        if route=="browser" || matches!(canonical_op,"reset"|"exit"){self.paused=None;}
-        let protected=self.policy.is_some()&&route=="browser";
+        #[cfg(test)]
+        drop(validation);
+        if route == "browser" || matches!(canonical_op, "reset" | "exit") {
+            self.paused = None;
+        }
+        let protected = self.policy.is_some() && route == "browser";
         let guarded;
-        let obj=if protected {
-            self.policy.as_mut().unwrap().begin(canonical_op,obj)
-                .map_err(|code|EngineError::new(code,"Account policy stopped action"))?;
-            if canonical_op!="navigate" && !self.safe_page(timeout_ms) {
-                self.policy.as_mut().unwrap().finish(false,true);
-                return Err(EngineError::new("HANDOFF_REQUIRED","Check page and authorization"));
+        let obj = if protected {
+            self.policy
+                .as_mut()
+                .unwrap()
+                .begin(canonical_op, obj)
+                .map_err(|code| EngineError::new(code, "Account policy stopped action"))?;
+            if canonical_op != "navigate" && !self.safe_page(timeout_ms) {
+                self.policy.as_mut().unwrap().finish(false, true);
+                return Err(EngineError::new(
+                    "HANDOFF_REQUIRED",
+                    "Check page and authorization",
+                ));
             }
-            guarded=if canonical_op=="fill" {
-                let mut args=obj.clone();args.insert("browse".into(),json!(true));Some(args)
-            }else{None};
+            guarded = if canonical_op == "fill" {
+                let mut args = obj.clone();
+                args.insert("browse".into(), json!(true));
+                Some(args)
+            } else {
+                None
+            };
             guarded.as_ref().unwrap_or(obj)
-        }else{obj};
-        let outcome=(|| {
-        match canonical_op {
+        } else {
+            obj
+        };
+        let outcome = (|| match canonical_op {
             "ping" => Ok(OpSuccess {
                 data: json!({
                     "pong": true,
@@ -900,17 +924,28 @@ impl Engine {
                     confirm_ms: 0.0,
                 })
             }
-            "observe" => self.observe(obj,timeout_ms),
+            "observe" => self.observe(obj, timeout_ms),
             "api" => {
-                if obj.get("contract").and_then(Value::as_str) != Some("fixture.health") || obj.keys().any(|k| !matches!(k.as_str(),"id"|"op"|"path"|"contract")) {
-                    return Err(EngineError::new("MALFORMED_INPUT","Invalid API contract"));
+                if obj.get("contract").and_then(Value::as_str) != Some("fixture.health")
+                    || obj
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "id" | "op" | "path" | "contract"))
+                {
+                    return Err(EngineError::new("MALFORMED_INPUT", "Invalid API contract"));
                 }
-                let grant = self.fixture_api.as_ref().ok_or_else(|| EngineError::new("ACCESS_DENIED","API grant required"))?;
+                let grant = self
+                    .fixture_api
+                    .as_ref()
+                    .ok_or_else(|| EngineError::new("ACCESS_DENIED", "API grant required"))?;
                 let start = Instant::now();
                 if !grant.health().unwrap_or(false) {
-                    return Err(EngineError::new("API_ERROR","Health check failed"));
+                    return Err(EngineError::new("API_ERROR", "Health check failed"));
                 }
-                Ok(OpSuccess { data:json!({"healthy":true}),dispatch_ms:elapsed_ms(start),confirm_ms:0.0 })
+                Ok(OpSuccess {
+                    data: json!({"healthy":true}),
+                    dispatch_ms: elapsed_ms(start),
+                    confirm_ms: 0.0,
+                })
             }
             "reset" => self.op_reset(timeout_ms),
             "navigate" => self.op_navigate(obj, timeout_ms),
@@ -923,22 +958,44 @@ impl Engine {
             "assert" => self.op_assert(obj, timeout_ms),
             "replay" => self.op_replay(obj),
             _ => Err(EngineError::new("UNSUPPORTED_OP", "Unsupported operation")),
-        }
         })();
         if protected {
-            let blocked=outcome.as_ref().is_err_and(|e|e.code=="HANDOFF_REQUIRED")
-                ||outcome.as_ref().is_ok_and(|v|v.data["status"].as_u64().is_some_and(|n|n>=400))
+            let blocked = outcome
+                .as_ref()
+                .is_err_and(|e| e.code == "HANDOFF_REQUIRED")
+                || outcome
+                    .as_ref()
+                    .is_ok_and(|v| v.data["status"].as_u64().is_some_and(|n| n >= 400))
                 || !self.safe_page(timeout_ms);
-            self.policy.as_mut().unwrap().finish(outcome.is_ok(),blocked);
-            if blocked{return Err(EngineError::new("HANDOFF_REQUIRED","Review challenge, destination or response"))}
+            self.policy
+                .as_mut()
+                .unwrap()
+                .finish(outcome.is_ok(), blocked);
+            if blocked {
+                return Err(EngineError::new(
+                    "HANDOFF_REQUIRED",
+                    "Review challenge, destination or response",
+                ));
+            }
         }
         outcome
     }
 
-    fn safe_page(&mut self,timeout:u64)->bool{
-        let Some(page)=self.policy.as_ref().and_then(|p|p.page.clone()) else{return false};
-        self.chrome.is_some() && self.call_in_world(include_str!("guard.js"),vec![json!(page)],true,false,None,timeout)
-            .is_ok_and(|r| r["result"]["value"]==true)
+    fn safe_page(&mut self, timeout: u64) -> bool {
+        let Some(page) = self.policy.as_ref().and_then(|p| p.page.clone()) else {
+            return false;
+        };
+        self.chrome.is_some()
+            && self
+                .call_in_world(
+                    include_str!("guard.js"),
+                    vec![json!(page)],
+                    true,
+                    false,
+                    None,
+                    timeout,
+                )
+                .is_ok_and(|r| r["result"]["value"] == true)
     }
 
     fn ensure_ready(&mut self, timeout_ms: u64) -> Result<(), EngineError> {
@@ -952,8 +1009,13 @@ impl Engine {
             return Ok(());
         }
         let start = Instant::now();
-        let mut chrome = Chrome::launch(self.eager)
-            .map_err(|code| map_cdp_error(&code, "BROWSER_LAUNCH_FAILED", "Failed to initialize Chrome"))?;
+        let mut chrome = Chrome::launch(self.eager).map_err(|code| {
+            map_cdp_error(
+                &code,
+                "BROWSER_LAUNCH_FAILED",
+                "Failed to initialize Chrome",
+            )
+        })?;
 
         if let Err(code) = chrome
             .call("Page.enable", json!({}), timeout_ms)
@@ -1107,7 +1169,9 @@ impl Engine {
                     let new_ctx = self.ensure_isolated_world(timeout_ms)?;
                     // An unsolicited document replacement invalidates the old isolated world.
                     // Only rehydrate read-only helpers here, never redispatch an input action.
-                    if fn_decl == crate::browse::DISCOVER || fn_decl == crate::browse::INSTALL.as_str() {
+                    if fn_decl == crate::browse::DISCOVER
+                        || fn_decl == crate::browse::INSTALL.as_str()
+                    {
                         self.browse_ready(false, timeout_ms)?;
                     }
                     let retry_args: Vec<Value> = call_args;
@@ -1123,15 +1187,20 @@ impl Engine {
                             map.insert("objectGroup".to_string(), Value::String(group.to_string()));
                         }
                     }
-                    let chrome = self
-                        .chrome
-                        .as_mut()
-                        .ok_or_else(|| EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running"))?;
+                    let chrome = self.chrome.as_mut().ok_or_else(|| {
+                        EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running")
+                    })?;
                     chrome
                         .call("Runtime.callFunctionOn", retry_params, timeout_ms)
-                        .map_err(|c| map_cdp_error(&c, "INTERNAL_ERROR", "CDP Runtime call failed"))?
+                        .map_err(|c| {
+                            map_cdp_error(&c, "INTERNAL_ERROR", "CDP Runtime call failed")
+                        })?
                 } else {
-                    return Err(map_cdp_error(&code, "INTERNAL_ERROR", "CDP Runtime call failed"));
+                    return Err(map_cdp_error(
+                        &code,
+                        "INTERNAL_ERROR",
+                        "CDP Runtime call failed",
+                    ));
                 }
             }
         };
@@ -1147,10 +1216,16 @@ impl Engine {
                 return Err(EngineError::new("TIMEOUT", "Operation timed out"));
             }
             if exc_text.contains("TARGET_NOT_FOUND") {
-                return Err(EngineError::new("TARGET_NOT_FOUND", "Wait root element not found"));
+                return Err(EngineError::new(
+                    "TARGET_NOT_FOUND",
+                    "Wait root element not found",
+                ));
             }
             if exc_text.contains("MALFORMED_INPUT") {
-                return Err(EngineError::new("MALFORMED_INPUT", "Invalid selector syntax"));
+                return Err(EngineError::new(
+                    "MALFORMED_INPUT",
+                    "Invalid selector syntax",
+                ));
             }
             return Err(EngineError::new("INTERNAL_ERROR", exc_text));
         }
@@ -1269,10 +1344,7 @@ impl Engine {
                 .map_err(|c| map_cdp_error(&c, "NAVIGATION_FAILED", "Navigation failed"))?;
             if let Some(err_text) = nav_res.get("errorText").and_then(Value::as_str) {
                 if !err_text.is_empty() {
-                    return Err(EngineError::new(
-                        "NAVIGATION_FAILED",
-                        "Navigation failed",
-                    ));
+                    return Err(EngineError::new("NAVIGATION_FAILED", "Navigation failed"));
                 }
             }
             let nav_frame_id = nav_res
@@ -1284,21 +1356,24 @@ impl Engine {
                 .and_then(Value::as_str)
                 .map(str::to_string);
 
-            let remaining = timeout_ms.saturating_sub(elapsed_ms(d_start) as u64).max(10);
+            let remaining = timeout_ms
+                .saturating_sub(elapsed_ms(d_start) as u64)
+                .max(10);
             let event_name = match wait_until {
                 "load" | "networkidle" => "Page.loadEventFired",
                 _ => "Page.domContentEventFired",
             };
-            chrome
-                .wait_event(event_name, remaining)
-                .map_err(|c| map_cdp_error(&c, "NAVIGATION_FAILED", "Timed out waiting for navigation"))?;
+            chrome.wait_event(event_name, remaining).map_err(|c| {
+                map_cdp_error(&c, "NAVIGATION_FAILED", "Timed out waiting for navigation")
+            })?;
 
             chrome.take_document_status(nav_frame_id.as_deref(), nav_loader_id.as_deref())
         };
         let dispatch_ms = elapsed_ms(d_start);
 
         let c_start = Instant::now();
-        let (final_url, (title_text, title_bytes, title_truncated)) = self.get_url_and_title(timeout_ms)?;
+        let (final_url, (title_text, title_bytes, title_truncated)) =
+            self.get_url_and_title(timeout_ms)?;
         let confirm_ms = elapsed_ms(c_start);
 
         Ok(OpSuccess {
@@ -1322,58 +1397,118 @@ impl Engine {
         self.ensure_isolated_world(timeout)?;
         if !self.helpers_ready {
             self.call_in_world(&crate::browse::BOOT, vec![], true, false, None, timeout)
-                .map_err(|_| EngineError::new("INTERNAL_ERROR", "Semantic helper initialization failed"))?;
+                .map_err(|_| {
+                    EngineError::new("INTERNAL_ERROR", "Semantic helper initialization failed")
+                })?;
             self.helpers_ready = true;
         }
         if form && !self.form_ready {
             self.call_in_world(&crate::browse::INSTALL, vec![], true, false, None, timeout)
-                .map_err(|_| EngineError::new("INTERNAL_ERROR", "Form helper initialization failed"))?;
+                .map_err(|_| {
+                    EngineError::new("INTERNAL_ERROR", "Form helper initialization failed")
+                })?;
             self.form_ready = true;
         }
         Ok(())
     }
 
     // Return the sole node directly. No cached selector result can outlive a mutation.
-    fn unique_selector(&mut self, selector: &str, timeout: u64) -> Result<ResolvedTarget, EngineError> {
-        let reply = self.call_in_world(crate::browse::UNIQUE, vec![json!(selector)],
-            false, false, Some(TMP_OBJECT_GROUP), timeout)?;
+    fn unique_selector(
+        &mut self,
+        selector: &str,
+        timeout: u64,
+    ) -> Result<ResolvedTarget, EngineError> {
+        let reply = self.call_in_world(
+            crate::browse::UNIQUE,
+            vec![json!(selector)],
+            false,
+            false,
+            Some(TMP_OBJECT_GROUP),
+            timeout,
+        )?;
         let value = &reply["result"];
         if let Some(n) = value["value"].as_u64() {
-            if n == 0 { return Err(EngineError::new("TARGET_NOT_FOUND", "Target element not found")); }
-            return Err(EngineError::with_details("AMBIGUOUS_TARGET",
-                format!("Ambiguous target matched {} elements; refine target or use discover ref", n),
-                json!({"count":n})));
+            if n == 0 {
+                return Err(EngineError::new(
+                    "TARGET_NOT_FOUND",
+                    "Target element not found",
+                ));
+            }
+            return Err(EngineError::with_details(
+                "AMBIGUOUS_TARGET",
+                format!(
+                    "Ambiguous target matched {} elements; refine target or use discover ref",
+                    n
+                ),
+                json!({"count":n}),
+            ));
         }
-        let id = value["objectId"].as_str().filter(|_| value["subtype"]=="node")
-            .ok_or_else(|| EngineError::new("INTERNAL_ERROR","Expected node handle"))?;
-        Ok(ResolvedTarget {object_id: id.to_owned(), owned:true})
+        let id = value["objectId"]
+            .as_str()
+            .filter(|_| value["subtype"] == "node")
+            .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Expected node handle"))?;
+        Ok(ResolvedTarget {
+            object_id: id.to_owned(),
+            owned: true,
+        })
     }
 
-    fn observe(&mut self,obj:&Map<String,Value>,timeout:u64)->Result<OpSuccess,EngineError>{
-        if obj.keys().any(|k| !matches!(k.as_str(),"op"|"id"|"path"|"since"|"force"|"timeoutMs"))
-            || obj.get("force").is_some_and(|v| !v.is_boolean())
-            || obj.get("since").is_some_and(|v| !v.as_str().is_some_and(|s| s.len()<=64)) {
-            return Err(EngineError::new("MALFORMED_INPUT","Invalid observation"));
+    fn observe(
+        &mut self,
+        obj: &Map<String, Value>,
+        timeout: u64,
+    ) -> Result<OpSuccess, EngineError> {
+        if obj.keys().any(|k| {
+            !matches!(
+                k.as_str(),
+                "op" | "id" | "path" | "since" | "force" | "timeoutMs"
+            )
+        }) || obj.get("force").is_some_and(|v| !v.is_boolean())
+            || obj
+                .get("since")
+                .is_some_and(|v| !v.as_str().is_some_and(|s| s.len() <= 64))
+        {
+            return Err(EngineError::new("MALFORMED_INPUT", "Invalid observation"));
         }
-        static SCRIPT:std::sync::OnceLock<String>=std::sync::OnceLock::new();
-        let script=SCRIPT.get_or_init(||include_str!("observe.js").replace("__COLLECT__",JS_DISCOVER_ELEMENTS));
+        static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let script = SCRIPT.get_or_init(|| {
+            include_str!("observe.js").replace("__COLLECT__", JS_DISCOVER_ELEMENTS)
+        });
         self.ensure_ready(timeout)?;
-        let start=Instant::now();
+        let start = Instant::now();
         self.ensure_isolated_world(timeout)?;
-        let args=vec![obj.get("since").cloned().unwrap_or(Value::Null),
-            json!(obj.get("force").and_then(Value::as_bool).unwrap_or(false))];
+        let args = vec![
+            obj.get("since").cloned().unwrap_or(Value::Null),
+            json!(obj.get("force").and_then(Value::as_bool).unwrap_or(false)),
+        ];
         let mut res = if self.observer_ready {
-            self.call_in_world("function(s,f){return globalThis.__nxObserve?.(s,f)}",args.clone(),true,false,None,timeout)?
-        } else {Value::Null};
+            self.call_in_world(
+                "function(s,f){return globalThis.__nxObserve?.(s,f)}",
+                args.clone(),
+                true,
+                false,
+                None,
+                timeout,
+            )?
+        } else {
+            Value::Null
+        };
         if !self.observer_ready {
-            res=self.call_in_world(script,args,true,false,None,timeout)?;
+            res = self.call_in_world(script, args, true, false, None, timeout)?;
         }
         if !res["result"]["value"].is_object() {
-            self.observer_ready=false;
-            return Err(EngineError::new("INTERNAL_ERROR","Observation unavailable"));
+            self.observer_ready = false;
+            return Err(EngineError::new(
+                "INTERNAL_ERROR",
+                "Observation unavailable",
+            ));
         }
-        self.observer_ready=true;
-        Ok(OpSuccess{data:res["result"]["value"].take(),dispatch_ms:elapsed_ms(start),confirm_ms:0.0})
+        self.observer_ready = true;
+        Ok(OpSuccess {
+            data: res["result"]["value"].take(),
+            dispatch_ms: elapsed_ms(start),
+            confirm_ms: 0.0,
+        })
     }
 
     fn op_discover(
@@ -1386,24 +1521,35 @@ impl Engine {
             Some(v) => {
                 let n = v
                     .as_u64()
-                    .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64))
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 1.0)
+                            .map(|f| f as u64)
+                    })
                     .ok_or_else(|| {
                         EngineError::new(
                             "MALFORMED_INPUT",
-                            format!("discover limit must be between 1 and {}", MAX_DISCOVER_LIMIT),
+                            format!(
+                                "discover limit must be between 1 and {}",
+                                MAX_DISCOVER_LIMIT
+                            ),
                         )
                     })?;
                 if n < 1 || n > MAX_DISCOVER_LIMIT as u64 {
                     return Err(EngineError::new(
                         "MALFORMED_INPUT",
-                        format!("discover limit must be between 1 and {}", MAX_DISCOVER_LIMIT),
+                        format!(
+                            "discover limit must be between 1 and {}",
+                            MAX_DISCOVER_LIMIT
+                        ),
                     ));
                 }
                 n as usize
             }
         };
         let delta = match obj.get("delta") {
-            None => false, Some(Value::Bool(v)) => *v,
+            None => false,
+            Some(Value::Bool(v)) => *v,
             _ => return Err(EngineError::new("MALFORMED_INPUT", "delta must be boolean")),
         };
         let include_hidden = obj
@@ -1412,20 +1558,31 @@ impl Engine {
             .unwrap_or(false);
 
         let browse = browse_requested(obj)?;
-        if browse && include_hidden { return Err(EngineError::new("MALFORMED_INPUT","Semantic capture requires visible targets")); }
+        if browse && include_hidden {
+            return Err(EngineError::new(
+                "MALFORMED_INPUT",
+                "Semantic capture requires visible targets",
+            ));
+        }
         self.ensure_ready(timeout_ms)?;
         self.clear_refs();
         self.epoch += 1;
         let current_epoch = self.epoch;
 
         let d_start = Instant::now();
-        if browse {self.browse_ready(false,timeout_ms)?;}
+        if browse {
+            self.browse_ready(false, timeout_ms)?;
+        }
         self.has_ref_group = true;
         // Keep metadata and handles from one synchronous DOM snapshot.
-        static PACKED:std::sync::OnceLock<String>=std::sync::OnceLock::new();
-        let script=if browse {crate::browse::DISCOVER} else {PACKED.get_or_init(||format!(
+        static PACKED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let script = if browse {
+            crate::browse::DISCOVER
+        } else {
+            PACKED.get_or_init(||format!(
             "function(opts){{const a=({})(opts);a.__nxMeta=JSON.stringify(({}).call(a,opts.maxItems));return a}}",
-            JS_DISCOVER_ELEMENTS,JS_COLLECT_DISCOVER_META))};
+            JS_DISCOVER_ELEMENTS,JS_COLLECT_DISCOVER_META))
+        };
         let array_res = self.call_in_world(
             script,
             vec![json!({ "maxItems": limit, "showHidden": include_hidden })],
@@ -1443,7 +1600,7 @@ impl Engine {
         let dispatch_ms = elapsed_ms(d_start);
 
         let c_start = Instant::now();
-        let mut metadata:Option<Value> = None;
+        let mut metadata: Option<Value> = None;
 
         let props_res = {
             let chrome = self
@@ -1459,7 +1616,9 @@ impl Engine {
                     }),
                     timeout_ms,
                 )
-                .map_err(|c| map_cdp_error(&c, "INTERNAL_ERROR", "Failed to read element properties"))
+                .map_err(|c| {
+                    map_cdp_error(&c, "INTERNAL_ERROR", "Failed to read element properties")
+                })
         };
         // The reference group owns the array until the next discovery.
         let props_val = props_res?;
@@ -1472,7 +1631,9 @@ impl Engine {
                     None => continue,
                 };
                 if name == "__nxMeta" {
-                    metadata = prop["value"]["value"].as_str().and_then(|raw| serde_json::from_str(raw).ok());
+                    metadata = prop["value"]["value"]
+                        .as_str()
+                        .and_then(|raw| serde_json::from_str(raw).ok());
                 }
                 if let Ok(idx) = name.parse::<usize>() {
                     if let Some(oid) = prop
@@ -1486,13 +1647,20 @@ impl Engine {
             }
         }
 
-        let mut meta_payload = metadata.ok_or_else(||EngineError::new("INTERNAL_ERROR","Missing semantic metadata"))?;
+        let mut meta_payload = metadata
+            .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Missing semantic metadata"))?;
         let truncated = meta_payload["truncated"].as_bool().unwrap_or(false);
         let Value::Array(metadata_arr) = meta_payload["metadata"].take() else {
-            return Err(EngineError::new("INTERNAL_ERROR","Malformed semantic metadata"));
+            return Err(EngineError::new(
+                "INTERNAL_ERROR",
+                "Malformed semantic metadata",
+            ));
         };
-        if metadata_arr.len() > limit || (browse && metadata_arr.len()!=index_to_oid.len()) {
-            return Err(EngineError::new("INTERNAL_ERROR","Semantic handle mismatch"));
+        if metadata_arr.len() > limit || (browse && metadata_arr.len() != index_to_oid.len()) {
+            return Err(EngineError::new(
+                "INTERNAL_ERROR",
+                "Semantic handle mismatch",
+            ));
         }
         let mut elements = Vec::with_capacity(metadata_arr.len());
         for (i, meta) in metadata_arr.iter().enumerate() {
@@ -1530,11 +1698,26 @@ impl Engine {
             .unwrap_or("");
         let current_url = sanitize_observation_url(raw_url);
         if delta {
-            let world=self.isolated_context_id.ok_or_else(||EngineError::new("STALE_REF","Document changed"))?;
-            let count=elements.len();
-            let patch=self.snapshot.update(world,if browse {limit+MAX_DISCOVER_LIMIT} else {limit},include_hidden,current_epoch,elements);
-            return Ok(OpSuccess {data:json!({"epoch":current_epoch,"count":count,"truncated":truncated,"delta":patch}),
-                dispatch_ms, confirm_ms:elapsed_ms(c_start)});
+            let world = self
+                .isolated_context_id
+                .ok_or_else(|| EngineError::new("STALE_REF", "Document changed"))?;
+            let count = elements.len();
+            let patch = self.snapshot.update(
+                world,
+                if browse {
+                    limit + MAX_DISCOVER_LIMIT
+                } else {
+                    limit
+                },
+                include_hidden,
+                current_epoch,
+                elements,
+            );
+            return Ok(OpSuccess {
+                data: json!({"epoch":current_epoch,"count":count,"truncated":truncated,"delta":patch}),
+                dispatch_ms,
+                confirm_ms: elapsed_ms(c_start),
+            });
         }
         self.snapshot.invalidate();
         let confirm_ms = elapsed_ms(c_start);
@@ -1554,7 +1737,10 @@ impl Engine {
 
     fn was_issued_ref(&self, ref_id: &str) -> bool {
         if let Some(rest) = ref_id.strip_prefix('e') {
-            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && !rest.starts_with('0') {
+            if !rest.is_empty()
+                && rest.bytes().all(|b| b.is_ascii_digit())
+                && !rest.starts_with('0')
+            {
                 if let Ok(num) = rest.parse::<u64>() {
                     return num <= self.last_ref_num;
                 }
@@ -1568,7 +1754,8 @@ impl Engine {
         target: &TargetSpec,
         timeout_ms: u64,
     ) -> Result<ResolvedTarget, EngineError> {
-        #[cfg(test)] let _span=timeline::span("resolve");
+        #[cfg(test)]
+        let _span = timeline::span("resolve");
         match target {
             TargetSpec::Ref(ref_id) => {
                 let entry = match self.ref_map.get(ref_id) {
@@ -1637,9 +1824,7 @@ impl Engine {
                     owned: false,
                 })
             }
-            TargetSpec::Selector(sel) => {
-                self.unique_selector(sel, timeout_ms)
-            }
+            TargetSpec::Selector(sel) => self.unique_selector(sel, timeout_ms),
             TargetSpec::Text(txt) => {
                 self.resolve_query_target(json!({ "kind": "text", "text": txt }), timeout_ms)
             }
@@ -1685,7 +1870,10 @@ impl Engine {
 
         if count == 0 {
             self.release_object(&arr_oid);
-            return Err(EngineError::new("TARGET_NOT_FOUND", "Target element not found"));
+            return Err(EngineError::new(
+                "TARGET_NOT_FOUND",
+                "Target element not found",
+            ));
         }
         if count > 1 {
             self.release_object(&arr_oid);
@@ -1730,7 +1918,12 @@ impl Engine {
                     }
                 })
             })
-            .ok_or_else(|| EngineError::new("TARGET_NOT_FOUND", "Target element vanished before acquisition"))?;
+            .ok_or_else(|| {
+                EngineError::new(
+                    "TARGET_NOT_FOUND",
+                    "Target element vanished before acquisition",
+                )
+            })?;
 
         Ok(ResolvedTarget {
             object_id: el_oid,
@@ -1754,7 +1947,11 @@ impl Engine {
         result
     }
 
-    fn op_click_inner(&mut self, object_id: &str, timeout_ms: u64) -> Result<OpSuccess, EngineError> {
+    fn op_click_inner(
+        &mut self,
+        object_id: &str,
+        timeout_ms: u64,
+    ) -> Result<OpSuccess, EngineError> {
         let d_start = Instant::now();
         let prep = self.call_on_object(object_id, JS_PREPARE_CLICK, vec![], true, timeout_ms)?;
         let prep_val = prep
@@ -1763,9 +1960,16 @@ impl Engine {
             .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Failed to inspect click target"))?;
 
         if !prep_val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            let reason = prep_val.get("reason").and_then(Value::as_str).unwrap_or("unavailable");
+            let reason = prep_val
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unavailable");
             return Err(EngineError::new(
-                if reason == "detached" { "STALE_REF" } else { "TARGET_NOT_FOUND" },
+                if reason == "detached" {
+                    "STALE_REF"
+                } else {
+                    "TARGET_NOT_FOUND"
+                },
                 format!("Target cannot be clicked ({})", reason),
             ));
         }
@@ -1779,18 +1983,20 @@ impl Engine {
                 ("mousePressed", "left", 1),
                 ("mouseReleased", "left", 1),
             ] {
-                if self.policy.is_some() && evt_type=="mousePressed" {
+                if self.policy.is_some() && evt_type == "mousePressed" {
                     let hit=self.call_on_object(object_id,
                         "function(x,y){return this.isConnected&&!this.matches(':disabled,[aria-disabled=true]')&&this.contains(document.elementFromPoint(x,y))}",
                         vec![json!(x),json!(y)],true,timeout_ms)?;
-                    if hit["result"]["value"]!=true || !self.safe_page(timeout_ms){
-                        return Err(EngineError::new("HANDOFF_REQUIRED","Target changed before press"));
+                    if hit["result"]["value"] != true || !self.safe_page(timeout_ms) {
+                        return Err(EngineError::new(
+                            "HANDOFF_REQUIRED",
+                            "Target changed before press",
+                        ));
                     }
                 }
-            let chrome = self
-                .chrome
-                .as_mut()
-                .ok_or_else(|| EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running"))?;
+                let chrome = self.chrome.as_mut().ok_or_else(|| {
+                    EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running")
+                })?;
                 let mut params = json!({
                     "type": evt_type,
                     "x": x,
@@ -1804,7 +2010,9 @@ impl Engine {
                 }
                 chrome
                     .call("Input.dispatchMouseEvent", params, timeout_ms)
-                    .map_err(|c| map_cdp_error(&c, "INTERNAL_ERROR", "Failed to dispatch mouse event"))?;
+                    .map_err(|c| {
+                        map_cdp_error(&c, "INTERNAL_ERROR", "Failed to dispatch mouse event")
+                    })?;
             }
         }
         let dispatch_ms = elapsed_ms(d_start);
@@ -1834,28 +2042,41 @@ impl Engine {
         obj: &Map<String, Value>,
         timeout_ms: u64,
     ) -> Result<OpSuccess, EngineError> {
-        let raw_val = obj.get("value").ok_or_else(|| {
-            EngineError::new("MALFORMED_INPUT", "fill requires \"value\"")
-        })?;
+        let raw_val = obj
+            .get("value")
+            .ok_or_else(|| EngineError::new("MALFORMED_INPUT", "fill requires \"value\""))?;
         if raw_val.is_null() {
-            return Err(EngineError::new("MALFORMED_INPUT", "fill requires \"value\""));
+            return Err(EngineError::new(
+                "MALFORMED_INPUT",
+                "fill requires \"value\"",
+            ));
         }
         let value = value_to_string(raw_val);
         let target = normalize_target(extract_target_value(obj)?)?;
 
-        let browse=browse_requested(obj)?;
+        let browse = browse_requested(obj)?;
         self.ensure_ready(timeout_ms)?;
-        if self.policy.is_some(){
-            self.chrome.as_mut().unwrap().call("Page.bringToFront",json!({}),timeout_ms)
-                .map_err(|_|EngineError::new("HANDOFF_REQUIRED","Unable to activate page"))?;
+        if self.policy.is_some() {
+            self.chrome
+                .as_mut()
+                .unwrap()
+                .call("Page.bringToFront", json!({}), timeout_ms)
+                .map_err(|_| EngineError::new("HANDOFF_REQUIRED", "Unable to activate page"))?;
         }
-        if browse {self.browse_ready(true,timeout_ms)?;}
-        let resolved = self.resolve_target(&target,timeout_ms)?;
+        if browse {
+            self.browse_ready(true, timeout_ms)?;
+        }
+        let resolved = self.resolve_target(&target, timeout_ms)?;
 
         // The lookup may itself have observed a document replacement.
         if browse && !self.form_ready {
-            if resolved.owned { self.release_object(&resolved.object_id); }
-            return Err(EngineError::new("STALE_REF","Document changed before fill"));
+            if resolved.owned {
+                self.release_object(&resolved.object_id);
+            }
+            return Err(EngineError::new(
+                "STALE_REF",
+                "Document changed before fill",
+            ));
         }
         let result = self.op_fill_inner(&resolved.object_id, &value, browse, timeout_ms);
         if resolved.owned {
@@ -1875,16 +2096,33 @@ impl Engine {
         timeout_ms: u64,
     ) -> Result<OpSuccess, EngineError> {
         let d_start = Instant::now();
-        let prep = self.call_on_object(object_id, if browse {crate::browse::PREPARE} else {JS_PREPARE_FILL}, vec![], true, timeout_ms)?;
+        let prep = self.call_on_object(
+            object_id,
+            if browse {
+                crate::browse::PREPARE
+            } else {
+                JS_PREPARE_FILL
+            },
+            vec![],
+            true,
+            timeout_ms,
+        )?;
         let prep_val = prep
             .get("result")
             .and_then(|r| r.get("value"))
             .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Failed to prepare fill target"))?;
 
         if !prep_val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-            let reason = prep_val.get("reason").and_then(Value::as_str).unwrap_or("unavailable");
+            let reason = prep_val
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unavailable");
             return Err(EngineError::new(
-                if reason == "detached" { "STALE_REF" } else { "UNSUPPORTED_OP" },
+                if reason == "detached" {
+                    "STALE_REF"
+                } else {
+                    "UNSUPPORTED_OP"
+                },
                 format!("Target cannot be filled ({})", reason),
             ));
         }
@@ -1898,8 +2136,11 @@ impl Engine {
             let focused=self.call_on_object(object_id,
                 "function(){return document.hasFocus() && this.isConnected && document.activeElement===this && !this.matches(':disabled,[readonly],[type=password i],[autocomplete*=one-time-code i]')}",
                 vec![],true,timeout_ms)?;
-            if focused["result"]["value"]!=true || !self.safe_page(timeout_ms) {
-                return Err(EngineError::new("HANDOFF_REQUIRED","Field changed before input"));
+            if focused["result"]["value"] != true || !self.safe_page(timeout_ms) {
+                return Err(EngineError::new(
+                    "HANDOFF_REQUIRED",
+                    "Field changed before input",
+                ));
             }
         }
 
@@ -1922,7 +2163,9 @@ impl Engine {
                             }),
                             timeout_ms,
                         )
-                        .map_err(|c| map_cdp_error(&c, "INTERNAL_ERROR", "Failed to clear input"))?;
+                        .map_err(|c| {
+                            map_cdp_error(&c, "INTERNAL_ERROR", "Failed to clear input")
+                        })?;
                 }
             } else if !value.is_empty() {
                 chrome
@@ -1987,19 +2230,24 @@ impl Engine {
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                EngineError::new("MALFORMED_INPUT", "press requires non-empty \"key\"")
-            })?
+            .ok_or_else(|| EngineError::new("MALFORMED_INPUT", "press requires non-empty \"key\""))?
             .to_string();
 
-        let has_target = obj.contains_key("target") || obj.contains_key("ref") || obj.contains_key("selector");
+        let has_target =
+            obj.contains_key("target") || obj.contains_key("ref") || obj.contains_key("selector");
         self.ensure_ready(timeout_ms)?;
 
         let mut resolved_owned: Option<String> = None;
         if has_target {
             let target = normalize_target(extract_target_value(obj)?)?;
             let resolved = self.resolve_target(&target, timeout_ms)?;
-            let focus_res = self.call_on_object(&resolved.object_id, JS_FOCUS_ELEMENT, vec![], true, timeout_ms);
+            let focus_res = self.call_on_object(
+                &resolved.object_id,
+                JS_FOCUS_ELEMENT,
+                vec![],
+                true,
+                timeout_ms,
+            );
             if resolved.owned {
                 resolved_owned = Some(resolved.object_id);
             }
@@ -2092,7 +2340,11 @@ impl Engine {
             Some(v) => {
                 let n = v
                     .as_u64()
-                    .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 1.0).map(|f| f as u64))
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && *f >= 1.0)
+                            .map(|f| f as u64)
+                    })
                     .ok_or_else(|| {
                         EngineError::new(
                             "MALFORMED_INPUT",
@@ -2124,12 +2376,26 @@ impl Engine {
             static READ: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
                 format!("function(sel,mode) {{ const nodes=document.querySelectorAll(sel); if(nodes.length!==1) return {{matches:nodes.length}}; return ({}).call(nodes[0],mode); }}",JS_EXTRACT_ELEMENT)
             });
-            self.call_in_world(&READ, vec![json!(selector),json!(mode)],true,false,None,timeout_ms)?
+            self.call_in_world(
+                &READ,
+                vec![json!(selector), json!(mode)],
+                true,
+                false,
+                None,
+                timeout_ms,
+            )?
         } else {
             let resolved = self.resolve_target(&target, timeout_ms)?;
-            let read = self.call_on_object(&resolved.object_id,JS_EXTRACT_ELEMENT,
-                vec![json!(mode)],true,timeout_ms);
-            if resolved.owned { self.release_object(&resolved.object_id); }
+            let read = self.call_on_object(
+                &resolved.object_id,
+                JS_EXTRACT_ELEMENT,
+                vec![json!(mode)],
+                true,
+                timeout_ms,
+            );
+            if resolved.owned {
+                self.release_object(&resolved.object_id);
+            }
             read?
         };
         let dispatch_ms = elapsed_ms(d_start);
@@ -2139,11 +2405,26 @@ impl Engine {
             .and_then(|r| r.get("value"))
             .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Missing extract result"))?;
         if let Some(n) = payload.get("matches").and_then(Value::as_u64) {
-            if n == 0 { return Err(EngineError::new("TARGET_NOT_FOUND","Target element not found")); }
-            return Err(EngineError::with_details("AMBIGUOUS_TARGET",
-                format!("Ambiguous target matched {} elements; refine target or use discover ref",n),json!({"count":n})));
+            if n == 0 {
+                return Err(EngineError::new(
+                    "TARGET_NOT_FOUND",
+                    "Target element not found",
+                ));
+            }
+            return Err(EngineError::with_details(
+                "AMBIGUOUS_TARGET",
+                format!(
+                    "Ambiguous target matched {} elements; refine target or use discover ref",
+                    n
+                ),
+                json!({"count":n}),
+            ));
         }
-        if payload.get("blocked").and_then(Value::as_bool).unwrap_or(false) {
+        if payload
+            .get("blocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             return Err(EngineError::new(
                 "UNSUPPORTED_OP",
                 "Extraction is blocked for password and one-time-code fields",
@@ -2188,14 +2469,18 @@ impl Engine {
             ));
         }
 
-        let has_target = obj.contains_key("target") || obj.contains_key("ref") || obj.contains_key("selector");
+        let has_target =
+            obj.contains_key("target") || obj.contains_key("ref") || obj.contains_key("selector");
         let target = if has_target {
             Some(normalize_target(extract_target_value(obj)?)?)
         } else {
             None
         };
         let text = obj.get("text").and_then(Value::as_str).map(str::to_string);
-        let state = obj.get("state").and_then(Value::as_str).unwrap_or("visible");
+        let state = obj
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("visible");
 
         if event == "selector" && target.is_none() {
             return Err(EngineError::new(
@@ -2223,10 +2508,9 @@ impl Engine {
                     .unwrap_or("")
                     .to_string();
                 if rs != "complete" {
-                    let chrome = self
-                        .chrome
-                        .as_mut()
-                        .ok_or_else(|| EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running"))?;
+                    let chrome = self.chrome.as_mut().ok_or_else(|| {
+                        EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running")
+                    })?;
                     chrome
                         .wait_event("Page.loadEventFired", timeout_ms)
                         .map_err(|c| map_cdp_error(&c, "TIMEOUT", "Timed out waiting for load"))?;
@@ -2241,10 +2525,9 @@ impl Engine {
                     .unwrap_or("")
                     .to_string();
                 if rs == "loading" || rs.is_empty() {
-                    let chrome = self
-                        .chrome
-                        .as_mut()
-                        .ok_or_else(|| EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running"))?;
+                    let chrome = self.chrome.as_mut().ok_or_else(|| {
+                        EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running")
+                    })?;
                     chrome
                         .wait_event("Page.domContentEventFired", timeout_ms)
                         .map_err(|c| {
@@ -2320,9 +2603,18 @@ impl Engine {
         timeout_ms: u64,
     ) -> Result<OpSuccess, EngineError> {
         let target = normalize_target(extract_target_value(obj)?)?;
-        let equals = obj.get("equals").filter(|v| !v.is_null()).map(value_to_string);
-        let contains = obj.get("contains").filter(|v| !v.is_null()).map(value_to_string);
-        let matches = obj.get("matches").filter(|v| !v.is_null()).map(value_to_string);
+        let equals = obj
+            .get("equals")
+            .filter(|v| !v.is_null())
+            .map(value_to_string);
+        let contains = obj
+            .get("contains")
+            .filter(|v| !v.is_null())
+            .map(value_to_string);
+        let matches = obj
+            .get("matches")
+            .filter(|v| !v.is_null())
+            .map(value_to_string);
         let visible = obj.get("visible").and_then(Value::as_bool);
 
         if equals.is_none() && contains.is_none() && matches.is_none() && visible.is_none() {
@@ -2357,7 +2649,11 @@ impl Engine {
             .and_then(|r| r.get("value"))
             .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Missing assert snapshot"))?;
 
-        if payload.get("blocked").and_then(Value::as_bool).unwrap_or(false) {
+        if payload
+            .get("blocked")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             return Err(EngineError::new(
                 "UNSUPPORTED_OP",
                 "Value assertion is blocked for password and one-time-code fields",
@@ -2371,7 +2667,8 @@ impl Engine {
         let raw_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
 
         let c_start = Instant::now();
-        let (actual_text, actual_bytes, actual_truncated) = sanitize_page_text(raw_text, 1024, true);
+        let (actual_text, actual_bytes, actual_truncated) =
+            sanitize_page_text(raw_text, 1024, true);
         let actual_obj = json!({
             "text": actual_text,
             "bytes": actual_bytes,
@@ -2525,7 +2822,10 @@ impl Engine {
 
                 return Err(EngineError::with_details(
                     err_code,
-                    format!("Replay stopped at step {} ({}): {}", step_num, step_op, err_msg),
+                    format!(
+                        "Replay stopped at step {} ({}): {}",
+                        step_num, step_op, err_msg
+                    ),
                     json!({
                         "failedStep": step_num,
                         "op": res.get("op").cloned().unwrap_or(Value::Null),
@@ -2566,7 +2866,9 @@ fn is_supported_op(op: &str) -> bool {
         op,
         "ping"
             | "navigate"
-            | "observe" | "api" | "discover"
+            | "observe"
+            | "api"
+            | "discover"
             | "click"
             | "fill"
             | "press"
@@ -2637,17 +2939,27 @@ fn normalize_timeout_ms(raw: Option<&Value>) -> Result<u64, EngineError> {
         Some(v) => {
             let n = v
                 .as_u64()
-                .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
+                .or_else(|| {
+                    v.as_f64()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f as u64)
+                })
                 .ok_or_else(|| {
                     EngineError::new(
                         "MALFORMED_INPUT",
-                        format!("timeoutMs must be between {} and {}", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+                        format!(
+                            "timeoutMs must be between {} and {}",
+                            MIN_TIMEOUT_MS, MAX_TIMEOUT_MS
+                        ),
                     )
                 })?;
             if n < MIN_TIMEOUT_MS || n > MAX_TIMEOUT_MS {
                 return Err(EngineError::new(
                     "MALFORMED_INPUT",
-                    format!("timeoutMs must be between {} and {}", MIN_TIMEOUT_MS, MAX_TIMEOUT_MS),
+                    format!(
+                        "timeoutMs must be between {} and {}",
+                        MIN_TIMEOUT_MS, MAX_TIMEOUT_MS
+                    ),
                 ));
             }
             Ok(n)
@@ -2671,7 +2983,10 @@ fn normalize_target(raw: &Value) -> Result<TargetSpec, EngineError> {
     if let Some(s) = raw.as_str() {
         let trimmed = s.trim();
         if trimmed.is_empty() {
-            return Err(EngineError::new("MALFORMED_INPUT", "Target cannot be empty"));
+            return Err(EngineError::new(
+                "MALFORMED_INPUT",
+                "Target cannot be empty",
+            ));
         }
         if is_ref_syntax(trimmed) {
             return Ok(TargetSpec::Ref(trimmed.to_string()));
@@ -2680,16 +2995,35 @@ fn normalize_target(raw: &Value) -> Result<TargetSpec, EngineError> {
     }
 
     if let Some(obj) = raw.as_object() {
-        if let Some(r) = obj.get("ref").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(r) = obj
+            .get("ref")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Ok(TargetSpec::Ref(r.to_string()));
         }
-        if let Some(sel) = obj.get("selector").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(sel) = obj
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Ok(TargetSpec::Selector(sel.to_string()));
         }
-        if let Some(txt) = obj.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        if let Some(txt) = obj
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             return Ok(TargetSpec::Text(txt.to_string()));
         }
-        if let Some(role) = obj.get("role").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(role) = obj
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let name = obj.get("name").and_then(Value::as_str).map(str::to_string);
             return Ok(TargetSpec::Role {
                 role: role.to_string(),
@@ -2728,9 +3062,8 @@ fn validate_navigation_url(raw: &str) -> Result<String, EngineError> {
         ));
     }
 
-    let parsed = Url::parse(trimmed).map_err(|_| {
-        EngineError::new("INVALID_URL", "Malformed navigation URL")
-    })?;
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| EngineError::new("INVALID_URL", "Malformed navigation URL"))?;
 
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(EngineError::new(
@@ -2831,9 +3164,8 @@ fn sanitize_page_text(raw: &str, max_bytes: usize, collapse_ws: bool) -> (String
     let mut cleaned = String::with_capacity(raw.len().min(max_bytes + 64));
     for ch in raw.chars() {
         let code = ch as u32;
-        let is_disallowed_ctrl = (code <= 0x08)
-            || (code >= 0x0B && code <= 0x1F)
-            || (code >= 0x7F && code <= 0x9F);
+        let is_disallowed_ctrl =
+            (code <= 0x08) || (code >= 0x0B && code <= 0x1F) || (code >= 0x7F && code <= 0x9F);
         if !is_disallowed_ctrl {
             cleaned.push(ch);
         }
@@ -3009,7 +3341,10 @@ fn append_param_str(
     if val.is_object() || val.is_array() {
         return Err(EngineError::new(
             "MALFORMED_INPUT",
-            format!("Replay parameter \"{}\" cannot be interpolated as object into string", key),
+            format!(
+                "Replay parameter \"{}\" cannot be interpolated as object into string",
+                key
+            ),
         ));
     }
     out.push_str(&value_to_string(val));
@@ -3066,7 +3401,12 @@ fn regex_matches(pattern: &str, text: &str) -> Result<bool, EngineError> {
     };
 
     for s in starts {
-        if rx_match_here(&pat_chars[p_start..], &txt_chars[s..], &mut steps, max_steps) {
+        if rx_match_here(
+            &pat_chars[p_start..],
+            &txt_chars[s..],
+            &mut steps,
+            max_steps,
+        ) {
             return Ok(true);
         }
     }
@@ -3099,7 +3439,8 @@ fn rx_match_here(pat: &[char], txt: &[char], steps: &mut usize, max_steps: usize
             }
         }
         Some('?') => {
-            if !txt.is_empty() && rx_unit_matches(unit, txt[0])
+            if !txt.is_empty()
+                && rx_unit_matches(unit, txt[0])
                 && rx_match_here(rest, &txt[1..], steps, max_steps)
             {
                 return true;
@@ -3149,7 +3490,10 @@ fn rx_next_unit(pat: &[char]) -> (usize, Option<char>) {
     } else {
         1
     };
-    let quant = pat.get(ulen).copied().filter(|&c| matches!(c, '*' | '+' | '?'));
+    let quant = pat
+        .get(ulen)
+        .copied()
+        .filter(|&c| matches!(c, '*' | '+' | '?'));
     (ulen, quant)
 }
 
@@ -3197,13 +3541,17 @@ fn rx_unit_matches(unit: &[char], ch: char) -> bool {
     false
 }
 
-fn browse_requested(obj:&Map<String,Value>)->Result<bool,EngineError>{
-    match obj.get("browse"){
-        None=>Ok(false),Some(Value::Bool(v))=>Ok(*v),
-        _=>Err(EngineError::new("MALFORMED_INPUT","browse must be boolean"))
+fn browse_requested(obj: &Map<String, Value>) -> Result<bool, EngineError> {
+    match obj.get("browse") {
+        None => Ok(false),
+        Some(Value::Bool(v)) => Ok(*v),
+        _ => Err(EngineError::new(
+            "MALFORMED_INPUT",
+            "browse must be boolean",
+        )),
     }
 }
 
 #[cfg(test)]
-#[path="../../bench/timeline.rs"]
+#[path = "../../bench/timeline.rs"]
 pub(crate) mod timeline;

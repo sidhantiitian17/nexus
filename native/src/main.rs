@@ -1,13 +1,13 @@
-mod broker;
 mod artifact;
-mod protection;
-mod workflow;
+mod broker;
 mod browse;
-mod program;
-mod ir;
 mod cdp;
 mod engine;
+mod ir;
+mod program;
+mod protection;
 mod worker;
+mod workflow;
 
 use serde_json::{json, Map, Value};
 use signal_hook::consts::signal::{SIGINT, SIGTERM};
@@ -213,7 +213,10 @@ Interactive commands:
     let _ = out.flush();
 }
 
-fn parse_params_object(raw: &str, source_name: &str) -> Result<Map<String, Value>, (String, String)> {
+fn parse_params_object(
+    raw: &str,
+    source_name: &str,
+) -> Result<Map<String, Value>, (String, String)> {
     let val: Value = serde_json::from_str(raw).map_err(|_| {
         (
             "MALFORMED_INPUT".to_string(),
@@ -235,10 +238,15 @@ fn parse_args() -> Result<CliOpts, (String, String)> {
     let mut compact = false;
     let mut replay_file: Option<String> = None;
     let mut params = Map::new();
-    let mut config=protection::Config::default();
-    let mut precision=false;
-    let mut eager=false;
-    let bad=||("MALFORMED_INPUT".to_string(),"Invalid protection or scheduling options".to_string());
+    let mut config = protection::Config::default();
+    let mut precision = false;
+    let mut eager = false;
+    let bad = || {
+        (
+            "MALFORMED_INPUT".to_string(),
+            "Invalid protection or scheduling options".to_string(),
+        )
+    };
     let mut fixture_api = false;
     let mut worker_grant: Option<String> = None;
 
@@ -252,19 +260,30 @@ fn parse_args() -> Result<CliOpts, (String, String)> {
             "--interactive" | "-i" => {
                 mode = Some(Mode::Interactive);
             }
-            "--eager-input-tasks"=>eager=true,
-            "--human"=>config.human=true,
-            "--allow-tab"=>config.tab=true,
-            "--pace"|"--allow-page"|"--allow-field"|"--allow-click"|"--actions-per-minute"|"--scheduler"=>{
-                i+=1;
-                let v=args.get(i).ok_or_else(bad)?.clone();
-                match arg.as_str(){
-                    "--pace"=>config.pace=Some(v),
-                    "--allow-page"=>config.page=Some(v),
-                    "--allow-field"=>config.field=Some(v),
-                    "--allow-click"=>config.click=Some(v),
-                    "--actions-per-minute"=>config.limit=Some(v.parse().map_err(|_|bad())?),
-                    _=>precision=match v.as_str(){"eco"=>false,"precision"=>true,_=>return Err(bad())}
+            "--eager-input-tasks" => eager = true,
+            "--human" => config.human = true,
+            "--allow-tab" => config.tab = true,
+            "--pace"
+            | "--allow-page"
+            | "--allow-field"
+            | "--allow-click"
+            | "--actions-per-minute"
+            | "--scheduler" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(bad)?.clone();
+                match arg.as_str() {
+                    "--pace" => config.pace = Some(v),
+                    "--allow-page" => config.page = Some(v),
+                    "--allow-field" => config.field = Some(v),
+                    "--allow-click" => config.click = Some(v),
+                    "--actions-per-minute" => config.limit = Some(v.parse().map_err(|_| bad())?),
+                    _ => {
+                        precision = match v.as_str() {
+                            "eco" => false,
+                            "precision" => true,
+                            _ => return Err(bad()),
+                        }
+                    }
                 }
             }
             "--fixture-api" => fixture_api = true,
@@ -350,13 +369,28 @@ fn parse_args() -> Result<CliOpts, (String, String)> {
     }
 
     if fixture_api && resolved_mode != Mode::Jsonl {
-        return Err(("MALFORMED_INPUT".into(), "Fixture API requires JSONL".into()));
+        return Err((
+            "MALFORMED_INPUT".into(),
+            "Fixture API requires JSONL".into(),
+        ));
     }
-    if eager && !matches!(resolved_mode,Mode::Jsonl|Mode::Interactive|Mode::SandboxProbe){return Err(bad())}
-    let policy=config.build().map_err(|_|bad())?;
-    if (precision||policy.is_some())&&!matches!(resolved_mode,Mode::Interactive|Mode::Jsonl){return Err(bad())}
+    if eager
+        && !matches!(
+            resolved_mode,
+            Mode::Jsonl | Mode::Interactive | Mode::SandboxProbe
+        )
+    {
+        return Err(bad());
+    }
+    let policy = config.build().map_err(|_| bad())?;
+    if (precision || policy.is_some()) && !matches!(resolved_mode, Mode::Interactive | Mode::Jsonl)
+    {
+        return Err(bad());
+    }
     Ok(CliOpts {
-        policy, precision, eager,
+        policy,
+        precision,
+        eager,
         mode: resolved_mode,
         compact,
         replay_file,
@@ -377,7 +411,11 @@ fn compact_text_payload(payload: &Value) -> Value {
     );
     out.insert(
         "untrusted".to_string(),
-        Value::Bool(obj.get("untrusted").and_then(|v| v.as_bool()).unwrap_or(false)),
+        Value::Bool(
+            obj.get("untrusted")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        ),
     );
     if obj.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
         out.insert("truncated".to_string(), Value::Bool(true));
@@ -568,7 +606,9 @@ fn compact_result(op: Option<&str>, result: &Value) -> Value {
             Value::Object(out)
         }
         Some("discover") => {
-            if obj.contains_key("delta") { return Value::Object(obj.clone()); }
+            if obj.contains_key("delta") {
+                return Value::Object(obj.clone());
+            }
             let elements: Vec<Value> = obj
                 .get("elements")
                 .and_then(|v| v.as_array())
@@ -590,7 +630,11 @@ fn compact_result(op: Option<&str>, result: &Value) -> Value {
             let mut out = Map::new();
             out.insert(
                 "clicked".to_string(),
-                Value::Bool(obj.get("clicked").and_then(|v| v.as_bool()).unwrap_or(false)),
+                Value::Bool(
+                    obj.get("clicked")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                ),
             );
             if let Some(sc) = obj.get("stillConnected").and_then(|v| v.as_bool()) {
                 out.insert("stillConnected".to_string(), Value::Bool(sc));
@@ -723,8 +767,12 @@ fn parse_interactive_input(line: &str) -> Result<Option<Value>, (String, String)
         return Ok(None);
     }
     if trimmed.starts_with('{') {
-        let val: Value = serde_json::from_str(trimmed)
-            .map_err(|_| ("MALFORMED_INPUT".to_string(), "Invalid JSON command".to_string()))?;
+        let val: Value = serde_json::from_str(trimmed).map_err(|_| {
+            (
+                "MALFORMED_INPUT".to_string(),
+                "Invalid JSON command".to_string(),
+            )
+        })?;
         return Ok(Some(val));
     }
 
@@ -1161,15 +1209,17 @@ fn execute_replay(
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
                 .unwrap_or("Step failed");
-            let step_op = res
-                .get("op")
-                .and_then(|o| o.as_str())
-                .unwrap_or("unknown");
+            let step_op = res.get("op").and_then(|o| o.as_str()).unwrap_or("unknown");
             return make_error_response(
                 id,
                 Some("replay"),
                 err_code,
-                &format!("Replay stopped at step {} ({}): {}", idx + 1, step_op, err_msg),
+                &format!(
+                    "Replay stopped at step {} ({}): {}",
+                    idx + 1,
+                    step_op,
+                    err_msg
+                ),
                 Some(json!({
                     "failedStep": idx + 1,
                     "op": step_op,
@@ -1194,34 +1244,41 @@ fn execute_replay(
     })
 }
 
-fn execute_command(
-    engine: &mut engine::Engine,
-    cmd: &Value,
-    term_flag: &AtomicBool,
-) -> Value {
-    match cmd["op"].as_str(){
-        Some("revokeFixture")=>{
-            if cmd.as_object().is_some_and(|o|o.keys().all(|k|matches!(k.as_str(),"op"|"id"))){
-                let revoked=engine.fixture_api.take().is_some();
-                return json!({"id":cmd["id"],"op":"revokeFixture","ok":true,"modelCalls":0,"result":{"revoked":revoked}})
+fn execute_command(engine: &mut engine::Engine, cmd: &Value, term_flag: &AtomicBool) -> Value {
+    match cmd["op"].as_str() {
+        Some("revokeFixture") => {
+            if cmd
+                .as_object()
+                .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "op" | "id")))
+            {
+                let revoked = engine.fixture_api.take().is_some();
+                return json!({"id":cmd["id"],"op":"revokeFixture","ok":true,"modelCalls":0,"result":{"revoked":revoked}});
             }
-            return make_error_response(cmd.get("id").cloned(),Some("revokeFixture"),"MALFORMED_INPUT","Invalid parameters",None)
+            return make_error_response(
+                cmd.get("id").cloned(),
+                Some("revokeFixture"),
+                "MALFORMED_INPUT",
+                "Invalid parameters",
+                None,
+            );
         }
-        Some("compile"|"invoke"|"subscribe"|"unsubscribe"|"forget"|"listen")=>{
-            let r=artifact::command(engine,cmd,term_flag);
-            return artifact::emit(engine,cmd,r,term_flag)
+        Some("compile" | "invoke" | "subscribe" | "unsubscribe" | "forget" | "listen") => {
+            let r = artifact::command(engine, cmd, term_flag);
+            return artifact::emit(engine, cmd, r, term_flag);
         }
-        Some("workflow"|"resume")=>{
-            let r=workflow::run(engine,cmd,term_flag);
-            return artifact::emit(engine,cmd,r,term_flag)
+        Some("workflow" | "resume") => {
+            let r = workflow::run(engine, cmd, term_flag);
+            return artifact::emit(engine, cmd, r, term_flag);
         }
-        Some("api")=>{
-            let r=engine.execute(cmd);
-            return artifact::emit(engine,cmd,r,term_flag)
+        Some("api") => {
+            let r = engine.execute(cmd);
+            return artifact::emit(engine, cmd, r, term_flag);
         }
-        _=>()
+        _ => (),
     }
-    if cmd.get("op").and_then(Value::as_str)==Some("program") { return program::run(engine,cmd,term_flag); }
+    if cmd.get("op").and_then(Value::as_str) == Some("program") {
+        return program::run(engine, cmd, term_flag);
+    }
     let is_replay = cmd
         .get("op")
         .and_then(|v| v.as_str())
@@ -1229,8 +1286,13 @@ fn execute_command(
         .unwrap_or(false);
 
     if is_replay && cmd.get("path").is_some_and(|p| p != "control") {
-        return make_error_response(cmd.get("id").cloned(), Some("replay"),
-            "MALFORMED_INPUT", "Operation path mismatch", None);
+        return make_error_response(
+            cmd.get("id").cloned(),
+            Some("replay"),
+            "MALFORMED_INPUT",
+            "Operation path mismatch",
+            None,
+        );
     }
     if is_replay {
         let id = cmd.get("id").cloned();
@@ -1422,13 +1484,9 @@ fn run_stream_mode(
         } else {
             match serde_json::from_str::<Value>(trimmed) {
                 Ok(cmd) => execute_command(engine, &cmd, term_flag),
-                Err(_) => make_error_response(
-                    None,
-                    None,
-                    "MALFORMED_INPUT",
-                    "Invalid JSON command",
-                    None,
-                ),
+                Err(_) => {
+                    make_error_response(None, None, "MALFORMED_INPUT", "Invalid JSON command", None)
+                }
             }
         };
 
@@ -1538,14 +1596,17 @@ fn is_sandbox_diag_verified(diag: &Value) -> bool {
         .and_then(Value::as_u64)
         .map(|f| f >= 1)
         .unwrap_or(false);
-    let renderers = obj.get("rendererCount").and_then(Value::as_u64).unwrap_or(0);
+    let renderers = obj
+        .get("rendererCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let verified = obj.get("verifiedRenderers").and_then(Value::as_u64);
     bools_ok && nnp_ok && seccomp_ok && filters_ok && renderers > 0 && verified == Some(renderers)
 }
 
-fn run_sandbox_probe(eager:bool) -> ExitCode {
+fn run_sandbox_probe(eager: bool) -> ExitCode {
     let mut engine = engine::Engine::new();
-    engine.eager=eager;
+    engine.eager = eager;
     let result = engine.sandbox();
     let _ = engine.execute(&json!({ "op": "exit" }));
 
@@ -1607,13 +1668,15 @@ fn main() -> ExitCode {
             let _ = flag::register(SIGTERM, Arc::clone(&term_flag));
 
             let mut engine = engine::Engine::new();
-            let mut opts=opts;
-            engine.policy=opts.policy.take();
-            engine.precision=opts.precision;
-            engine.eager=opts.eager;
+            let mut opts = opts;
+            engine.policy = opts.policy.take();
+            engine.precision = opts.precision;
+            engine.eager = opts.eager;
             if opts.fixture_api {
                 engine.fixture_api = worker::FixtureServer::grant();
-                if engine.fixture_api.is_none() { return ExitCode::FAILURE; }
+                if engine.fixture_api.is_none() {
+                    return ExitCode::FAILURE;
+                }
             }
             match opts.mode {
                 Mode::Replay => run_replay_mode(&mut engine, &opts, &term_flag),
