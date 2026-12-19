@@ -21,9 +21,11 @@ ARG CHROME_VERSION
 ARG RUST_VERSION
 
 # Chrome runtime libraries + tools. --no-install-recommends keeps the
-# image honest about what Chrome actually needs.
+# image honest about what Chrome actually needs. build-essential is not
+# optional: the native crate depends on ring, which compiles C/assembly
+# at build time — the slim base has no C compiler and cargo build dies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl unzip \
+      ca-certificates curl unzip build-essential pkg-config \
       libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
       libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
       libgbm1 libasound2 libpango-1.0-0 libcairo2 libx11-6 libxcb1 \
@@ -38,16 +40,25 @@ RUN curl -fsSL -o /tmp/chrome.zip \
     && ln -s /opt/chrome-linux64/chrome /usr/local/bin/google-chrome \
     && actual="$(/opt/chrome-linux64/chrome --version)" \
     && echo "Chrome: ${actual}" \
-    && echo "${actual}" | grep -q "${CHROME_VERSION}" \
+    && [ "$(echo "${actual}" | awk '{print $NF}')" = "${CHROME_VERSION}" ] \
     || { echo "ERROR: Chrome version mismatch, expected ${CHROME_VERSION}"; exit 1; }
 
-ENV NEXUS_CHROME_PATH=/opt/chrome-linux64/chrome
+# The gate re-checks the pin at run time (scripts/check-chrome.sh):
+# build-time correctness does not prove the binary still reports the
+# pinned version when the gate actually runs.
+ENV NEXUS_CHROME_PATH=/opt/chrome-linux64/chrome \
+    NEXUS_EXPECTED_CHROME_VERSION=${CHROME_VERSION}
 
-# Pinned Rust toolchain (matches rust-toolchain.toml).
+# Pinned Rust toolchain (matches rust-toolchain.toml). Installed under
+# /usr/local, NOT /root: the gate runs as the non-root `gate` user, which
+# cannot traverse /root — cargo there is cargo nowhere.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH="/usr/local/cargo/bin:${PATH}"
 RUN curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
       | sh -s -- -y --default-toolchain "${RUST_VERSION}" \
-          --profile minimal --component rustfmt --component clippy
-ENV PATH="/root/.cargo/bin:${PATH}"
+          --profile minimal --component rustfmt --component clippy \
+    && chmod -R a+rX "${RUSTUP_HOME}" "${CARGO_HOME}"
 
 WORKDIR /nexus
 COPY . .
@@ -57,9 +68,10 @@ RUN npm ci --ignore-scripts \
     && (cd native && cargo build --release --locked)
 
 # The gate: every suite, fail-closed. Worker tests refuse root by
-# design, so the gate runs as a non-root user.
+# design, so the gate runs as a non-root user. Cargo home is handed to
+# that user: cargo test needs to write registry/cache locks there.
 RUN useradd --create-home gate \
-    && chown -R gate:gate /nexus
+    && chown -R gate:gate /nexus "${CARGO_HOME}" "${RUSTUP_HOME}"
 USER gate
 ENV HOME=/home/gate
 

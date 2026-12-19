@@ -5,7 +5,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-export PATH="$HOME/.cargo/bin:$PATH"
+# Cargo may live in CARGO_HOME (gate image: /usr/local/cargo) rather
+# than $HOME/.cargo (developer machine). Honour both, CARGO_HOME first.
+export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$HOME/.cargo/bin:$PATH"
 
 stage() { echo; echo "=== GATE: $1 ==="; }
 fail() { echo "GATE FAILED at stage: $1" >&2; exit 1; }

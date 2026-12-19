@@ -1,0 +1,28 @@
+name: Nexus container gate
+
+on:
+  push:
+    branches: [dot/docker-gate-20261219]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nexus-container-gate-dot-20261219
+  cancel-in-progress: true
+
+jobs:
+  container-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out the exact branch commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Verify Docker engine availability
+        run: docker info
+      - name: Build the gate image
+        run: docker build --progress=plain -t nexus-gate .
+      - name: Run the configured gate
+        run: docker run --rm nexus-gate
