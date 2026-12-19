@@ -154,8 +154,8 @@ fn profile() {
      new MutationObserver(()=>performance.mark(s.textContent==='ready'?'nxReady':'nxMutation')).observe(s,{childList:true});
      function frame(){performance.mark('nxRaf');requestAnimationFrame(frame)} requestAnimationFrame(frame);
     }"#,vec![],true,false,None,3000).unwrap();
-        for i in 0..3 {
-            run(&mut e, &commands[i]);
+        for command in &commands[..3] {
+            run(&mut e, command);
         }
         e.call_in_world(r#"function(){
       const h=globalThis.__nxPage, orig=h.scrollIntoView;

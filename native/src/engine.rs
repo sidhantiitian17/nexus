@@ -1064,16 +1064,6 @@ impl Engine {
         }
     }
 
-    fn release_tmp_objects(&mut self) {
-        if let Some(ref mut chrome) = self.chrome {
-            let _ = chrome.call(
-                "Runtime.releaseObjectGroup",
-                json!({ "objectGroup": TMP_OBJECT_GROUP }),
-                1000,
-            );
-        }
-    }
-
     fn release_object(&mut self, object_id: &str) {
         if let Some(ref mut chrome) = self.chrome {
             let _ = chrome.call(
@@ -2953,7 +2943,7 @@ fn normalize_timeout_ms(raw: Option<&Value>) -> Result<u64, EngineError> {
                         ),
                     )
                 })?;
-            if n < MIN_TIMEOUT_MS || n > MAX_TIMEOUT_MS {
+            if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&n) {
                 return Err(EngineError::new(
                     "MALFORMED_INPUT",
                     format!(
@@ -3165,7 +3155,7 @@ fn sanitize_page_text(raw: &str, max_bytes: usize, collapse_ws: bool) -> (String
     for ch in raw.chars() {
         let code = ch as u32;
         let is_disallowed_ctrl =
-            (code <= 0x08) || (code >= 0x0B && code <= 0x1F) || (code >= 0x7F && code <= 0x9F);
+            (code <= 0x08) || (0x0B..=0x1F).contains(&code) || (0x7F..=0x9F).contains(&code);
         if !is_disallowed_ctrl {
             cleaned.push(ch);
         }

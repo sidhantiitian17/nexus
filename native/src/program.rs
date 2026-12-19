@@ -87,12 +87,8 @@ pub fn run(engine: &mut Engine, cmd: &Value, stop: &AtomicBool) -> Value {
     let mut last = Value::Null;
     let mut late = 0;
     let n = program.operands.len();
-    for (i, (inst, mut args)) in program
-        .code
-        .chunks_exact(5)
-        .zip(program.operands)
-        .enumerate()
-    {
+    let (instructions, _) = program.code.as_chunks::<5>();
+    for (i, (inst, mut args)) in instructions.iter().zip(program.operands).enumerate() {
         let offset = u32::from_le_bytes(inst[1..].try_into().unwrap());
         let deadline = origin + u64::from(offset) * 1000;
         if !scheduled(deadline, stop, engine.precision) {

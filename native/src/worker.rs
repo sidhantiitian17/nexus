@@ -1358,6 +1358,32 @@ fn compute_stats(samples: &[f64], errors: u64, unit_suffix: &str) -> Value {
 }
 
 #[cfg(test)]
+pub(crate) fn local_fixture() -> FixtureServer {
+    FixtureServer::start().unwrap()
+}
+
+// Only the launcher can grant this contract. No URL, headers, redirects or credentials.
+impl FixtureServer {
+    pub(crate) fn grant() -> Option<Self> {
+        Self::bind(true).ok()
+    }
+
+    pub(crate) fn health(&self) -> std::io::Result<bool> {
+        let timeout = Duration::from_millis(500);
+        let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), timeout)?;
+        sock.set_read_timeout(Some(timeout))?;
+        sock.set_write_timeout(Some(timeout))?;
+        let Some(req) = &self.capability else {
+            return Ok(false);
+        };
+        req.send(&mut sock)?;
+        let mut bytes = Vec::new();
+        sock.take(1024).read_to_end(&mut bytes)?;
+        Ok(bytes == b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}")
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1429,31 +1455,5 @@ mod tests {
             let err = validate_sandbox_diag(diag).expect_err("invalid numeric field must fail");
             assert_eq!(err.code, WorkerErrorCode::SandboxFailed);
         }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn local_fixture() -> FixtureServer {
-    FixtureServer::start().unwrap()
-}
-
-// Only the launcher can grant this contract. No URL, headers, redirects or credentials.
-impl FixtureServer {
-    pub(crate) fn grant() -> Option<Self> {
-        Self::bind(true).ok()
-    }
-
-    pub(crate) fn health(&self) -> std::io::Result<bool> {
-        let timeout = Duration::from_millis(500);
-        let mut sock = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), timeout)?;
-        sock.set_read_timeout(Some(timeout))?;
-        sock.set_write_timeout(Some(timeout))?;
-        let Some(req) = &self.capability else {
-            return Ok(false);
-        };
-        req.send(&mut sock)?;
-        let mut bytes = Vec::new();
-        sock.take(1024).read_to_end(&mut bytes)?;
-        Ok(bytes == b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{\"ok\":true}")
     }
 }

@@ -76,7 +76,6 @@ fn last_errno() -> libc::c_int {
 
 pub struct Chrome {
     child: Option<Child>,
-    pid: u32,
     write_fd: Option<PipeFd>,
     read_fd: Option<PipeFd>,
     _temp_dir: TempDir,
@@ -210,10 +209,8 @@ impl Chrome {
         drop(to_chrome_r);
         drop(from_chrome_w);
 
-        let pid = child.id();
         let mut chrome = Self {
             child: Some(child),
-            pid,
             write_fd: Some(to_chrome_w),
             read_fd: Some(from_chrome_r),
             _temp_dir: temp_dir,
@@ -321,10 +318,6 @@ impl Chrome {
         timeout_ms: u64,
     ) -> Result<Value, String> {
         self.send_command(method, params, None, timeout_ms)
-    }
-
-    pub fn pid(&self) -> u32 {
-        self.pid
     }
 
     pub fn wait_event(&mut self, method: &str, timeout_ms: u64) -> Result<Value, String> {
