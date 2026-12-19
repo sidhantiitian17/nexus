@@ -31,7 +31,9 @@ stage "node e2e"
 npm run test:e2e || fail "node e2e"
 
 stage "node worker"
-npm run test:worker || fail "node worker"
+# The worker intentionally rejects ambient browser overrides. Keep the pinned
+# path for browser lanes, not for the isolated worker suite.
+env -u NEXUS_CHROME_PATH npm run test:worker || fail "node worker"
 
 stage "replay negative controls"
 # Positive: real fixture replay must pass with server ledger 0 -> 1.
