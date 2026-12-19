@@ -101,15 +101,114 @@ fn valid_host_pattern(raw: &str) -> bool {
 }
 
 fn host_matches(pattern: &str, host: &str) -> bool {
-    let pattern = pattern.to_ascii_lowercase();
-    let host = host.to_ascii_lowercase();
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        host.len() > suffix.len() + 1
-            && host.ends_with(suffix)
-            && host[..host.len() - suffix.len()].ends_with('.')
-    } else {
-        pattern == host
+    host_matches_bytes(pattern.as_bytes(), host.as_bytes())
+}
+
+/// Pure byte core of `host_matches`: no allocation, no strings.
+/// Exact patterns match case-insensitively (ASCII); a `*.` pattern
+/// matches only a host with a non-empty extra label before the
+/// suffix (`sub.a.example` yes, `a.example` and `xa.example` no).
+/// Extracted like `debit`/`check_budgets` so bounded Kani proves
+/// it over symbolic hosts; the allocating string version also
+/// OOM-killed CBMC when reached through `authorize` (KANI-02,
+/// 2026-12-19). Behaviour matches the previous implementation,
+/// except non-ASCII hosts can no longer panic on a char-boundary
+/// slice — byte comparison simply returns false.
+fn host_matches_bytes(pattern: &[u8], host: &[u8]) -> bool {
+    fn eq_ci(a: &[u8], b: &[u8]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(x, y)| x.eq_ignore_ascii_case(y))
     }
+    if pattern.len() >= 2 && pattern[0] == b'*' && pattern[1] == b'.' {
+        let suffix = &pattern[2..];
+        host.len() > suffix.len() + 1
+            && host[host.len() - suffix.len() - 1] == b'.'
+            && eq_ci(&host[host.len() - suffix.len()..], suffix)
+    } else {
+        eq_ci(pattern, host)
+    }
+}
+
+/// Pure grant core: per-chunk facts are `(action_granted,
+/// host_matched)`. The granting chunk is the first chunk where
+/// *both* hold. `matching_chunk` computes the facts (action
+/// string equality + `host_matches`) and delegates here.
+fn grant_chunk(facts: &[(bool, bool)]) -> Option<usize> {
+    facts.iter().position(|&(action, host)| action && host)
+}
+
+/// Pure reachability core: a host is declared territory when any
+/// chunk's sites match it, whatever actions that chunk grants.
+/// `host_declared` computes the per-chunk host flags and
+/// delegates here. Reachability is landing territory only; it
+/// must never grant an action (KANI-02 proves the separation
+/// between this core and `grant_chunk` over all fact combos).
+fn any_declared(host_matched: &[bool]) -> bool {
+    host_matched.iter().any(|&matched| matched)
+}
+
+/// Pure accounting core of a spend: given current debits and caps,
+/// decide the new (chunk, total) debits or reject. No allocation,
+/// no strings — `spend_as` runs every other check (action, id,
+/// duplicate, authorization, currency, cap presence) and then
+/// delegates the amount decision here, so this function is the
+/// envelope's arithmetic truth. Bounded Kani proves it at full
+/// u64 width (see proofs module); error codes match spend_as.
+fn debit(
+    chunk_spent: u64,
+    chunk_cap: u64,
+    total_spent: u64,
+    total_cap: u64,
+    amount: u64,
+) -> Result<(u64, u64), &'static str> {
+    if amount == 0 {
+        return Err("BUNDLE_INVALID");
+    }
+    let chunk_next = chunk_spent
+        .checked_add(amount)
+        .ok_or("BUNDLE_BUDGET_EXCEEDED")?;
+    if chunk_next > chunk_cap {
+        return Err("BUNDLE_BUDGET_EXCEEDED");
+    }
+    let total_next = total_spent
+        .checked_add(amount)
+        .ok_or("BUNDLE_BUDGET_EXCEEDED")?;
+    if total_next > total_cap {
+        return Err("BUNDLE_BUDGET_EXCEEDED");
+    }
+    Ok((chunk_next, total_next))
+}
+
+/// Pure budget rules of manifest validation, over per-chunk facts
+/// (grants spend/pay?, budget cap). Spend/pay permission without
+/// a cap is exactly what the envelope exists to prevent; a cap
+/// without a spend/pay grant is meaningless; zero caps and a
+/// budget sum overflowing u64 are invalid. Returns whether any
+/// chunk carries a budget (currency then required). Extracted
+/// like `debit` so bounded Kani proves it at full u64 width;
+/// `Manifest::validate` delegates here after its string checks.
+fn check_budgets(facts: &[(bool, Option<u64>)]) -> Result<bool, &'static str> {
+    let mut any_budget = false;
+    let mut total: u64 = 0;
+    for &(has_spend, budget) in facts {
+        match budget {
+            Some(b) => {
+                if b == 0 || !has_spend {
+                    return Err("BUNDLE_INVALID");
+                }
+                any_budget = true;
+                total = total.checked_add(b).ok_or("BUNDLE_INVALID")?;
+            }
+            None => {
+                if has_spend {
+                    return Err("BUNDLE_INVALID");
+                }
+            }
+        }
+    }
+    Ok(any_budget)
 }
 
 impl Manifest {
@@ -124,8 +223,7 @@ impl Manifest {
         if self.chunks.is_empty() || self.chunks.len() > MAX_CHUNKS {
             return Err(bad());
         }
-        let mut any_budget = false;
-        let mut total: u64 = 0;
+        let mut budget_facts: Vec<(bool, Option<u64>)> = Vec::new();
         for chunk in &self.chunks {
             if chunk.title.trim().is_empty() || chunk.title.len() > MAX_TITLE_BYTES {
                 return Err(bad());
@@ -145,21 +243,12 @@ impl Manifest {
             {
                 return Err(bad());
             }
-            if let Some(budget) = chunk.budget_minor {
-                if budget == 0 || !chunk.actions.iter().any(|a| a == "spend" || a == "pay") {
-                    return Err(bad());
-                }
-                any_budget = true;
-                total = total.checked_add(budget).ok_or_else(bad)?;
-            }
-            if chunk.actions.iter().any(|a| a == "spend" || a == "pay")
-                && chunk.budget_minor.is_none()
-            {
-                // Spend/pay permission without a cap is exactly
-                // what the envelope exists to prevent.
-                return Err(bad());
-            }
+            budget_facts.push((
+                chunk.actions.iter().any(|a| a == "spend" || a == "pay"),
+                chunk.budget_minor,
+            ));
         }
+        let any_budget = check_budgets(&budget_facts).map_err(|_| bad())?;
         if any_budget {
             match &self.currency {
                 Some(c) if c.len() == 3 && c.chars().all(|ch| ch.is_ascii_uppercase()) => {}
@@ -259,10 +348,18 @@ impl Bundle {
     }
 
     fn matching_chunk(&self, action: &str, host: &str) -> Option<usize> {
-        self.manifest.chunks.iter().position(|chunk| {
-            chunk.actions.iter().any(|a| a == action)
-                && chunk.sites.iter().any(|s| host_matches(s, host))
-        })
+        let facts: Vec<(bool, bool)> = self
+            .manifest
+            .chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.actions.iter().any(|a| a == action),
+                    chunk.sites.iter().any(|s| host_matches(s, host)),
+                )
+            })
+            .collect();
+        grant_chunk(&facts)
     }
 
     /// Fail-closed authorization for a non-spend action. No approval
@@ -293,12 +390,13 @@ impl Bundle {
         if self.manifest.expires_unix <= now {
             return Err("BUNDLE_EXPIRED".to_string());
         }
-        if self
+        let host_matched: Vec<bool> = self
             .manifest
             .chunks
             .iter()
-            .any(|chunk| chunk.sites.iter().any(|s| host_matches(s, host)))
-        {
+            .map(|chunk| chunk.sites.iter().any(|s| host_matches(s, host)))
+            .collect();
+        if any_declared(&host_matched) {
             Ok(())
         } else {
             Err("BUNDLE_NOT_ALLOWED".to_string())
@@ -358,25 +456,17 @@ impl Bundle {
         if self.manifest.currency.as_deref() != Some(currency) {
             return Err("BUNDLE_CURRENCY_MISMATCH".to_string());
         }
-        if amount_minor == 0 {
-            return Err("BUNDLE_INVALID".to_string());
-        }
         let chunk_cap = self.manifest.chunks[idx]
             .budget_minor
             .ok_or_else(|| "BUNDLE_NOT_ALLOWED".to_string())?;
-        let chunk_next = self.chunk_spent_minor[idx]
-            .checked_add(amount_minor)
-            .ok_or_else(|| "BUNDLE_BUDGET_EXCEEDED".to_string())?;
-        if chunk_next > chunk_cap {
-            return Err("BUNDLE_BUDGET_EXCEEDED".to_string());
-        }
-        let total_next = self
-            .spent_minor
-            .checked_add(amount_minor)
-            .ok_or_else(|| "BUNDLE_BUDGET_EXCEEDED".to_string())?;
-        if total_next > self.manifest.total_budget_minor() {
-            return Err("BUNDLE_BUDGET_EXCEEDED".to_string());
-        }
+        let (chunk_next, total_next) = debit(
+            self.chunk_spent_minor[idx],
+            chunk_cap,
+            self.spent_minor,
+            self.manifest.total_budget_minor(),
+            amount_minor,
+        )
+        .map_err(str::to_string)?;
         self.chunk_spent_minor[idx] = chunk_next;
         self.spent_minor = total_next;
         self.spend_ids.push(spend_id.to_string());
@@ -628,6 +718,42 @@ mod tests {
     }
 
     #[test]
+    fn reachability_does_not_grant_action_at_bundle_level() {
+        // KANI-02 concrete pin: pay.irctc.co.in is declared
+        // territory (wildcard chunk), but `fill`/`extract` are
+        // not granted there, so authorize must still reject.
+        let mut b = Bundle::declare(manifest(), 1_000_000).unwrap();
+        b.approve(1_000_001).unwrap();
+        assert!(b.host_declared("pay.irctc.co.in", 1_000_002).is_ok());
+        assert!(b.authorize("fill", "pay.irctc.co.in", 1_000_002).is_err());
+        assert!(b
+            .authorize("extract", "pay.irctc.co.in", 1_000_002)
+            .is_err());
+        // Granted action on the same declared host still works,
+        // and an undeclared host rejects even a granted action.
+        assert!(b.authorize("click", "pay.irctc.co.in", 1_000_002).is_ok());
+        assert!(b.host_declared("evil.example.com", 1_000_002).is_err());
+        assert!(b.authorize("click", "evil.example.com", 1_000_002).is_err());
+    }
+
+    #[test]
+    fn host_matches_bytes_boundary_table() {
+        assert!(host_matches_bytes(b"a.example", b"a.example"));
+        assert!(host_matches_bytes(b"A.Example", b"a.example"));
+        assert!(!host_matches_bytes(b"a.example", b"sub.a.example"));
+        assert!(host_matches_bytes(b"*.a.example", b"sub.a.example"));
+        assert!(host_matches_bytes(b"*.a.example", b"SUB.A.EXAMPLE"));
+        assert!(!host_matches_bytes(b"*.a.example", b"a.example"));
+        assert!(!host_matches_bytes(b"*.a.example", b"xa.example"));
+        assert!(!host_matches_bytes(b"*.a.example", b".a.example"));
+        assert!(!host_matches_bytes(b"*.a.example", b"sub.b.example"));
+        assert_eq!(grant_chunk(&[(false, true)]), None);
+        assert_eq!(grant_chunk(&[(false, true), (true, true)]), Some(1));
+        assert!(any_declared(&[false, true]));
+        assert!(!any_declared(&[false, false]));
+    }
+
+    #[test]
     fn budget_envelope_cap_is_hard() {
         let mut b = Bundle::declare(manifest(), 1_000_000).unwrap();
         b.approve(1_000_001).unwrap();
@@ -834,5 +960,343 @@ mod tests {
             now: 1_000_003,
         })
         .unwrap();
+    }
+}
+
+/// Bounded-Kani proofs (KANI-01, 2026-12-19). Scope is deliberate
+/// and stated per harness: numeric/accounting invariants over at
+/// most 2 chunks with fixed short strings and fully symbolic u64
+/// amounts, caps and timestamps. String-heavy paths (host pattern
+/// matching, human-readable text) stay with unit tests — Kani's
+/// string support would make those proofs theatre, and an
+/// unstubbed first attempt OOM-killed CBMC on this 6 GiB VM.
+/// Where a harness stubs a helper, the property proven is exactly
+/// the part that remains, and the stub is named in the harness.
+/// Bundles are constructed directly (pub fields) so no proof calls
+/// ring SHA-256 through `Manifest::id`.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn spend_chunk(site: &str, cap: u64) -> Chunk {
+        Chunk {
+            title: "c".to_string(),
+            sites: vec![site.to_string()],
+            actions: vec!["spend".to_string()],
+            budget_minor: Some(cap),
+        }
+    }
+
+    fn approved_bundle(chunks: Vec<Chunk>, expires_unix: u64) -> Bundle {
+        let n = chunks.len();
+        Bundle {
+            id: "kani".to_string(),
+            manifest: Manifest {
+                task: "t".to_string(),
+                currency: Some("INR".to_string()),
+                expires_unix,
+                chunks,
+            },
+            declared_unix: 0,
+            approved_unix: Some(0),
+            approvals: 1,
+            spent_minor: 0,
+            chunk_spent_minor: vec![0; n],
+            spend_ids: Vec::new(),
+            spend_records: Vec::new(),
+        }
+    }
+
+    /// The accounting core, proven at full u64 width with every
+    /// input symbolic: caps, prior debits and amounts, including
+    /// overflow-scale values. Two composed debits (split spends)
+    /// never breach either cap, successful debits are exact, and
+    /// rejection happens only for zero amount or a cap breach
+    /// (checked-add overflow included). Prior debits are assumed
+    /// within caps — the invariant this proof maintains.
+    /// Spend-level composition OOM-killed CBMC on this 6 GiB VM
+    /// through spend_as's String/Vec machinery, which is why the
+    /// core was extracted into `debit`; spend_as delegates its
+    /// amount decision here, and the single-spend boundary and
+    /// duplicate-id behaviour are proven at spend level below.
+    #[kani::proof]
+    fn debit_core_caps_exactness_and_rejection() {
+        let chunk_spent: u64 = kani::any();
+        let chunk_cap: u64 = kani::any();
+        let total_spent: u64 = kani::any();
+        let total_cap: u64 = kani::any();
+        let amount: u64 = kani::any();
+        kani::assume(chunk_spent <= chunk_cap);
+        kani::assume(total_spent <= total_cap);
+        match debit(chunk_spent, chunk_cap, total_spent, total_cap, amount) {
+            Ok((c1, t1)) => {
+                assert!(amount >= 1);
+                assert!(c1 <= chunk_cap && t1 <= total_cap);
+                assert_eq!(c1, chunk_spent + amount);
+                assert_eq!(t1, total_spent + amount);
+                let amount2: u64 = kani::any();
+                if let Ok((c2, t2)) = debit(c1, chunk_cap, t1, total_cap, amount2) {
+                    assert!(c2 <= chunk_cap && t2 <= total_cap);
+                    assert_eq!(c2, c1 + amount2);
+                    assert_eq!(t2, t1 + amount2);
+                }
+            }
+            Err(_) => {
+                let chunk_breach = chunk_spent
+                    .checked_add(amount)
+                    .map_or(true, |n| n > chunk_cap);
+                let total_breach = total_spent
+                    .checked_add(amount)
+                    .map_or(true, |n| n > total_cap);
+                assert!(amount == 0 || chunk_breach || total_breach);
+            }
+        }
+    }
+
+    fn stub_authorize_ok0(
+        _b: &Bundle,
+        _action: &str,
+        _host: &str,
+        _now: u64,
+    ) -> Result<usize, String> {
+        Ok(0)
+    }
+
+    /// Single-spend boundary at full u64 width: amount 0 rejects,
+    /// 1..=cap debits exactly, anything above cap (overflow-scale
+    /// included) rejects with state unchanged. Authorization is
+    /// stubbed to grant chunk 0, isolating the amount logic.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(Bundle::authorize, stub_authorize_ok0)]
+    fn spend_amount_boundary_full_width() {
+        let mut b = approved_bundle(vec![spend_chunk("a.example", 1000)], 1000);
+        let amt: u64 = kani::any();
+        let r = b.spend("s1", "a.example", amt, "INR", 20);
+        if amt >= 1 && amt <= 1000 {
+            assert!(r.is_ok());
+            assert_eq!(b.spent_minor, amt);
+        } else {
+            assert!(r.is_err());
+            assert_eq!(b.spent_minor, 0);
+            assert!(b.spend_ids.is_empty());
+        }
+    }
+
+    /// A recorded spend id can never debit twice. The bundle is
+    /// constructed in its post-first-spend state (id recorded,
+    /// symbolic amount within cap already debited) and the
+    /// duplicate attempt must reject with state unchanged, for
+    /// any duplicate amount below 4096. Two live spend_as calls
+    /// OOM-killed CBMC on this VM; the guard being proven is the
+    /// duplicate check itself, which this exercises directly.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    #[kani::stub(Bundle::authorize, stub_authorize_ok0)]
+    fn spend_duplicate_id_rejected() {
+        let amt1: u64 = kani::any();
+        kani::assume(amt1 >= 1 && amt1 <= 1000);
+        let mut b = approved_bundle(vec![spend_chunk("a.example", 1000)], 1000);
+        b.spent_minor = amt1;
+        b.chunk_spent_minor[0] = amt1;
+        b.spend_ids.push("s1".to_string());
+        let amt2: u64 = kani::any();
+        kani::assume(amt2 < 4096);
+        assert!(b.spend("s1", "a.example", amt2, "INR", 20).is_err());
+        assert_eq!(b.spent_minor, amt1);
+        assert_eq!(b.chunk_spent_minor[0], amt1);
+    }
+
+    /// Chunk matching, abstracted: match or no match. The
+    /// authorize proof then covers the fail-closed gates
+    /// (approval, expiry, known-action) for every matching
+    /// outcome; matching exactness stays with unit tests.
+    fn stub_matching_chunk(_b: &Bundle, _action: &str, _host: &str) -> Option<usize> {
+        if kani::any() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Ok implies approved, unexpired and a known action — for all
+    /// symbolic timestamps, approval states and matching outcomes.
+    /// Equivalently: unapproved, expired or unknown-action always
+    /// rejects, whatever the chunks say.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    #[kani::stub(Bundle::matching_chunk, stub_matching_chunk)]
+    fn authorize_gates_are_fail_closed() {
+        let expires: u64 = kani::any();
+        let now: u64 = kani::any();
+        let approved: bool = kani::any();
+        let pick: u8 = kani::any();
+        kani::assume(pick < 3);
+        // "click" and "spend" are known actions; "bogus" is not.
+        let action = ["click", "spend", "bogus"][pick as usize];
+        let chunk = Chunk {
+            title: "c".to_string(),
+            sites: vec!["a.example".to_string()],
+            actions: vec!["click".to_string()],
+            budget_minor: None,
+        };
+        let mut b = approved_bundle(vec![chunk], expires);
+        if !approved {
+            b.approved_unix = None;
+        }
+        let r = b.authorize(action, "a.example", now);
+        if r.is_ok() {
+            assert!(approved);
+            assert!(expires > now);
+            assert!(pick < 2);
+        }
+        if !approved || expires <= now || pick == 2 {
+            assert!(r.is_err());
+        }
+    }
+
+    /// Budget rules at full u64 width, three chunks with symbolic
+    /// spend-grant flags and symbolic caps: check_budgets accepts
+    /// iff every spend grant is capped, every cap is non-zero and
+    /// attached to a spend grant, and the cap sum fits u64; the
+    /// any-budget flag is exact. Manifest::validate delegates
+    /// here after its string checks (unit-tested); a whole-
+    /// validate harness was still in symbolic execution at a
+    /// 240 s timeout on this VM, which is why the core was
+    /// extracted, same as `debit`.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn check_budgets_rules_exact() {
+        let facts: [(bool, Option<u64>); 3] = [
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+        ];
+        let mut expect_ok = true;
+        let mut expect_any = false;
+        let mut sum: u64 = 0;
+        for &(has_spend, budget) in &facts {
+            match budget {
+                Some(b) => {
+                    if b == 0 || !has_spend {
+                        expect_ok = false;
+                    }
+                    expect_any = true;
+                    match sum.checked_add(b) {
+                        Some(n) => sum = n,
+                        None => expect_ok = false,
+                    }
+                }
+                None => {
+                    if has_spend {
+                        expect_ok = false;
+                    }
+                }
+            }
+        }
+        match check_budgets(&facts) {
+            Ok(any_budget) => {
+                assert!(expect_ok);
+                assert_eq!(any_budget, expect_any);
+            }
+            Err(_) => assert!(!expect_ok),
+        }
+    }
+
+    /// KANI-02 (Dot spec, 2026-12-19): reachability must not
+    /// grant action rights. Dot's two-input form: hold the
+    /// parsed host, the action and the grants fixed, vary only
+    /// reachability. Two direct attempts through real
+    /// `authorize`/`host_declared` (symbolic timestamps, then
+    /// concrete two-bundle) both OOM-killed CBMC on this 6 GiB
+    /// VM (~435 s each) through String/Vec machinery, so the
+    /// decision cores were extracted exactly like `debit` and
+    /// `check_budgets`: `grant_chunk` (first chunk where action
+    /// AND host both match) and `any_declared` (any host match,
+    /// action-blind). This harness proves the separation over
+    /// all symbolic fact combos for three chunks: a grant needs
+    /// a chunk granting the action on a matching host; declared
+    /// territory with no action grant anywhere grants nothing.
+    /// Composition: wrappers compute facts with action string
+    /// equality (unit-tested) and `host_matches_bytes` (proven
+    /// below); approval/expiry/known-action gates are proven
+    /// symbolically by `authorize_gates_are_fail_closed`.
+    /// Concrete controls pin the declared-but-ungranted case so
+    /// a reject-everything core cannot pass either.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn reachability_does_not_grant_action() {
+        let facts: [(bool, bool); 3] = [
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+            (kani::any(), kani::any()),
+        ];
+        let grant = grant_chunk(&facts);
+        let declared = any_declared(&[facts[0].1, facts[1].1, facts[2].1]);
+        assert_eq!(declared, facts.iter().any(|&(_, host)| host));
+        match grant {
+            Some(i) => {
+                assert!(facts[i].0 && facts[i].1);
+                for j in 0..i {
+                    assert!(!(facts[j].0 && facts[j].1));
+                }
+                assert!(declared);
+            }
+            None => {
+                for &(action, host) in &facts {
+                    assert!(!(action && host));
+                }
+            }
+        }
+        // The KANI-02 property in one line: no action grant
+        // anywhere means no grant, however reachable the host is.
+        if facts.iter().all(|&(action, _)| !action) {
+            assert!(grant.is_none());
+        }
+        // Concrete controls: declared-but-ungranted rejects,
+        // granted-on-declared grants, granted-on-undeclared
+        // rejects.
+        assert!(any_declared(&[true]));
+        assert_eq!(grant_chunk(&[(false, true)]), None);
+        assert_eq!(grant_chunk(&[(true, true)]), Some(0));
+        assert_eq!(grant_chunk(&[(true, false)]), None);
+        assert_eq!(grant_chunk(&[(false, true), (true, true)]), Some(1));
+    }
+
+    /// Host-pattern exactness over symbolic hosts (bounded
+    /// length): a wildcard match implies a non-empty extra
+    /// label, the dot guard, and a case-insensitive suffix; an
+    /// exact match implies case-insensitive equality. Concrete
+    /// table pins the boundary cases (`xa.example` must not
+    /// match `*.a.example`, empty label must not match).
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn host_matches_bytes_exact_and_wildcard() {
+        assert!(host_matches_bytes(b"a.example", b"a.example"));
+        assert!(host_matches_bytes(b"A.Example", b"a.example"));
+        assert!(!host_matches_bytes(b"a.example", b"sub.a.example"));
+        assert!(host_matches_bytes(b"*.a.example", b"sub.a.example"));
+        assert!(host_matches_bytes(b"*.a.example", b"SUB.A.EXAMPLE"));
+        assert!(!host_matches_bytes(b"*.a.example", b"a.example"));
+        assert!(!host_matches_bytes(b"*.a.example", b"xa.example"));
+        assert!(!host_matches_bytes(b"*.a.example", b".a.example"));
+        assert!(!host_matches_bytes(b"*.a.example", b"sub.b.example"));
+        let host: [u8; 13] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 13);
+        let h = &host[..len];
+        if host_matches_bytes(b"*.a.example", h) {
+            assert!(len > 10);
+            assert_eq!(h[len - 10], b'.');
+            for (i, &c) in b"a.example".iter().enumerate() {
+                assert!(h[len - 9 + i].eq_ignore_ascii_case(&c));
+            }
+        }
+        if host_matches_bytes(b"a.example", h) {
+            assert_eq!(len, 9);
+            for (i, &c) in b"a.example".iter().enumerate() {
+                assert!(h[i].eq_ignore_ascii_case(&c));
+            }
+        }
     }
 }

@@ -1309,6 +1309,11 @@ pub struct Engine {
     prelaunch_rx: Option<mpsc::Receiver<PrelaunchResult>>,
     prelaunch_state: PrelaunchState,
     prelaunch_error: Option<String>,
+    /// LATENCY-01: session per-op latency profile (wall/dispatch/confirm).
+    latency: crate::latency::LatencyProfile,
+    latency_cpu_start_ns: Option<i64>,
+    /// LATENCY-02: launch -> ready -> first navigation marks.
+    launch_marks: crate::latency::LaunchMarks,
 }
 
 /// Background launch outcome: the ready Chrome plus its measured
@@ -1339,7 +1344,13 @@ impl PrelaunchState {
 
 impl Engine {
     /// Creates a lazy Engine instance; Chrome is launched on the first browser operation.
+    /// Latency profiling is opt-in (LATENCY-03): it follows
+    /// `NEXUS_LATENCY_PROFILE` (explicit on/1/true only).
     pub fn new() -> Self {
+        Self::with_latency_enabled(crate::latency::enabled_from_env())
+    }
+
+    pub fn with_latency_enabled(latency_enabled: bool) -> Self {
         Self {
             chrome: None,
             closed: false,
@@ -1374,6 +1385,16 @@ impl Engine {
             prelaunch_rx: None,
             prelaunch_state: PrelaunchState::Off,
             prelaunch_error: None,
+            latency: crate::latency::LatencyProfile::with_enabled(latency_enabled),
+            latency_cpu_start_ns: crate::latency::process_cpu_ns(),
+            launch_marks: crate::latency::LaunchMarks {
+                engine_start_ns: if latency_enabled {
+                    crate::latency::monotonic_ns()
+                } else {
+                    None
+                },
+                ..Default::default()
+            },
         }
     }
 
@@ -1397,6 +1418,9 @@ impl Engine {
             profile: self.profile.clone(),
         };
         let start = Instant::now();
+        if self.latency.enabled() && self.launch_marks.chrome_launch_start_ns.is_none() {
+            self.launch_marks.chrome_launch_start_ns = crate::latency::monotonic_ns();
+        }
         let mut chrome = match Chrome::spawn(&opts) {
             Ok(chrome) => chrome,
             Err(code) => {
@@ -1437,6 +1461,12 @@ impl Engine {
     fn adopt_prelaunch_result(&mut self, result: Result<(Chrome, f64), String>) {
         match result {
             Ok((chrome, cold_ms)) => {
+                if self.latency.enabled() && self.launch_marks.chrome_ready_ns.is_none() {
+                    // Adoption ka samay hai; asal ready background
+                    // thread mein pehle ho sakta hai, isliye
+                    // launchToReadyMs upar ki bound hai, exact nahi.
+                    self.launch_marks.chrome_ready_ns = crate::latency::monotonic_ns();
+                }
                 self.cold_start_ms = Some(cold_ms);
                 self.chrome = Some(chrome);
                 self.prelaunch_state = PrelaunchState::Ready;
@@ -1513,8 +1543,31 @@ impl Engine {
         let cmd_id = extract_cmd_id(cmd);
         let mut op_name: Option<String> = None;
 
+        let is_navigate = cmd.get("op").and_then(Value::as_str) == Some("navigate");
+        if is_navigate
+            && self.latency.enabled()
+            && self.launch_marks.first_navigate_start_ns.is_none()
+        {
+            self.launch_marks.first_navigate_start_ns = crate::latency::monotonic_ns();
+        }
         let outcome = self.execute_inner(cmd, &mut op_name, total_start);
+        if is_navigate
+            && self.latency.enabled()
+            && self.launch_marks.first_navigate_end_ns.is_none()
+        {
+            self.launch_marks.first_navigate_end_ns = crate::latency::monotonic_ns();
+        }
         let total_ms = elapsed_ms(total_start);
+        // LATENCY-01: har op profile mein jaata hai; latency op khud
+        // apne summary mein nahi aata (record summary ke baad hota hai,
+        // isliye pehla latency call pichle ops hi dikhata hai).
+        if let Some(op) = op_name.as_deref() {
+            let (dispatch, confirm, ok) = match &outcome {
+                Ok(success) => (Some(success.dispatch_ms), Some(success.confirm_ms), true),
+                Err(_) => (None, None, false),
+            };
+            self.latency.record(op, total_ms, dispatch, confirm, ok);
+        }
 
         match outcome {
             Ok(success) => {
@@ -1577,6 +1630,9 @@ impl Engine {
         }
 
         let start = Instant::now();
+        if self.latency.enabled() && self.launch_marks.chrome_launch_start_ns.is_none() {
+            self.launch_marks.chrome_launch_start_ns = crate::latency::monotonic_ns();
+        }
         let mut chrome = match Chrome::launch(&crate::cdp::LaunchOpts {
             eager: self.eager,
             headed: self.headed,
@@ -1602,6 +1658,9 @@ impl Engine {
 
         match res {
             Ok(diag) => {
+                if self.latency.enabled() && self.launch_marks.chrome_ready_ns.is_none() {
+                    self.launch_marks.chrome_ready_ns = crate::latency::monotonic_ns();
+                }
                 self.cold_start_ms = Some(elapsed_ms(start));
                 self.chrome = Some(chrome);
                 Ok(diag)
@@ -1786,7 +1845,7 @@ impl Engine {
         if self.bundle_id.is_some()
             && !matches!(
                 canonical_op,
-                "ping" | "exit" | "reset" | "replay" | "pay_status"
+                "ping" | "exit" | "reset" | "replay" | "pay_status" | "latency"
             )
         {
             self.bundle_gate(canonical_op, obj, timeout_ms)?;
@@ -1897,6 +1956,37 @@ impl Engine {
                 }
                 Ok(OpSuccess {
                     data: json!({"healthy":true}),
+                    dispatch_ms: elapsed_ms(start),
+                    confirm_ms: 0.0,
+                })
+            }
+            "latency" => {
+                let start = Instant::now();
+                let mut summary = self.latency.summary_json();
+                if let Some(obj) = summary.as_object_mut() {
+                    // Seedha naapa process CPU (session shuru se), wall
+                    // se andaza nahi. Chrome CPU ismein nahi hai.
+                    let cpu_ms = match (self.latency_cpu_start_ns, crate::latency::process_cpu_ns())
+                    {
+                        (Some(a), Some(b)) if b >= a => {
+                            json!(((b - a) as f64 / 1_000_000.0 * 1000.0).round() / 1000.0)
+                        }
+                        _ => Value::Null,
+                    };
+                    obj.insert("nexusCpuMs".to_string(), cpu_ms);
+                    // CPU run-level hai; per-op CPU delta abhi nahi
+                    // naapa jaata, isliye scope output mein saaf hai.
+                    obj.insert("cpuScope".to_string(), json!("process_run_level"));
+                    obj.insert("launchMarks".to_string(), self.launch_marks.json());
+                    obj.insert(
+                        "monotonicNs".to_string(),
+                        crate::latency::monotonic_ns()
+                            .map(|v| json!(v))
+                            .unwrap_or(Value::Null),
+                    );
+                }
+                Ok(OpSuccess {
+                    data: summary,
                     dispatch_ms: elapsed_ms(start),
                     confirm_ms: 0.0,
                 })
@@ -2984,6 +3074,9 @@ impl Engine {
             return self.ensure_fetch_guard(timeout_ms);
         }
         let start = Instant::now();
+        if self.latency.enabled() && self.launch_marks.chrome_launch_start_ns.is_none() {
+            self.launch_marks.chrome_launch_start_ns = crate::latency::monotonic_ns();
+        }
         let mut chrome = Chrome::launch(&crate::cdp::LaunchOpts {
             eager: self.eager,
             headed: self.headed,
@@ -3018,6 +3111,11 @@ impl Engine {
             ));
         }
 
+        if self.latency.enabled() && self.launch_marks.chrome_ready_ns.is_none() {
+            // Ready = Chrome launch + CDP domains enabled; fetch
+            // guard (bundle mode) iske baad hai, ismein nahi.
+            self.launch_marks.chrome_ready_ns = crate::latency::monotonic_ns();
+        }
         self.cold_start_ms = Some(elapsed_ms(start));
         self.chrome = Some(chrome);
         self.ensure_fetch_guard(timeout_ms)
@@ -3840,6 +3938,9 @@ impl Engine {
             .unwrap_or("domcontentloaded");
 
         self.ensure_ready(timeout_ms)?;
+        if self.latency.enabled() && self.launch_marks.first_navigate_dispatch_ns.is_none() {
+            self.launch_marks.first_navigate_dispatch_ns = crate::latency::monotonic_ns();
+        }
         self.clear_refs();
         self.epoch += 1;
         self.doc_gen += 1;
@@ -6079,6 +6180,7 @@ fn is_supported_op(op: &str) -> bool {
             | "pay_status"
             | "pay_reconcile"
             | "reset"
+            | "latency"
             | "exit"
     )
 }
@@ -7038,6 +7140,69 @@ mod prelaunch_tests {
         // prelaunch failure must surface immediately instead.
         assert!(start.elapsed() < Duration::from_millis(2000));
         assert_eq!(engine.prelaunch_state, PrelaunchState::Failed);
+    }
+
+    #[test]
+    fn latency_op_profiles_prior_ops_with_bottleneck() {
+        let mut engine = Engine::with_latency_enabled(true);
+        for i in 0..3 {
+            let resp = engine.execute(&json!({"id": i, "op": "ping"}));
+            assert_eq!(resp["ok"], true);
+        }
+        let bad = engine.execute(&json!({"id": "x", "op": "navigate", "url": "not a url"}));
+        assert_eq!(bad["ok"], false);
+        let resp = engine.execute(&json!({"id": "l", "op": "latency"}));
+        assert_eq!(resp["ok"], true, "{resp}");
+        let r = &resp["result"];
+        assert_eq!(r["totalSamples"], 4);
+        assert_eq!(r["chromePipeSplit"], "unattributed");
+        assert!(r["bottleneck"].is_string());
+        assert!(r["nexusCpuMs"].is_number());
+        let ops = r["ops"].as_array().unwrap();
+        let ping = ops.iter().find(|o| o["op"] == "ping").unwrap();
+        assert_eq!(ping["n"], 3);
+        assert!(ping["wallP50Ms"].is_number());
+        let nav = ops.iter().find(|o| o["op"] == "navigate").unwrap();
+        assert_eq!(nav["errors"], 1);
+    }
+
+    #[test]
+    fn latency_summary_scopes_cpu_and_launch_marks() {
+        // LATENCY-02: CPU run-level hai (per-op nahi), launch marks
+        // Chrome se pehle null hain — overclaim output se hi ruke.
+        let mut engine = Engine::with_latency_enabled(true);
+        engine.execute(&json!({"id": 1, "op": "ping"}));
+        let resp = engine.execute(&json!({"id": "l", "op": "latency"}));
+        let r = &resp["result"];
+        assert_eq!(r["cpuScope"], "process_run_level");
+        assert_eq!(r["shareScope"], "session_samples_only");
+        assert!(r["instrumentationEnabled"].is_boolean());
+        let marks = &r["launchMarks"];
+        assert!(marks["engineStartMonotonicNs"].is_number());
+        assert!(marks["chromeReadyMonotonicNs"].is_null());
+        assert!(marks["launchToReadyMs"].is_null());
+        assert!(marks["firstNavigateWallMs"].is_null());
+    }
+
+    #[test]
+    fn latency_profiling_is_opt_in_at_engine_level() {
+        // LATENCY-03 (Dot review 2026-12-19): profiling default band
+        // hai. Band engine mein koi sample record nahi hota, marks
+        // null rehte hain, aur summary band hona saaf dikhata hai —
+        // khaali profile ko "koi latency nahi" nahi padh sakte.
+        let mut engine = Engine::with_latency_enabled(false);
+        for i in 0..3 {
+            let resp = engine.execute(&json!({"id": i, "op": "ping"}));
+            assert_eq!(resp["ok"], true);
+        }
+        let resp = engine.execute(&json!({"id": "l", "op": "latency"}));
+        assert_eq!(resp["ok"], true, "{resp}");
+        let r = &resp["result"];
+        assert_eq!(r["instrumentationEnabled"], false);
+        assert_eq!(r["totalSamples"], 0);
+        assert!(r["bottleneck"].is_null());
+        assert!(r["launchMarks"]["engineStartMonotonicNs"].is_null());
+        assert!(r["launchMarks"]["launchToReadyMs"].is_null());
     }
 
     #[test]

@@ -11,6 +11,7 @@ mod engine;
 mod frontier;
 mod ide;
 mod ir;
+mod latency;
 mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch
 mod mandate;

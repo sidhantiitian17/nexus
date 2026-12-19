@@ -69,7 +69,7 @@ pub fn workflow_spec(stack: &str) -> Result<Value, String> {
             {"id": "test", "gate": "test", "check": "cargo test (generated CLI tests: add/list, invalid input refuse)"},
             {"id": "security", "gate": "security", "check": "scan: unwrap/expect/panic/unsafe/float-money/hardcoded-secret/TODO/shell, tests maujood"},
             {"id": "smoke", "gate": "smoke", "check": "binary chala kar add+list+count verify"},
-            {"id": "git", "gate": "git", "check": "git init + pehla commit, .gitignore saath"}
+            {"id": "git", "gate": "git", "check": "git init + pehla commit, .gitignore saath; git machine par na ho toh declared-unverified, commit claim nahi"}
         ],
         "coding_rules": [
             "prod code mein unwrap/expect/panic nahi, Result har jagah",
@@ -595,12 +595,74 @@ fn smoke_binary_path(dir: &Path, app_name: &str, cargo_target_dir: Option<&str>)
     base.join("debug").join(app_name)
 }
 
+/// Overall verdict: koi gate fail ho toh hi overall fail.
+/// Declared-unverified gate (tool machine par nahi) overall ko
+/// fail nahi karta, lekin uska naam alag se dikhta hai taaki
+/// "green" ka matlab chupchaap "sab verified" na ban jaaye —
+/// stacks.rs ke Gates pattern jaisa hi.
+fn gates_verdict(gates: &[Value]) -> (bool, Vec<String>) {
+    let ok = gates.iter().all(|g| g["ok"] != false);
+    let unverified = gates
+        .iter()
+        .filter(|g| g["status"] == "declared-unverified")
+        .filter_map(|g| g["gate"].as_str().map(str::to_string))
+        .collect();
+    (ok, unverified)
+}
+
+/// Git gate (Dot pick 2026-12-19): git optional hai. Machine par
+/// git na ho (spawn NotFound) toh generated files rehte hain aur
+/// gate declared-unverified hota hai — commit ka koi claim nahi.
+/// Git hai lekin koi command fail ho toh woh asal error hai:
+/// status fail, skip nahi. Pass sirf tab jab init + add + pehla
+/// commit teeno asal mein ho jaayein.
+fn git_gate(dir: &Path, git_prog: &str) -> Value {
+    let t = Instant::now();
+    let run = |args: &[&str]| Command::new(git_prog).args(args).current_dir(dir).output();
+    let tail = |o: &std::process::Output| -> String {
+        String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+    let fail = |note: String| json!({"gate": "git", "ok": false, "status": "fail", "ms": t.elapsed().as_millis() as u64, "note": note});
+    match run(&["init", "-q"]) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            json!({"gate": "git", "ok": Value::Null, "status": "declared-unverified", "ms": 0, "note": "git machine par nahi — declared-unverified; generated files rakhe hain, commit ka koi claim nahi"})
+        }
+        Err(e) => fail(format!("git nahi chala: {e}")),
+        Ok(o) if !o.status.success() => fail(tail(&o)),
+        Ok(_) => match run(&["add", "-A"]) {
+            Err(e) => fail(format!("git add nahi chala: {e}")),
+            Ok(o) if !o.status.success() => fail(tail(&o)),
+            Ok(_) => match run(&[
+                "-c",
+                "user.name=Nexus Workflow",
+                "-c",
+                "user.email=nexus@localhost",
+                "commit",
+                "-q",
+                "-m",
+                "proven workflow: pehla gated prototype",
+            ]) {
+                Err(e) => fail(format!("git commit nahi chala: {e}")),
+                Ok(o) if !o.status.success() => fail(tail(&o)),
+                Ok(_) => {
+                    json!({"gate": "git", "ok": true, "status": "pass", "ms": t.elapsed().as_millis() as u64, "note": "git init + pehla commit"})
+                }
+            },
+        },
+    }
+}
+
 fn run_gates(dir: &Path, spec: &AppSpec, git_commit: bool) -> Value {
     let files_now: Vec<(String, String)> = generate_files(spec);
     let findings = security_scan(&files_now);
     let mut gates = Vec::new();
     let mut gate = |name: &str, ok: bool, ms: u128, note: String| {
-        gates.push(json!({"gate": name, "ok": ok, "ms": ms as u64, "note": note}));
+        gates.push(json!({"gate": name, "ok": ok, "status": if ok { "pass" } else { "fail" }, "ms": ms as u64, "note": note}));
     };
     let (ok, ms, note) = run_cmd(dir, "cargo", &["fmt"]);
     gate("fmt", ok, ms, note);
@@ -661,26 +723,10 @@ fn run_gates(dir: &Path, spec: &AppSpec, git_commit: bool) -> Value {
     );
     let _ = std::fs::remove_file(&store);
     if git_commit {
-        let (init_ok, ms1, _) = run_cmd(dir, "git", &["init", "-q"]);
-        let _ = run_cmd(dir, "git", &["add", "-A"]);
-        let (commit_ok, ms2, note) = run_cmd(
-            dir,
-            "git",
-            &[
-                "-c",
-                "user.name=Nexus Workflow",
-                "-c",
-                "user.email=nexus@localhost",
-                "commit",
-                "-q",
-                "-m",
-                "proven workflow: pehla gated prototype",
-            ],
-        );
-        gate("git", init_ok && commit_ok, ms1 + ms2, note);
+        gates.push(git_gate(dir, "git"));
     }
-    let all_ok = gates.iter().all(|g| g["ok"] == true);
-    json!({"ok": all_ok, "gates": gates})
+    let (all_ok, unverified) = gates_verdict(&gates);
+    json!({"ok": all_ok, "gates": gates, "unverified": unverified})
 }
 
 pub fn scaffold(spec: &AppSpec, out_dir: &Path) -> Result<Value, String> {
@@ -709,6 +755,7 @@ pub fn scaffold(spec: &AppSpec, out_dir: &Path) -> Result<Value, String> {
         "generated_bytes": generated_bytes,
         "files": files.len(),
         "gates": gates["gates"],
+        "unverified": gates["unverified"],
         "total_ms": t.elapsed().as_millis() as u64
     }))
 }
@@ -738,6 +785,7 @@ pub fn add_field(dir: &Path, field: &Field) -> Result<Value, String> {
         "added_field": field.name,
         "regen_ms": regen_ms as u64,
         "gates": gates["gates"],
+        "unverified": gates["unverified"],
         "total_ms": t.elapsed().as_millis() as u64
     }))
 }
@@ -1016,5 +1064,89 @@ mod tests {
         )
         .is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nexus-ide-git-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("README.md"), "probe\n").expect("probe file");
+        dir
+    }
+
+    #[test]
+    fn git_gate_missing_git_is_declared_unverified_not_failure() {
+        // Dot pick (2026-12-19): git optional hai. Machine par git
+        // na ho toh generated files rehte hain, git step
+        // declared-unverified dikhta hai, commit ka koi claim nahi,
+        // aur poora scaffold fail nahi hota.
+        let dir = git_test_dir("missing");
+        let g = git_gate(&dir, "nexus-git-absent-xyz");
+        assert!(g["ok"].is_null(), "ok null hona chahiye: {g}");
+        assert_eq!(g["status"], "declared-unverified");
+        assert!(
+            g["note"].as_str().unwrap_or("").contains("commit"),
+            "note mein commit-claim ki seema saaf ho: {g}"
+        );
+        assert!(!dir.join(".git").exists(), ".git nahi banna chahiye");
+        assert!(dir.join("README.md").exists(), "generated file rehta hai");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_gate_failing_git_is_fail_not_unverified() {
+        // Git installed hai lekin command fail ho toh woh error hai,
+        // skip nahi (Dot pick). Ek nakli git jo hamesha exit 1 kare.
+        let dir = git_test_dir("failing");
+        let fake = dir.join("fake-git.sh");
+        std::fs::write(&fake, "#!/bin/sh\necho 'fake git boom' >&2\nexit 1\n").expect("fake git");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake git");
+        }
+        let g = git_gate(&dir, fake.to_str().expect("fake path utf8"));
+        assert_eq!(g["ok"], false, "fail hona chahiye: {g}");
+        assert_eq!(g["status"], "fail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_gate_real_git_makes_first_commit() {
+        // Positive control: git hai toh init + pehla commit asal
+        // mein banta hai; pass claim sirf tabhi.
+        let dir = git_test_dir("real");
+        let g = git_gate(&dir, "git");
+        assert_eq!(g["ok"], true, "pass hona chahiye: {g}");
+        assert_eq!(g["status"], "pass");
+        assert!(dir.join(".git").join("HEAD").exists(), ".git/HEAD hai");
+        let log = Command::new("git")
+            .args(["-C", dir.to_str().expect("dir utf8"), "log", "--oneline"])
+            .output()
+            .expect("git log chala");
+        assert!(log.status.success(), "git log success");
+        assert_eq!(
+            String::from_utf8_lossy(&log.stdout).lines().count(),
+            1,
+            "ek hi commit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gates_verdict_unverified_does_not_fail_but_is_named() {
+        let pass = json!({"gate": "fmt", "ok": true, "status": "pass", "ms": 1, "note": ""});
+        let unverified = json!({"gate": "git", "ok": Value::Null, "status": "declared-unverified", "ms": 0, "note": ""});
+        let fail = json!({"gate": "test", "ok": false, "status": "fail", "ms": 1, "note": ""});
+        let (ok, names) = gates_verdict(&[pass.clone(), unverified.clone()]);
+        assert!(ok, "unverified overall fail nahi karta");
+        assert_eq!(names, vec!["git".to_string()]);
+        let (ok, names) = gates_verdict(&[pass, fail]);
+        assert!(!ok, "fail overall fail karta hai");
+        assert!(names.is_empty());
+        let (ok, names) = gates_verdict(&[unverified]);
+        assert!(ok);
+        assert_eq!(names.len(), 1);
     }
 }
