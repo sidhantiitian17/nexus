@@ -23,6 +23,7 @@ mod latency;
 mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch
 mod mandate;
+mod mcp;
 mod ocr;
 #[allow(dead_code)] // OUTBOX-01 transactional outbox, not yet wired into dispatch
 mod outbox;
@@ -111,6 +112,7 @@ struct CliOpts {
     params: Map<String, Value>,
     worker_grant: Option<String>,
     fixture_api: bool,
+    mcp: bool,
     policy: Option<protection::Policy>,
     precision: bool,
     eager: bool,
@@ -515,6 +517,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         )
     };
     let mut fixture_api = false;
+    let mut mcp = false;
     let mut schedule_args: Vec<String> = Vec::new();
     let mut ledger_args: Vec<String> = Vec::new();
     let mut apispec_args: Vec<String> = Vec::new();
@@ -798,6 +801,14 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
                 fixture_api = true;
             }
             "--jsonl" => set_mode(&mut mode, Mode::Jsonl)?,
+            // MCP face: JSONL mode (same gates/grants), MCP framing.
+            "--mcp" => {
+                if !seen_singletons.insert("--mcp") {
+                    return Err(dup("--mcp"));
+                }
+                set_mode(&mut mode, Mode::Jsonl)?;
+                mcp = true;
+            }
             "--compact" => {
                 if !seen_singletons.insert("--compact") {
                     return Err(dup("--compact"));
@@ -938,6 +949,9 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             Mode::Jsonl | Mode::Interactive | Mode::Replay | Mode::Bridge
         )
     {
+        return Err(bad());
+    }
+    if mcp && (compact || terse) {
         return Err(bad());
     }
     if !info_mode && params_seen && resolved_mode != Mode::Replay {
@@ -1113,6 +1127,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         return Err(bad());
     }
     Ok(CliOpts {
+        mcp,
         policy,
         precision,
         eager,
@@ -5619,6 +5634,7 @@ fn main() -> ExitCode {
             }
             match opts.mode {
                 Mode::Replay => run_replay_mode(&mut engine, &opts, &term_flag),
+                Mode::Jsonl if opts.mcp => mcp::run(&mut engine, &term_flag),
                 Mode::Jsonl => {
                     run_stream_mode(&mut engine, false, opts.compact, opts.terse, &term_flag)
                 }

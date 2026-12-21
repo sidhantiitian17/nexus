@@ -1,5 +1,37 @@
 # Nexus Browser Runtime
 
+## MCP (Model Context Protocol)
+
+`bin/nexus --mcp` serves MCP over stdio (newline-delimited JSON-RPC 2.0,
+protocol `2025-06-18`), so Claude Code, Codex or any MCP client can drive
+Nexus. It is only a face: every `tools/call` becomes the same JSONL command
+and runs through the same engine path, so validation, bundle gates, grants,
+the Chromium sandbox and refusals are identical to `--jsonl` (refusals are
+recorded in the same decision step log when that is switched on).
+
+```json
+{
+  "mcpServers": {
+    "nexus": { "command": "bin/nexus", "args": ["--mcp"] }
+  }
+}
+```
+
+- Tools (fixed allowlist, 1:1 with JSONL ops): `ping navigate discover click
+  fill press extract wait assert observe replay compile invoke spend api reset`.
+  `tools/list` gives each one's JSON Schema; unknown arguments are rejected
+  (`-32602`), and no tool can set `op`, `id`, `path` or any grant.
+- Grants are launch flags only, e.g. `"args": ["--mcp", "--bundle", "<id>"]`
+  or `["--mcp", "--fixture-api"]`. Without them `spend`/`api` come back as
+  `isError: true` with `BUNDLE_NOT_ALLOWED` / `ACCESS_DENIED`.
+- Chrome starts lazily on the first browser tool; `initialize`, `tools/list`
+  and `ping` work without Chrome.
+- Tool results: `content[0].text` is the compact JSONL reply; `isError` is true
+  when the reply has `ok:false`. Protocol errors carry the Nexus error contract
+  (`code`, `message`, `retryable`, `details.nextStep`) in `error.data`.
+- Input lines are capped at 1 MiB; an oversize line gets an error and the stream
+  keeps going. Nothing but protocol messages is written to stdout.
+
 ## Phase 4 controls
 
 The native CLI keeps normal Chromium task ordering and no added spacing by default.
