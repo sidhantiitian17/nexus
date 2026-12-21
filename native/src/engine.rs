@@ -3111,6 +3111,16 @@ impl Engine {
                 })
             }
             "reset" => self.op_reset(timeout_ms),
+            "deadline_compile" | "deadline_run" => {
+                let start = Instant::now();
+                crate::deadline::op(canonical_op, obj, timeout_ms)
+                    .map(|data| OpSuccess {
+                        data,
+                        dispatch_ms: elapsed_ms(start),
+                        confirm_ms: 0.0,
+                    })
+                    .map_err(|e| EngineError::new(e.code, e.message))
+            }
             "navigate" => self.op_navigate(obj, timeout_ms),
             "discover" => self.op_discover(obj, timeout_ms),
             "click" => self.op_click(obj, timeout_ms),
@@ -8783,6 +8793,8 @@ fn is_supported_op(op: &str) -> bool {
             | "reset"
             | "latency"
             | "exit"
+            | "deadline_compile"
+            | "deadline_run"
     )
 }
 
