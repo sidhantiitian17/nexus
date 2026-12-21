@@ -5,6 +5,7 @@ mod browse;
 mod bundle;
 mod cdp;
 mod consent;
+mod cpu_cost;
 mod deadline;
 mod decision;
 mod decision_sync;
