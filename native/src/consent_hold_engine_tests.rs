@@ -291,3 +291,167 @@ fn consent_hold_in_chrome_releases_exactly_once_with_idempotency_key() {
     );
     assert_eq!(off["hold"], false);
 }
+
+fn eval_value(engine: &mut Engine, js: &str) -> Value {
+    let r = engine
+        .chrome
+        .as_mut()
+        .unwrap()
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": js, "returnByValue": true }),
+            5000,
+        )
+        .expect("evaluate");
+    r["result"]["value"].clone()
+}
+
+fn navigate_fixture(engine: &mut Engine, port: u16) {
+    let _env = crate::cdp::CHROME_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let url = format!("http://127.0.0.1:{port}/");
+    ok(engine, json!({"id": "n", "op": "navigate", "url": url}));
+}
+
+/// Pump CDP (so Chrome is never blocked on us) until `cond` holds.
+fn pump_until(engine: &mut Engine, ms: u64, mut cond: impl FnMut(&mut Engine) -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while Instant::now() < deadline {
+        if cond(engine) {
+            return true;
+        }
+        ok(
+            engine,
+            json!({"id": "p", "op": "consent_held", "waitMs": 100}),
+        );
+    }
+    cond(engine)
+}
+
+/// W3: a NAVIGATING `form.submit()` POST (a Document request, not
+/// fetch) is held like any other: held -> 0 effects; deny -> 0;
+/// release -> exactly one effect with the Idempotency-Key, and the
+/// page navigates to the response.
+#[test]
+fn consent_hold_navigating_form_submit_in_chrome() {
+    if crate::cdp::running_as_root() {
+        eprintln!("skip: Chrome refuses root; run via nobody-test.sh");
+        return;
+    }
+    let (port, effects) = fixture();
+    let mut engine = Engine::new();
+    navigate_fixture(&mut engine, port);
+    ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+
+    // Deny: the navigation never reaches the server.
+    eval(&mut engine, "document.getElementById('f').submit()");
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["method"], "POST");
+    assert_eq!(list[0]["resourceType"], "Document");
+    assert_eq!(list[0]["approvable"], "fields", "{:?}", list[0]);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(effect_count(&effects), 0, "held navigation hit the server");
+    ok(
+        &mut engine,
+        json!({"id": "d", "op": "consent_deny", "heldId": list[0]["heldId"]}),
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    held(&mut engine, 0);
+    assert_eq!(
+        effect_count(&effects),
+        0,
+        "denied navigation hit the server"
+    );
+
+    // Release: exactly one effect, with the key; the page navigates.
+    navigate_fixture(&mut engine, port);
+    eval(&mut engine, "document.getElementById('f').submit()");
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "{list:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(effect_count(&effects), 0);
+    let ap = ok(
+        &mut engine,
+        json!({"id": "a", "op": "consent_approve", "digest": list[0]["digest"], "label": "Buy book for 10", "ttlMs": 60000}),
+    );
+    let token = ap["token"].as_str().unwrap().to_string();
+    let key = ap["idempotencyKey"].as_str().unwrap().to_string();
+    let rel = ok(
+        &mut engine,
+        json!({"id": "r", "op": "consent_release", "heldId": list[0]["heldId"], "token": token}),
+    );
+    assert_eq!(rel["idempotencyKey"], key.as_str());
+    assert!(pump_until(&mut engine, 5000, |_| effect_count(&effects) >= 1));
+    let navigated = pump_until(&mut engine, 5000, |e| {
+        eval_value(
+            e,
+            "location.pathname + '|' + (document.body ? document.body.innerText : '')",
+        ) == "/submit|ok"
+    });
+    assert!(navigated, "page did not navigate to the POST response");
+    // A second release of the same held id is refused: no double send.
+    let again = engine.execute(&json!({"id": "r2", "op": "consent_release",
+        "heldId": list[0]["heldId"], "token": token}));
+    assert_eq!(again["error"]["code"], "CONSENT_NOT_HELD", "{again}");
+    std::thread::sleep(Duration::from_millis(300));
+    {
+        let fx = effects.lock().unwrap();
+        assert_eq!(fx.len(), 1, "{fx:?}");
+        assert_eq!(fx[0].0, "item=book&amount=10");
+        assert_eq!(fx[0].1.as_deref(), Some(key.as_str()));
+    }
+    ok(
+        &mut engine,
+        json!({"id": "o", "op": "consent_hold", "on": false}),
+    );
+}
+
+fn hold_survives_reset(mut engine: Engine, label: &str) {
+    let (port, effects) = fixture();
+    navigate_fixture(&mut engine, port);
+    ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+    // Held before reset, then dropped with the old context.
+    eval(&mut engine, "send()");
+    assert_eq!(held(&mut engine, 1).len(), 1, "{label}: pre-reset hold");
+    let r = ok(&mut engine, json!({"id": "z", "op": "reset"}));
+    assert_eq!(r["isolation"], "fresh_context", "{label}: {r}");
+    assert_eq!(r["consentHold"], true, "{label}: {r}");
+    navigate_fixture(&mut engine, port);
+    eval(&mut engine, "send()");
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "{label}: post-reset POST not held: {list:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        effect_count(&effects),
+        0,
+        "{label}: POST leaked after reset"
+    );
+    for h in &list {
+        ok(
+            &mut engine,
+            json!({"id": "d", "op": "consent_deny", "heldId": h["heldId"]}),
+        );
+    }
+    assert_eq!(effect_count(&effects), 0, "{label}");
+    ok(
+        &mut engine,
+        json!({"id": "o", "op": "consent_hold", "on": false}),
+    );
+}
+
+/// W3: a warm reset (fresh BrowserContext) keeps consent hold mode on
+/// when it was on before, without and with a bundle.
+#[test]
+fn consent_hold_rearmed_after_warm_reset_in_chrome() {
+    if crate::cdp::running_as_root() {
+        eprintln!("skip: Chrome refuses root; run via nobody-test.sh");
+        return;
+    }
+    hold_survives_reset(Engine::new(), "no bundle");
+    let (mut engine, _dir) = bundle_engine(&["navigate", "consent", "extract"]);
+    engine.current_host = None;
+    engine.current_url = None;
+    hold_survives_reset(engine, "bundle");
+}

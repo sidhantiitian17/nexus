@@ -56,41 +56,42 @@ impl Engine {
             ));
         };
         let guard_active = self.fetch_guard_installed;
+        // W3: consent hold mode survives the swap (re-armed below).
+        let hold_ttl = crate::consent_hold::suspend_for_reset(chrome);
         let swap = chrome.swap_to_fresh_context(guard_active, timeout_ms);
-        match swap {
+        let result = match swap {
             Ok(timings) => {
                 self.fetch_guard_installed = false;
-                match self.ensure_fetch_guard(timeout_ms) {
-                    Ok(()) => Ok(reset_success(
-                        self.epoch,
-                        "fresh_context",
-                        Some(timings),
-                        start,
-                        None,
-                    )),
-                    Err(e) => {
+                let rearmed = self
+                    .ensure_fetch_guard(timeout_ms)
+                    .map_err(|e| e.code.to_string());
+                let rearmed = rearmed.and_then(|()| match (hold_ttl, self.chrome.as_mut()) {
+                    (Some(ttl), Some(c)) => {
+                        crate::consent_hold::rearm_after_reset(c, ttl, timeout_ms)
+                            .map_err(str::to_string)
+                    }
+                    _ => Ok(()),
+                });
+                match rearmed {
+                    Ok(()) => {
+                        reset_success(self.epoch, "fresh_context", Some(timings), start, None)
+                    }
+                    Err(code) => {
                         self.close_browser_fail_closed();
-                        Ok(reset_success(
-                            self.epoch,
-                            "browser_closed",
-                            None,
-                            start,
-                            Some(e.code.to_string()),
-                        ))
+                        reset_success(self.epoch, "browser_closed", None, start, Some(code))
                     }
                 }
             }
             Err(code) => {
                 self.close_browser_fail_closed();
-                Ok(reset_success(
-                    self.epoch,
-                    "browser_closed",
-                    None,
-                    start,
-                    Some(code),
-                ))
+                reset_success(self.epoch, "browser_closed", None, start, Some(code))
             }
+        };
+        let mut result = result;
+        if hold_ttl.is_some() {
+            result.data["consentHold"] = json!(result.data["isolation"] == "fresh_context");
         }
+        Ok(result)
     }
 
     fn close_browser_fail_closed(&mut self) {

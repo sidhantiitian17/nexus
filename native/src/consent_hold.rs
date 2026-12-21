@@ -40,6 +40,20 @@
 //!   cover (`CONSENT_BODY_UNAVAILABLE`).
 //! - Holds live in the Chrome session; a browser restart drops them
 //!   (Chrome cancels its paused requests with it).
+//! - A warm `reset` (fresh BrowserContext) fails every still-held
+//!   request and re-arms hold mode on the new session when it was on
+//!   (`consentHold: true` in the reset result). If the reset falls back
+//!   to closing the browser, hold mode is lost with it and the result
+//!   says `consentHold: false`: the caller must send `consent_hold`
+//!   again before the next effectful step.
+//! - A navigating `form.submit()` POST is held like a fetch: Chrome
+//!   keeps the paused navigation pending (it is not cancelled while
+//!   held), release navigates the page to the response, deny fails the
+//!   navigation (error page), and a second release of the same held id
+//!   is refused (`CONSENT_NOT_HELD`), so it is never sent twice.
+//!   A navigation the page starts while one is held may cancel the
+//!   held one inside Chrome; its later release then answers a dead
+//!   request id, so no bytes go out.
 //! - Redirect hops arrive as new paused requests; a non-safe redirect
 //!   hop is held again and needs its own approval.
 //!
@@ -397,6 +411,34 @@ fn send_replies(chrome: &mut crate::cdp::Chrome, replies: Vec<Reply>) {
     for r in replies {
         chrome.reply_detached(r.method, r.params, r.session.as_deref());
     }
+}
+
+/// Warm reset, step 1 (before the BrowserContext swap): take hold mode
+/// down for the swap. Every still-held request belongs to the context
+/// about to be disposed, so it is failed now (never released later
+/// into a new lease). Returns the hold TTL when hold mode was on.
+pub fn suspend_for_reset(chrome: &mut crate::cdp::Chrome) -> Option<u64> {
+    let mut hold = chrome.take_consent_hold()?;
+    let ttl = hold.hold_ttl_ms;
+    let replies = hold.deny_all();
+    send_replies(chrome, replies);
+    Some(ttl)
+}
+
+/// Warm reset, step 2 (after the swap and the bundle-guard re-arm):
+/// turn hold mode back on for the new main session with the same TTL.
+/// Without a bundle guard this enables Fetch on the new session; an
+/// error means the caller must fail closed (close the browser).
+pub fn rearm_after_reset(
+    chrome: &mut crate::cdp::Chrome,
+    ttl: u64,
+    timeout_ms: u64,
+) -> Result<(), &'static str> {
+    let mut obj = Map::new();
+    obj.insert("holdTtlMs".into(), json!(ttl));
+    handle_op(chrome, "consent_hold", &obj, timeout_ms)
+        .map(|_| ())
+        .map_err(|(code, _)| code)
 }
 
 /// Engine dispatch for `consent_hold`, `consent_held`,
