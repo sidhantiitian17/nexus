@@ -4,6 +4,7 @@ mod bridge;
 mod browse;
 mod bundle;
 mod cdp;
+mod cpu_cost;
 mod decision;
 mod decision_sync;
 mod defence;

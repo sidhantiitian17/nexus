@@ -1,0 +1,471 @@
+{
+ "protocol": "docs/CPU-COST.md",
+ "binarySha256": "5fce02505bfd9bc8b9733bb2b153df6ebe1fc620c26e9ac7f19fbcc4408ee69a",
+ "runnerMode": "root-drop-to-nobody",
+ "clkTck": 100,
+ "warmN": 30,
+ "coldN": 10,
+ "valid": true,
+ "cold": {
+  "nexusCpuS": {
+   "n": 10,
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.01
+  },
+  "chromeTreeCpuS": {
+   "n": 10,
+   "median": 0.98,
+   "min": 0.85,
+   "max": 1.19
+  },
+  "totalCpuS": {
+   "n": 10,
+   "median": 0.985,
+   "min": 0.85,
+   "max": 1.19
+  }
+ },
+ "warm": {
+  "nexusCpuS": {
+   "n": 30,
+   "median": 0.0,
+   "min": 0.0,
+   "max": 0.01
+  },
+  "chromeTreeCpuS": {
+   "n": 30,
+   "median": 0.12,
+   "min": 0.09,
+   "max": 0.2
+  },
+  "totalCpuS": {
+   "n": 30,
+   "median": 0.12,
+   "min": 0.09,
+   "max": 0.21
+  }
+ },
+ "warmAggregatePerTask": {
+  "nexusCpuS": 0.0027,
+  "chromeTreeCpuS": 0.1263,
+  "totalCpuS": 0.129
+ },
+ "warmLoadavg": [
+  [
+   4.35,
+   1.81,
+   0.74
+  ],
+  [
+   4.16,
+   1.81,
+   0.74
+  ]
+ ],
+ "coldRuns": [
+  {
+   "idx": 0,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.89,
+   "totalCpuS": 0.89,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    3.86,
+    1.63,
+    0.67
+   ],
+   "loadavgAfter": [
+    3.86,
+    1.63,
+    0.67
+   ]
+  },
+  {
+   "idx": 1,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 1.19,
+   "totalCpuS": 1.19,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    3.86,
+    1.63,
+    0.67
+   ],
+   "loadavgAfter": [
+    3.86,
+    1.63,
+    0.67
+   ]
+  },
+  {
+   "idx": 2,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.98,
+   "totalCpuS": 0.99,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.03,
+    1.7,
+    0.7
+   ],
+   "loadavgAfter": [
+    4.03,
+    1.7,
+    0.7
+   ]
+  },
+  {
+   "idx": 3,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.85,
+   "totalCpuS": 0.85,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.03,
+    1.7,
+    0.7
+   ],
+   "loadavgAfter": [
+    4.03,
+    1.7,
+    0.7
+   ]
+  },
+  {
+   "idx": 4,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.98,
+   "totalCpuS": 0.98,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.03,
+    1.7,
+    0.7
+   ],
+   "loadavgAfter": [
+    4.03,
+    1.7,
+    0.7
+   ]
+  },
+  {
+   "idx": 5,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 1.03,
+   "totalCpuS": 1.03,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.03,
+    1.7,
+    0.7
+   ],
+   "loadavgAfter": [
+    4.03,
+    1.7,
+    0.7
+   ]
+  },
+  {
+   "idx": 6,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 1.06,
+   "totalCpuS": 1.07,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.03,
+    1.7,
+    0.7
+   ],
+   "loadavgAfter": [
+    4.35,
+    1.81,
+    0.74
+   ]
+  },
+  {
+   "idx": 7,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.95,
+   "totalCpuS": 0.95,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.35,
+    1.81,
+    0.74
+   ],
+   "loadavgAfter": [
+    4.35,
+    1.81,
+    0.74
+   ]
+  },
+  {
+   "idx": 8,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.93,
+   "totalCpuS": 0.93,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.35,
+    1.81,
+    0.74
+   ],
+   "loadavgAfter": [
+    4.35,
+    1.81,
+    0.74
+   ]
+  },
+  {
+   "idx": 9,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 1.06,
+   "totalCpuS": 1.06,
+   "treeProcesses": 14,
+   "effects": 1,
+   "exitCode": 0,
+   "loadavgBefore": [
+    4.35,
+    1.81,
+    0.74
+   ],
+   "loadavgAfter": [
+    4.35,
+    1.81,
+    0.74
+   ]
+  }
+ ],
+ "warmRuns": [
+  {
+   "idx": 0,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.2,
+   "totalCpuS": 0.21,
+   "effects": 1
+  },
+  {
+   "idx": 1,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.13,
+   "totalCpuS": 0.13,
+   "effects": 1
+  },
+  {
+   "idx": 2,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.13,
+   "totalCpuS": 0.13,
+   "effects": 1
+  },
+  {
+   "idx": 3,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.1,
+   "totalCpuS": 0.1,
+   "effects": 1
+  },
+  {
+   "idx": 4,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.09,
+   "totalCpuS": 0.09,
+   "effects": 1
+  },
+  {
+   "idx": 5,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.09,
+   "totalCpuS": 0.09,
+   "effects": 1
+  },
+  {
+   "idx": 6,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.15,
+   "totalCpuS": 0.15,
+   "effects": 1
+  },
+  {
+   "idx": 7,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.1,
+   "totalCpuS": 0.11,
+   "effects": 1
+  },
+  {
+   "idx": 8,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.11,
+   "totalCpuS": 0.11,
+   "effects": 1
+  },
+  {
+   "idx": 9,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.15,
+   "totalCpuS": 0.15,
+   "effects": 1
+  },
+  {
+   "idx": 10,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.09,
+   "totalCpuS": 0.09,
+   "effects": 1
+  },
+  {
+   "idx": 11,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.12,
+   "totalCpuS": 0.12,
+   "effects": 1
+  },
+  {
+   "idx": 12,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.15,
+   "totalCpuS": 0.16,
+   "effects": 1
+  },
+  {
+   "idx": 13,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.15,
+   "totalCpuS": 0.15,
+   "effects": 1
+  },
+  {
+   "idx": 14,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.14,
+   "totalCpuS": 0.15,
+   "effects": 1
+  },
+  {
+   "idx": 15,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.12,
+   "totalCpuS": 0.12,
+   "effects": 1
+  },
+  {
+   "idx": 16,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.16,
+   "totalCpuS": 0.17,
+   "effects": 1
+  },
+  {
+   "idx": 17,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.12,
+   "totalCpuS": 0.12,
+   "effects": 1
+  },
+  {
+   "idx": 18,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.14,
+   "totalCpuS": 0.14,
+   "effects": 1
+  },
+  {
+   "idx": 19,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.11,
+   "totalCpuS": 0.11,
+   "effects": 1
+  },
+  {
+   "idx": 20,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.12,
+   "totalCpuS": 0.12,
+   "effects": 1
+  },
+  {
+   "idx": 21,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.11,
+   "totalCpuS": 0.11,
+   "effects": 1
+  },
+  {
+   "idx": 22,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.14,
+   "totalCpuS": 0.15,
+   "effects": 1
+  },
+  {
+   "idx": 23,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.16,
+   "totalCpuS": 0.16,
+   "effects": 1
+  },
+  {
+   "idx": 24,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.11,
+   "totalCpuS": 0.11,
+   "effects": 1
+  },
+  {
+   "idx": 25,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.14,
+   "totalCpuS": 0.15,
+   "effects": 1
+  },
+  {
+   "idx": 26,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.12,
+   "totalCpuS": 0.12,
+   "effects": 1
+  },
+  {
+   "idx": 27,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.12,
+   "totalCpuS": 0.12,
+   "effects": 1
+  },
+  {
+   "idx": 28,
+   "nexusCpuS": 0.0,
+   "chromeTreeCpuS": 0.11,
+   "totalCpuS": 0.11,
+   "effects": 1
+  },
+  {
+   "idx": 29,
+   "nexusCpuS": 0.01,
+   "chromeTreeCpuS": 0.11,
+   "totalCpuS": 0.12,
+   "effects": 1
+  }
+ ],
+ "verdict": "met"
+}

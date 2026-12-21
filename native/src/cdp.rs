@@ -1429,6 +1429,12 @@ pub fn choose_page_target<'a>(events: impl Iterator<Item = &'a Value>) -> Option
 }
 
 impl Chrome {
+    /// Browser process pid (CPU-COST test seam: read its cmdline).
+    #[allow(dead_code)]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
     /// Full launch: spawn the Chrome process, then run CDP session
     /// init. Callers that overlap init with other work (prelaunch)
     /// must use `spawn` + `finish_init` instead: the child arms
@@ -1616,6 +1622,9 @@ impl Chrome {
         ) {
             launch_args.push(arg);
         }
+        // CPU-COST: trim optional Chrome work; the sandbox guard below
+        // still checks the final list.
+        crate::cpu_cost::apply_cpu_trim(&mut launch_args, crate::cpu_cost::enabled_from_env());
         assert_launch_args_sandboxed(&launch_args)?;
         cmd.args(&launch_args);
 
