@@ -18,19 +18,33 @@ recorded in the same decision step log when that is switched on).
 ```
 
 - Tools (fixed allowlist, 1:1 with JSONL ops): `ping navigate discover click
-  fill press extract wait assert observe replay compile invoke spend api reset`.
-  `tools/list` gives each one's JSON Schema; unknown arguments are rejected
-  (`-32602`), and no tool can set `op`, `id`, `path` or any grant.
+  fill press extract wait assert observe replay compile invoke spend api reset
+  pay_preview pay pay_status pay_reconcile workflow program latency
+  deadline_compile deadline_run consent_preview consent_approve consent_send
+  consent_arm`.
+  `tools/list` gives each one's JSON Schema, and the server enforces it before
+  anything runs: unknown arguments, a wrong JSON type (e.g. `"ttlMs":"5"`) or a
+  missing required argument is `-32602` and never executes. No tool can set
+  `op`, `id`, `path` or any grant.
 - Grants are launch flags only, e.g. `"args": ["--mcp", "--bundle", "<id>"]`
   or `["--mcp", "--fixture-api"]`. Without them `spend`/`api` come back as
-  `isError: true` with `BUNDLE_NOT_ALLOWED` / `ACCESS_DENIED`.
+  `isError: true` with `BUNDLE_NOT_ALLOWED` / `ACCESS_DENIED`. `pay` and the
+  other `pay_*` tools are refused with `BUNDLE_NOT_ALLOWED` without `--bundle`
+  (same engine guard as JSONL), and `pay` also needs a signed mandate.
+- `subscribe`, `unsubscribe`, `listen` and `forget` are deliberately not
+  exposed yet. `listen` blocks until its event fires, and this server handles
+  one request at a time, so it would stall every other tool; doing it properly
+  needs MCP notifications on a separate push path plus cancellation. Use them
+  over `--jsonl` for now.
 - Chrome starts lazily on the first browser tool; `initialize`, `tools/list`
   and `ping` work without Chrome.
 - Tool results: `content[0].text` is the compact JSONL reply; `isError` is true
   when the reply has `ok:false`. Protocol errors carry the Nexus error contract
   (`code`, `message`, `retryable`, `details.nextStep`) in `error.data`.
 - Input lines are capped at 1 MiB; an oversize line gets an error and the stream
-  keeps going. Nothing but protocol messages is written to stdout.
+  keeps going. Tool replies use the same 512 KiB cap as JSONL output: an
+  oversize reply becomes `isError: true` with `OUTPUT_TOO_LARGE`, never a
+  truncated payload. Nothing but protocol messages is written to stdout.
 
 ## Phase 4 controls
 

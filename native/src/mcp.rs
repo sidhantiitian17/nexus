@@ -221,7 +221,189 @@ const TOOLS: &[Tool] = &[
         props: &[TIMEOUT],
         required: &[],
     },
+    Tool {
+        name: "pay_preview",
+        op: "pay_preview",
+        description: "Read amount/target from the live page and build the action a human approves \
+                      (refused without --bundle).",
+        props: PAY_ACTION_PROPS,
+        required: PAY_ACTION_REQUIRED,
+    },
+    Tool {
+        name: "pay",
+        op: "pay",
+        description: "Execute an approved payment under a signed mandate and the launch-time \
+                      permission bundle (refused without --bundle).",
+        props: &[
+            (
+                "mandate",
+                "object",
+                "Signed action mandate from the approver",
+            ),
+            AMOUNT_SELECTOR,
+            TARGET_SELECTOR,
+            CONFIRM_SELECTOR,
+            CONFIRM_TEXT,
+            PAY_CURRENCY,
+            TIMEOUT,
+        ],
+        required: &[
+            "mandate",
+            "amountSelector",
+            "targetSelector",
+            "confirmSelector",
+            "confirmText",
+            "currency",
+        ],
+    },
+    Tool {
+        name: "pay_status",
+        op: "pay_status",
+        description: "Read a payment's journal state by mandate id (refused without --bundle).",
+        props: &[MANDATE_ID],
+        required: &["mandateId"],
+    },
+    Tool {
+        name: "pay_reconcile",
+        op: "pay_reconcile",
+        description: "Reconcile an UNKNOWN payment against the page (refused without --bundle).",
+        props: &[MANDATE_ID, TIMEOUT],
+        required: &["mandateId"],
+    },
+    Tool {
+        name: "workflow",
+        op: "workflow",
+        description: "Run a compiled-at-call workflow of steps (deterministic, no model calls).",
+        props: &[("steps", "array", "Workflow steps")],
+        required: &["steps"],
+    },
+    Tool {
+        name: "program",
+        op: "program",
+        description: "Run a timed observation program (ping/discover/wait/extract/assert/observe \
+                      at atUs offsets).",
+        props: &[("steps", "array", "Program steps with atUs offsets")],
+        required: &["steps"],
+    },
+    Tool {
+        name: "latency",
+        op: "latency",
+        description: "Session latency summary and process CPU (no browser launch).",
+        props: &[],
+        required: &[],
+    },
+    Tool {
+        name: "deadline_compile",
+        op: "deadline_compile",
+        description: "Compile and cache a deadline plan; returns its digest (no network).",
+        props: &[("plan", "object", "Deadline plan")],
+        required: &["plan"],
+    },
+    Tool {
+        name: "deadline_run",
+        op: "deadline_run",
+        description: "Fire a compiled deadline plan by digest (an effect: sends its request).",
+        props: &[
+            ("digest", "string", "Digest from deadline_compile"),
+            TIMEOUT,
+        ],
+        required: &["digest"],
+    },
+    Tool {
+        name: "consent_preview",
+        op: "consent_preview",
+        description: "Decode an outgoing request into human-readable fields and its digest.",
+        props: &[CONSENT_REQUEST],
+        required: &["request"],
+    },
+    Tool {
+        name: "consent_approve",
+        op: "consent_approve",
+        description: "Issue a one-shot approval token bound to a request digest.",
+        props: &[
+            ("digest", "string", "Digest from consent_preview"),
+            (
+                "label",
+                "string",
+                "Human-readable label of what is approved",
+            ),
+            ("ttlMs", "integer", "Approval lifetime in milliseconds"),
+            (
+                "rawDigest",
+                "boolean",
+                "Approve an opaque request by raw digest",
+            ),
+        ],
+        required: &["digest", "label", "ttlMs"],
+    },
+    Tool {
+        name: "consent_send",
+        op: "consent_send",
+        description: "Send exactly the approved request bytes, at most once per approval.",
+        props: &[
+            ("token", "string", "Approval token from consent_approve"),
+            CONSENT_REQUEST,
+            TIMEOUT,
+        ],
+        required: &["token", "request"],
+    },
+    Tool {
+        name: "consent_arm",
+        op: "consent_arm",
+        description: "Open a window during which safe-method (GET/HEAD/OPTIONS) requests are held.",
+        props: &[("ttlMs", "integer", "Arm window in milliseconds")],
+        required: &["ttlMs"],
+    },
 ];
+
+const AMOUNT_SELECTOR: Prop = ("amountSelector", "string", "CSS selector of the amount");
+const TARGET_SELECTOR: Prop = (
+    "targetSelector",
+    "string",
+    "CSS selector of the payee label",
+);
+const CONFIRM_SELECTOR: Prop = (
+    "confirmSelector",
+    "string",
+    "CSS selector of the pay button",
+);
+const CONFIRM_TEXT: Prop = ("confirmText", "string", "Expected pay button text");
+const PAY_CURRENCY: Prop = ("currency", "string", "3-letter uppercase ISO currency");
+const MANDATE_ID: Prop = ("mandateId", "string", "Mandate id");
+const CONSENT_REQUEST: Prop = (
+    "request",
+    "object",
+    "Outgoing request: method, url, headers, body | bodyHex",
+);
+const PAY_ACTION_PROPS: &[Prop] = &[
+    AMOUNT_SELECTOR,
+    TARGET_SELECTOR,
+    CONFIRM_SELECTOR,
+    CONFIRM_TEXT,
+    PAY_CURRENCY,
+    TIMEOUT,
+];
+const PAY_ACTION_REQUIRED: &[&str] = &[
+    "amountSelector",
+    "targetSelector",
+    "confirmSelector",
+    "confirmText",
+    "currency",
+];
+
+/// Does `v` match a tool-schema JSON type? ("" = any JSON value.)
+fn type_ok(ty: &str, v: &Value) -> bool {
+    match ty {
+        "" => true,
+        "string" => v.is_string(),
+        "integer" => v.is_i64() || v.is_u64(),
+        "number" => v.is_number(),
+        "boolean" => v.is_boolean(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        _ => false,
+    }
+}
 
 #[cfg(test)]
 pub fn tool_names() -> Vec<&'static str> {
@@ -405,11 +587,16 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
                 crate::make_error_response(None, None, "UNSUPPORTED_OP", "Unknown tool", None);
             return rpc_result(id, tool_result(&reply));
         };
-        if args
-            .keys()
-            .any(|k| !tool.props.iter().any(|(n, _, _)| n == k))
-        {
-            return bad("Unknown argument for this tool");
+        for (k, v) in &args {
+            let Some((_, ty, _)) = tool.props.iter().find(|(n, _, _)| n == k) else {
+                return bad("Unknown argument for this tool");
+            };
+            if !type_ok(ty, v) {
+                return bad(&format!("Argument \"{k}\" must be of type {ty}"));
+            }
+        }
+        if let Some(missing) = tool.required.iter().find(|r| !args.contains_key(**r)) {
+            return bad(&format!("Missing required argument \"{missing}\""));
         }
         self.seq += 1;
         let mut cmd = args;
@@ -420,10 +607,27 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
     }
 }
 
+/// Wraps the JSONL reply as an MCP tool result. Same output cap as
+/// JSONL `write_json_line` (512 KiB), measured on the escaped text
+/// that actually goes on the wire; oversize becomes the same
+/// `OUTPUT_TOO_LARGE` contract error, never a truncated payload.
 fn tool_result(reply: &Value) -> Value {
     let text = serde_json::to_string(reply).unwrap_or_else(|_| {
         "{\"ok\":false,\"error\":{\"code\":\"INTERNAL_ERROR\",\"message\":\"Serialization error\",\"retryable\":false}}".into()
     });
+    let wire_len = serde_json::to_string(&Value::String(text.clone()))
+        .map(|s| s.len())
+        .unwrap_or(usize::MAX);
+    if wire_len > crate::MAX_OUTPUT_LINE_BYTES {
+        let capped = crate::make_error_response(
+            reply.get("id").cloned(),
+            reply.get("op").and_then(Value::as_str),
+            "OUTPUT_TOO_LARGE",
+            "Response exceeded maximum output byte limit",
+            None,
+        );
+        return tool_result(&capped);
+    }
     json!({
         "content": [{"type": "text", "text": text}],
         "isError": reply.get("ok").and_then(Value::as_bool) != Some(true)
@@ -940,5 +1144,228 @@ mod tests {
         ] {
             assert!(crate::parse_args_from(a(&bad)).is_err(), "{bad:?}");
         }
+    }
+
+    // --- Wave 2: new tools, schema enforcement, reply cap ---
+
+    const WAVE2_TOOLS: &[&str] = &[
+        "pay_preview",
+        "pay",
+        "pay_status",
+        "pay_reconcile",
+        "workflow",
+        "program",
+        "latency",
+        "deadline_compile",
+        "deadline_run",
+        "consent_preview",
+        "consent_approve",
+        "consent_send",
+        "consent_arm",
+    ];
+
+    #[test]
+    fn mcp_wave2_tools_listed_and_map_one_to_one_to_jsonl_ops() {
+        let (seen, exec) = fake();
+        let mut s = Server::new(exec);
+        init(&mut s);
+        let r = s.handle_line(&req(1, "tools/list", json!({}))).unwrap();
+        let tools = r["result"]["tools"].as_array().unwrap();
+        for want in WAVE2_TOOLS {
+            let t = tools
+                .iter()
+                .find(|t| t["name"] == *want)
+                .unwrap_or_else(|| panic!("missing tool {want}"));
+            // Every required field is a typed property.
+            for req in t["inputSchema"]["required"].as_array().unwrap() {
+                let p = &t["inputSchema"]["properties"][req.as_str().unwrap()];
+                assert!(p["type"].is_string(), "{want}.{req} untyped");
+            }
+        }
+        // Minimal valid arguments per tool; each becomes exactly its op.
+        let calls = [
+            (
+                "pay_preview",
+                json!({"amountSelector":"#a","targetSelector":"#t",
+                "confirmSelector":"#c","confirmText":"Pay","currency":"USD"}),
+            ),
+            (
+                "pay",
+                json!({"mandate":{},"amountSelector":"#a","targetSelector":"#t",
+                "confirmSelector":"#c","confirmText":"Pay","currency":"USD"}),
+            ),
+            ("pay_status", json!({"mandateId":"m1"})),
+            ("pay_reconcile", json!({"mandateId":"m1"})),
+            ("workflow", json!({"steps":[]})),
+            ("program", json!({"steps":[]})),
+            ("latency", json!({})),
+            ("deadline_compile", json!({"plan":{}})),
+            ("deadline_run", json!({"digest":"d"})),
+            ("consent_preview", json!({"request":{}})),
+            (
+                "consent_approve",
+                json!({"digest":"d","label":"l","ttlMs":1000}),
+            ),
+            ("consent_send", json!({"token":"t","request":{}})),
+            ("consent_arm", json!({"ttlMs":1000})),
+        ];
+        assert_eq!(calls.len(), WAVE2_TOOLS.len());
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let r = s
+                .handle_line(&tool_call(10 + i as i64, name, args.clone()))
+                .unwrap();
+            assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+            assert_eq!(seen.borrow()[i]["op"], *name);
+        }
+    }
+
+    #[test]
+    fn mcp_argument_types_and_required_fields_enforced_never_execute() {
+        let (seen, exec) = fake();
+        let mut s = Server::new(exec);
+        init(&mut s);
+        for (name, args) in [
+            ("navigate", json!({})),        // missing required url
+            ("navigate", json!({"url":5})), // string expected
+            ("navigate", json!({"url":"http://x/","timeoutMs":"5"})),
+            ("navigate", json!({"url":"http://x/","timeoutMs":1.5})),
+            ("navigate", json!({"url":null})),
+            (
+                "spend",
+                json!({"amountMinor":"100","currency":"USD","spendId":"s"}),
+            ),
+            ("assert", json!({"visible":"yes"})),
+            ("observe", json!({"fields":"title"})),
+            ("replay", json!({"steps":{}})),
+            ("consent_arm", json!({"ttlMs":"1000"})),
+            ("consent_arm", json!({})),
+            ("consent_send", json!({"token":"t"})),
+            ("consent_send", json!({"token":"t","request":"GET /"})),
+            (
+                "consent_approve",
+                json!({"digest":"d","label":"l","ttlMs":1,"rawDigest":1}),
+            ),
+            ("deadline_compile", json!({"plan":[1]})),
+            ("pay_status", json!({})),
+            (
+                "pay",
+                json!({"mandate":"sig","amountSelector":"#a","targetSelector":"#t",
+                "confirmSelector":"#c","confirmText":"Pay","currency":"USD"}),
+            ),
+            ("workflow", json!({"steps":"x"})),
+        ] {
+            let r = s.handle_line(&tool_call(1, name, args.clone())).unwrap();
+            assert_eq!(r["error"]["code"], -32602, "{name} {args} -> {r}");
+            assert_contract(&r["error"]["data"], "MALFORMED_INPUT");
+        }
+        assert!(
+            seen.borrow().is_empty(),
+            "a schema mismatch must never execute"
+        );
+        // "Any JSON" props (target/since) accept any type.
+        let r = s
+            .handle_line(&tool_call(2, "click", json!({"target":{"role":"button"}})))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false, "{r}");
+    }
+
+    #[test]
+    fn mcp_oversize_reply_is_capped_like_jsonl() {
+        let mut s = Server::new(|cmd: &Value| {
+            json!({"ok":true,"id":cmd["id"],"op":cmd["op"],
+                   "result":{"blob":"x".repeat(crate::MAX_OUTPUT_LINE_BYTES + 1)}})
+        });
+        init(&mut s);
+        let r = s.handle_line(&tool_call(1, "extract", json!({}))).unwrap();
+        assert_eq!(r["result"]["isError"], true, "oversize must be an error");
+        let reply = reply_of(&r);
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["op"], "extract");
+        assert_contract(&reply["error"], "OUTPUT_TOO_LARGE");
+        assert!(serde_json::to_string(&r).unwrap().len() < 4096);
+        // A reply just under the cap passes through untouched.
+        let mut s = Server::new(|cmd: &Value| {
+            json!({"ok":true,"id":cmd["id"],"op":cmd["op"],
+                   "result":{"blob":"y".repeat(crate::MAX_OUTPUT_LINE_BYTES - 200)}})
+        });
+        init(&mut s);
+        let r = s.handle_line(&tool_call(1, "extract", json!({}))).unwrap();
+        assert_eq!(r["result"]["isError"], false);
+    }
+
+    #[test]
+    fn mcp_real_engine_wave2_tools_refuse_like_jsonl_without_chrome() {
+        let mut engine = crate::engine::Engine::new();
+        let mut recorder = None;
+        let stop = AtomicBool::new(false);
+        let cases: Vec<(&str, Value, &str)> = vec![
+            // pay is reachable only because JSONL gates it by the launch-time
+            // bundle: no --bundle -> refused before any mandate/page work.
+            (
+                "pay",
+                json!({"mandate":{"id":"m"},"amountSelector":"#a","targetSelector":"#t",
+                "confirmSelector":"#c","confirmText":"Pay","currency":"USD"}),
+                "BUNDLE_NOT_ALLOWED",
+            ),
+            (
+                "pay_preview",
+                json!({"amountSelector":"#a","targetSelector":"#t",
+                "confirmSelector":"#c","confirmText":"Pay","currency":"USD"}),
+                "BUNDLE_NOT_ALLOWED",
+            ),
+            (
+                "pay_status",
+                json!({"mandateId":"m1"}),
+                "BUNDLE_NOT_ALLOWED",
+            ),
+            (
+                "pay_reconcile",
+                json!({"mandateId":"m1"}),
+                "BUNDLE_NOT_ALLOWED",
+            ),
+            (
+                "deadline_run",
+                json!({"digest":"no-such-plan"}),
+                "DEADLINE_PLAN_NOT_FOUND",
+            ),
+            ("workflow", json!({"steps":[]}), "INVALID_WORKFLOW"),
+            (
+                "program",
+                json!({"steps":[{"op":"click"}]}),
+                "MALFORMED_INPUT",
+            ),
+        ];
+        for (i, (name, args, code)) in cases.into_iter().enumerate() {
+            let mcp = {
+                let mut s = Server::new(|cmd: &Value| step(&mut engine, &mut recorder, &stop, cmd));
+                init(&mut s);
+                s.handle_line(&tool_call(i as i64 + 1, name, args.clone()))
+                    .unwrap()
+            };
+            assert_eq!(mcp["result"]["isError"], true, "{name}: {mcp}");
+            let reply = reply_of(&mcp);
+            assert_contract(&reply["error"], code);
+            let mut cmd = args.clone();
+            cmd["op"] = json!(name);
+            let jsonl = crate::execute_command(&mut engine, &cmd, &stop);
+            assert_eq!(jsonl["error"]["code"], reply["error"]["code"], "{name}");
+        }
+        // latency and consent_preview run without Chrome or grants.
+        let mut s = Server::new(|cmd: &Value| step(&mut engine, &mut recorder, &stop, cmd));
+        init(&mut s);
+        let r = s.handle_line(&tool_call(50, "latency", json!({}))).unwrap();
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let r = s
+            .handle_line(&tool_call(
+                51,
+                "consent_preview",
+                json!({"request":{"method":"POST","url":"http://127.0.0.1:9/order",
+                       "headers":{"content-type":"application/json"},"body":"{\"qty\":1}"}}),
+            ))
+            .unwrap();
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let p = reply_of(&r);
+        assert_eq!(p["result"]["held"], true, "{p}");
+        assert!(p["result"]["digest"].is_string(), "{p}");
     }
 }
