@@ -405,6 +405,11 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "list_held_requests",
             "List the currently held requests and act on a live id; do not resend.",
         ),
+        "CONSENT_REQUEST_CANCELLED" => spec(
+            false,
+            "list_held_requests",
+            "The page cancelled this held request; nothing was sent and the approval is unused. Act on a live held id.",
+        ),
         "CONSENT_BODY_UNAVAILABLE" => spec(
             false,
             "deny_held_request",
