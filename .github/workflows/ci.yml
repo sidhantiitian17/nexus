@@ -1,0 +1,27 @@
+name: Nexus clean-machine gate
+
+# Runs the full gate inside the pinned-Chrome container on every push
+# and pull request. The container is the single source of truth for
+# "clean machine": pinned Chrome for Testing, pinned Rust, locked npm.
+# NOTE: this workflow only takes effect once it lands in the GitHub
+# repo; it is authored here so the gate definition travels with code.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build gate image (pinned Chrome for Testing)
+        run: docker build -t nexus-gate .
+
+      - name: Run full gate
+        run: docker run --rm nexus-gate

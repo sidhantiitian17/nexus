@@ -216,9 +216,9 @@ test('executor (mock driver): full workflow, replay, stale refs, duplicates, tim
 
     const ext = await exec.execute({ id: '6', op: 'extract', target: '#result-value', mode: 'text' });
     assert.equal(ext.ok, true);
-    assert.equal(ext.result.text, 'ECHO:first-val');
+    assert.equal(ext.result.text, 'RESULT:first-val');
 
-    const ass = await exec.execute({ id: '7', op: 'assert', target: '#result-value', equals: 'ECHO:first-val' });
+    const ass = await exec.execute({ id: '7', op: 'assert', target: '#result-value', equals: 'RESULT:first-val' });
     assert.equal(ass.ok, true);
 
     // Deterministic replay with second value and zero model calls
@@ -232,7 +232,7 @@ test('executor (mock driver): full workflow, replay, stale refs, duplicates, tim
         { op: 'fill', target: '#query-input', value: '{{q}}' },
         { op: 'click', target: '#submit-btn' },
         { op: 'wait', event: 'text', target: '#result-status', text: 'ready', timeoutMs: 1000 },
-        { op: 'assert', target: '#result-value', equals: 'ECHO:{{q}}' },
+        { op: 'assert', target: '#result-value', equals: 'RESULT:{{q}}' },
       ],
     });
     assert.equal(replay.ok, true);
@@ -568,7 +568,7 @@ test('compactResponse: preserves actionable fields, untrusted flags, and replay 
         id: 's6',
         result: {
           mode: 'text',
-          text: 'ECHO:compact-val',
+          text: 'RESULT:compact-val',
           untrusted: true,
         },
       },
@@ -602,7 +602,7 @@ test('CLI (mock mode): JSONL normal vs --compact including malformed JSON', asyn
     JSON.stringify({ id: 'j5', op: 'click', target: 'e2' }),
     JSON.stringify({ id: 'j6', op: 'wait', event: 'text', target: '#result-status', text: 'ready', timeoutMs: 1000 }),
     JSON.stringify({ id: 'j7', op: 'extract', target: '#result-value', mode: 'text' }),
-    JSON.stringify({ id: 'j8', op: 'assert', target: '#result-value', equals: 'ECHO:beta-7' }),
+    JSON.stringify({ id: 'j8', op: 'assert', target: '#result-value', equals: 'RESULT:beta-7' }),
     JSON.stringify({ id: 'j9', op: 'click', target: 'e9999' }),
   ].join('\n') + '\n';
 
@@ -674,7 +674,7 @@ test('CLI (mock mode): JSONL normal vs --compact including malformed JSON', asyn
       id: 'j7',
       op: 'extract',
       modelCalls: 0,
-      result: { mode: 'text', text: 'ECHO:beta-7', untrusted: true },
+      result: { mode: 'text', text: 'RESULT:beta-7', untrusted: true },
     });
     assert.deepEqual(compactLines[8], {
       ok: true,
@@ -732,7 +732,7 @@ test('CLI (mock mode): replay success and failure normal vs --compact', async ()
 
     assert.equal(normalObj.ok, true);
     assert.equal(typeof normalObj.timing.totalMs, 'number');
-    assert.equal(normalObj.result.steps.length, 7);
+    assert.equal(normalObj.result.steps.length, 11);
 
     assert.deepEqual(compactObj, {
       ok: true,
@@ -740,15 +740,15 @@ test('CLI (mock mode): replay success and failure normal vs --compact', async ()
       op: 'replay',
       modelCalls: 0,
       result: {
-        stepsTotal: 7,
-        stepsCompleted: 7,
+        stepsTotal: 11,
+        stepsCompleted: 11,
         extractions: [
           {
-            step: 6,
+            step: 9,
             id: 'r6',
             result: {
               mode: 'text',
-              text: 'ECHO:alpha-42',
+              text: 'RESULT:alpha-42',
               untrusted: true,
             },
           },

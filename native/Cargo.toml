@@ -11,4 +11,8 @@ signal-hook = "0.3"
 tempfile = "3"
 url = "2"
 ring = "0.17.14"
-zeroize = "1.9.0"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[lints.rust]
+# Kani proofs live behind cfg(kani); declare it so normal builds stay warning-free.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

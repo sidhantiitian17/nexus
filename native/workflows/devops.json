@@ -1,0 +1,96 @@
+{
+  "stack": "devops",
+  "version": 1,
+  "architectures": [
+    {
+      "id": "single-host-compose",
+      "when": "ek host, compose se deploy, rollback = purana image tag",
+      "default": true
+    },
+    {
+      "id": "registry-ci",
+      "when": "CI image build+scan karke registry push kare, host sirf pull kare",
+      "default": false
+    },
+    {
+      "id": "kubernetes",
+      "when": "multi-host/scale chahiye (v1 mein implement nahi, declared)",
+      "default": false
+    }
+  ],
+  "agent_input": "problem statement JSON: app_name, problem, runtime, port, services[{name,image,port}], env[{name,secret,default?}], custom_instructions[]",
+  "custom_instructions_priority": "custom > workflow defaults; safety gates (secret/non-root/pinned/health) band nahi hote",
+  "steps": [
+    {
+      "id": "spec-validate",
+      "gate": "spec",
+      "check": "naam/port/env fail-closed validate, duplicate refuse, service image pinned lazmi, secret env ka default refuse"
+    },
+    {
+      "id": "scaffold",
+      "gate": "generate",
+      "check": "deterministic files: Dockerfile (multi-stage), compose, CI, .env.example, .dockerignore, app, gates.py, README, AGENTS, workflow.json"
+    },
+    {
+      "id": "dockerfile-lint",
+      "gate": "dockerfile",
+      "check": "pinned FROM (latest refuse), multi-stage, final USER non-root, HEALTHCHECK, exec-form CMD, koi curl|sh nahi, broad COPY . . final stage mein nahi, apt/pip cache saaf"
+    },
+    {
+      "id": "yaml-lint",
+      "gate": "yaml",
+      "check": "compose+CI parse, CI permissions least-privilege, actions pinned, timeout lazmi, image tag sha (latest nahi), compose healthcheck+restart har service par, db port public nahi, privileged refuse"
+    },
+    {
+      "id": "secret-scan",
+      "gate": "security",
+      "check": "koi literal secret kisi file mein nahi (image/compose/CI), secret sirf env interpolation ${VAR:?} se, .env .gitignore+.dockerignore dono mein"
+    },
+    {
+      "id": "cross-check",
+      "gate": "consistency",
+      "check": "port Dockerfile/compose/app mein ek, spec env compose+.env.example mein maujood, secret env ka placeholder sirf CHANGE_ME"
+    },
+    {
+      "id": "smoke",
+      "gate": "smoke",
+      "check": "app chala kar /health 200 verify (docker ho toh container mein, na ho toh local process — imaandaari se label)"
+    },
+    {
+      "id": "ci-pipeline",
+      "gate": "ci",
+      "check": "gate job pehle, phir build, image scan (trivy), container smoke, push sirf main par sha tag se"
+    },
+    {
+      "id": "rollback",
+      "gate": "rollback",
+      "check": "har image immutable sha tag; rollback = workflow_dispatch mein purana tag dekar redeploy, latest kabhi rollback target nahi"
+    }
+  ],
+  "coding_rules": [
+    "base image hamesha pinned version, latest kabhi nahi; bump deliberate commit se",
+    "multi-stage build: build tools final image mein nahi",
+    "container non-root numeric UID se chale, cap_drop ALL + no-new-privileges app par",
+    "secret kabhi image/compose/CI file mein nahi; runtime par env se, ${VAR:?} fail-closed",
+    "healthcheck har service par; depends_on condition service_healthy",
+    "config environment se (12-factor), image ek, env alag; .env.example mein sirf placeholder",
+    "image tag = git sha, immutable; rollback purana sha tag redeploy hai, rebuild nahi",
+    "CI permissions least-privilege, actions pinned, har job par timeout",
+    "db/cache port host par public nahi, sirf internal network"
+  ],
+  "environment_config": {
+    "source": "runtime env vars; compose ${VAR:?} secret ke liye, ${VAR:-default} non-secret ke liye",
+    "files": ".env (gitignored, host par), .env.example (placeholder, repo mein), CI secrets registry push ke liye",
+    "promotion": "wahi image dev->prod, sirf env badalta hai; prod ke liye rebuild nahi"
+  },
+  "rollback": {
+    "mechanism": "purana immutable sha-tag image redeploy (CI workflow_dispatch rollback_tag input)",
+    "precondition": "registry mein purane tags retain hon; DB migration backward-compatible ho (expand/contract)",
+    "verify": "rollback ke baad /health gate phir se"
+  },
+  "honest_limits": [
+    "digest pinning declared hai, v1 version pin implement karta hai",
+    "deploy target (host/registry) architecture decision hai, workflow sirf image+gate+rollback shape deta hai",
+    "docker na ho toh build verify nahi hota, sirf static gates + local smoke"
+  ]
+}

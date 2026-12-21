@@ -1,0 +1,618 @@
+//! Error contract (docs/ERROR-CONTRACT.md): one exit-code scheme and
+//! strict argument checking for CLI modes. Error bodies stay
+//! `{code, message, retryable, details?}` via `make_error_obj`;
+//! messages and details are value-free (never echo argument values).
+
+/// Exit classes: 0 success, 1 runtime refusal/failure, 2 usage or
+/// malformed input, 130 interrupted by signal. Unknown codes are
+/// runtime failures (1), never usage — fail closed.
+pub fn exit_code_for(code: &str) -> u8 {
+    match code {
+        "MALFORMED_INPUT" | "UNSUPPORTED_OP" | "INVALID_URL" | "INVALID_CDP_URL"
+        | "MISSING_PARAM" | "BUNDLE_INVALID" | "LEDGER_INVALID" => 2,
+        _ => 1,
+    }
+}
+
+/// A strict-args rejection: a value-free message plus a typed
+/// `next_step` hint. The hint names a flag and a correction kind; it
+/// is never an executable replacement command, never carries a value,
+/// and is never auto-applied — a corrected command goes through
+/// normal approval like any other. Gate tests replay each hint kind
+/// in a fixture harness and require a clean argv.
+#[derive(Debug)]
+pub struct ArgError {
+    pub message: String,
+    pub next_step_kind: &'static str,
+    pub next_step_flag: Option<String>,
+}
+
+impl ArgError {
+    fn new(message: String, next_step_kind: &'static str, flag: Option<&str>) -> Self {
+        ArgError {
+            message,
+            next_step_kind,
+            next_step_flag: flag.map(str::to_string),
+        }
+    }
+}
+
+/// Strictly validate the arguments after a subcommand: only `allowed`
+/// flags, each exactly once and each followed by a value. Stray
+/// positionals, unknown flags, duplicates and missing values are
+/// rejected. The error message names flags only, never values, so a
+/// stray secret on the command line is not echoed back.
+pub fn check_args(args: &[String], allowed: &[&str]) -> Result<(), ArgError> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !arg.starts_with("--") {
+            return Err(ArgError::new(
+                "unexpected positional argument".to_string(),
+                "remove_positional",
+                None,
+            ));
+        }
+        if !allowed.contains(&arg) {
+            // Value-free: `--bogus=<secret>` ka value kabhi echo
+            // nahi, sirf flag naam (CLI-STRICT-03).
+            let flag = arg.split('=').next().unwrap_or(arg);
+            return Err(ArgError::new(
+                format!("unknown argument {flag}"),
+                "drop_or_correct_flag",
+                Some(flag),
+            ));
+        }
+        if seen.contains(&arg) {
+            return Err(ArgError::new(
+                format!("duplicate argument {arg}"),
+                "keep_one_occurrence",
+                Some(arg),
+            ));
+        }
+        seen.push(arg);
+        // CLI-STRICT-07 (agent16): empty/flag-jaisi value
+        // missing-value hai (pay --hash --ttl-secs mein hash
+        // literal flag banta tha, ttl default par sign hota tha;
+        // bundle --id "" downstream not-found deta tha).
+        match args.get(i + 1) {
+            Some(v) if !v.is_empty() && !(v.starts_with('-') && v.len() > 1) => {}
+            _ => {
+                return Err(ArgError::new(
+                    format!("argument {arg} needs a value"),
+                    "supply_value",
+                    Some(arg),
+                ))
+            }
+        }
+        i += 2;
+    }
+    Ok(())
+}
+
+/// Typed recovery contract for browser/session errors (Agent15).
+///
+/// `retryable` means: resending the *same logical request* is safe
+/// **after** performing `next_step_kind`, because the failure is
+/// known to have happened before any side effect was dispatched
+/// (stale/unknown ref, blocked click, browser never launched), or
+/// the step is a pure re-observation (re-wait). It never means
+/// "retry immediately, blind".
+///
+/// Fail-closed rules:
+/// - Unknown outcome (TIMEOUT, SESSION_CLOSED, NAVIGATION_FAILED,
+///   CLICK_NOT_DELIVERED, PAY_UNKNOWN, INTERNAL_ERROR, ...) is
+///   `retryable: false` with a verify/reconcile next step. A blind
+///   agent must re-observe state before deciding; it must never
+///   auto-retry a request whose side effect may already have landed.
+/// - Policy/bundle/secret refusals are `retryable: false`; the next
+///   step names the approval/provisioning fix, never a bypass.
+/// - Unknown codes return `None`: no invented hint, retryable stays
+///   false at the call site.
+/// - Every string here is a static literal: no argument values, URLs,
+///   page content or secret values can leak through this table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorContract {
+    pub retryable: bool,
+    pub next_step_kind: &'static str,
+    pub next_step_message: &'static str,
+}
+
+const fn spec(retryable: bool, kind: &'static str, msg: &'static str) -> ErrorContract {
+    ErrorContract {
+        retryable,
+        next_step_kind: kind,
+        next_step_message: msg,
+    }
+}
+
+/// Stable code -> (retryable, nextStep) mapping. Codes are never
+/// renamed once shipped; add new codes here, never repurpose one.
+pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
+    Some(match code {
+        // Pre-dispatch staleness: nothing was acted on. Re-discover
+        // (fresh refs / state-diff), then the same logical step is safe.
+        "STALE_REF" | "UNKNOWN_REF" | "REF_CHANGED" | "CLICK_BLOCKED" => spec(
+            true,
+            "rediscover_then_retry",
+            "Re-discover the page to get fresh refs, then retry the step once.",
+        ),
+        "TARGET_NOT_FOUND" => spec(
+            true,
+            "rediscover_or_wait_then_retry",
+            "Wait for the target or re-discover the page, then retry the step once.",
+        ),
+        "DOCUMENT_REPLACED" => spec(
+            true,
+            "rewait_on_new_document",
+            "The document was replaced; wait again on the new document.",
+        ),
+        "AMBIGUOUS_TARGET" => spec(
+            false,
+            "narrow_target",
+            "Narrow the target (use a discover ref) so exactly one element matches.",
+        ),
+        // Unknown outcome: the side effect may have landed. Verify first.
+        "TIMEOUT"
+        | "CDP_TIMEOUT"
+        | "NAVIGATION_FAILED"
+        | "CLICK_NOT_DELIVERED"
+        | "ASSERTION_FAILED"
+        | "INTERNAL_ERROR" => spec(
+            false,
+            "verify_state_before_retry",
+            "Re-observe page state first; retry only if the effect did not happen.",
+        ),
+        "SESSION_CLOSED"
+        | "BROWSER_UNAVAILABLE"
+        | "CDP_EOF"
+        | "CDP_NO_SESSION"
+        | "CDP_CLOSED"
+        | "CDP_INTERRUPTED" => spec(
+            false,
+            "restart_session_verify_state",
+            "Restart the session, re-observe state, then decide; do not blind-retry.",
+        ),
+        // Browser never started: no side effect possible.
+        "BROWSER_LAUNCH_FAILED" => spec(
+            true,
+            "run_sandbox_probe_then_retry",
+            "Run the sandbox probe, fix the launch cause, then retry.",
+        ),
+        "CHROME_NOT_FOUND" => spec(
+            true,
+            "install_chrome_or_set_path",
+            "Install Chrome/Chromium or set NEXUS_CHROME_PATH, then retry.",
+        ),
+        "CHROME_NOT_EXECUTABLE" => spec(
+            true,
+            "make_chrome_executable_or_set_path",
+            "Make the Chrome binary executable or set NEXUS_CHROME_PATH, then retry.",
+        ),
+        "ROOT_FORBIDDEN" => spec(
+            true,
+            "rerun_as_non_root",
+            "Run Nexus as a normal non-root user, then retry. Do not add --no-sandbox.",
+        ),
+        "SANDBOX_PROBE_FAILED"
+        | "SANDBOX_FAILED"
+        | "SANDBOX_UNAVAILABLE"
+        | "SANDBOX_EVIDENCE_MISSING"
+        | "SANDBOX_BROWSER_MISMATCH"
+        | "SANDBOX_RENDERER_UNBOUND" => spec(
+            false,
+            "run_sandbox_probe",
+            "Run the sandbox probe and fix sandboxing; never weaken it to proceed.",
+        ),
+        // Human / policy gates: never auto-retry, never bypass.
+        "HANDOFF_REQUIRED" => spec(
+            false,
+            "human_handoff",
+            "Stop and hand off to the human; do not retry automatically.",
+        ),
+        "PLAIN_FILL_SENSITIVE_FIELD" => spec(
+            false,
+            "use_secret_ref",
+            "Fill sensitive fields only via a secretRef; never send the raw value.",
+        ),
+        "EGRESS_GATE_REQUIRED"
+        | "EGRESS_GATE_FAILED"
+        | "BUNDLE_NOT_ALLOWED"
+        | "BUNDLE_ACTION_NOT_ALLOWED"
+        | "BUNDLE_NOT_APPROVED"
+        | "BUNDLE_EXPIRED" => spec(
+            false,
+            "fix_permission_bundle",
+            "Get an approved permission bundle covering this action; do not bypass the gate.",
+        ),
+        "BUNDLE_BUDGET_EXCEEDED" => spec(
+            false,
+            "request_new_bundle_approval",
+            "Budget exhausted; request a newly approved bundle before spending more.",
+        ),
+        "OBSERVE_FIELD_NOT_ALLOWED" => spec(
+            false,
+            "fix_permission_bundle",
+            "Requested observe field is not declared in this bundle's observeFields grant.",
+        ),
+        "OBSERVE_BUDGET_EXCEEDED" => spec(
+            false,
+            "request_new_bundle_approval",
+            "Observe grant budget exhausted; request a newly approved bundle to read more.",
+        ),
+        "OBSERVE_GENERATION_MISMATCH" => spec(
+            true,
+            "rediscover_then_retry",
+            "Document changed between authorization and observe read; no data returned.",
+        ),
+        "BUNDLE_DUPLICATE_SPEND" => spec(
+            false,
+            "verify_state_before_retry",
+            "This spend already exists; reconcile the ledger, do not spend again.",
+        ),
+        "SECRET_NOT_FOUND" => spec(
+            false,
+            "provision_secret",
+            "Provision the secret into the vault first; never paste its value in a request.",
+        ),
+        "SECRET_HOST_MISMATCH" => spec(
+            false,
+            "verify_secret_host_binding",
+            "Check the secret is bound to this host; do not retry on a mismatched host.",
+        ),
+        "SECRET_ID_INVALID" => spec(
+            false,
+            "fix_secret_id",
+            "Use a valid secret id matching [a-z0-9-]{1,64} without leading or trailing hyphens.",
+        ),
+        "SECRET_VALUE_TOO_SHORT" => spec(
+            false,
+            "provision_secret",
+            "Re-provision the secret with at least 4 characters; never send its value in a request.",
+        ),
+        "SECRET_STORE_CORRUPT" => spec(
+            false,
+            "repair_secret_vault",
+            "Repair or remove the corrupt/symlinked entry in the secret vault before retrying.",
+        ),
+        // Money unknown-outcome: reconcile, never re-pay blind.
+        "PAY_UNKNOWN" | "PAY_STILL_UNKNOWN" => spec(
+            false,
+            "reconcile_before_retry",
+            "Reconcile the payment state first; never re-pay while the outcome is unknown.",
+        ),
+        // Caller input: a corrected request is a new request.
+        "MALFORMED_INPUT" | "INVALID_URL" | "INVALID_CDP_URL" => spec(
+            false,
+            "fix_input",
+            "Correct the malformed input, then send the corrected request.",
+        ),
+        "MISSING_PARAM" => spec(
+            false,
+            "supply_missing_param",
+            "Supply the missing parameter, then send the corrected request.",
+        ),
+        "UNSUPPORTED_OP" => spec(
+            false,
+            "use_supported_op",
+            "Use a supported op; check the op name against the API spec.",
+        ),
+        "OUTPUT_TOO_LARGE" => spec(
+            false,
+            "narrow_request",
+            "Narrow the request (smaller scope/limit) so the response fits.",
+        ),
+        "REPLAY_STEP_FAILURES" => spec(
+            false,
+            "inspect_failed_steps",
+            "Inspect details.failedSteps and re-observe state before re-running steps.",
+        ),
+        // REPLAY-GUARD-01: preflight refusal executed 0 steps;
+        // fix the replay (keys/ops/flags), never resend as-is.
+        "REPLAY_PREFLIGHT_REFUSED"
+        | "FORBIDDEN_IN_REPLAY"
+        | "CONTINUATION_AFTER_FAILURE_FORBIDDEN" => spec(
+            false,
+            "fix_replay_preflight",
+            "Fix details.violations (keys, ops, flags), then send the corrected replay.",
+        ),
+        "MISSING_IDEMPOTENCY_KEY" => spec(
+            false,
+            "supply_idempotency_key",
+            "Add an idempotencyKey to the replay or each effect step, then resend.",
+        ),
+        "DUPLICATE_IDEMPOTENCY_KEY" | "IDEMPOTENCY_KEY_CONFLICT" | "ALREADY_EXECUTED" => spec(
+            false,
+            "verify_state_before_retry",
+            "This idempotency key was already claimed; verify state, do not resubmit the effect.",
+        ),
+        "REPLAY_OUTCOME_UNKNOWN" => spec(
+            false,
+            "verify_state_before_retry",
+            "Effect outcome is unknown; re-observe state and reconcile, never blind-retry.",
+        ),
+        "PRESS_SENSITIVE_FIELD" => spec(
+            false,
+            "use_secret_ref",
+            "Printable press into sensitive focus is refused; fill secrets only via secretRef.",
+        ),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn usage_codes_exit_2_runtime_codes_exit_1() {
+        for code in ["MALFORMED_INPUT", "BUNDLE_INVALID", "LEDGER_INVALID"] {
+            assert_eq!(exit_code_for(code), 2, "{code}");
+        }
+        for code in [
+            "BUNDLE_NOT_FOUND",
+            "BUNDLE_EXISTS",
+            "PLAIN_FILL_SENSITIVE_FIELD",
+            "SOME_FUTURE_CODE",
+        ] {
+            assert_eq!(exit_code_for(code), 1, "{code}");
+        }
+    }
+
+    #[test]
+    fn check_args_accepts_allowed_flags_once() {
+        assert!(check_args(&v(&["--id", "a", "--host", "h"]), &["--id", "--host"]).is_ok());
+        assert!(check_args(&v(&[]), &[]).is_ok());
+    }
+
+    #[test]
+    fn check_args_rejects_extra_args_value_free() {
+        // Unknown flag: named, its value never echoed.
+        let err = check_args(&v(&["--token", "s3cr3t-value"]), &["--id"]).unwrap_err();
+        assert!(
+            err.message.contains("--token") && !err.message.contains("s3cr3t-value"),
+            "{}",
+            err.message
+        );
+        assert_eq!(err.next_step_kind, "drop_or_correct_flag");
+        assert_eq!(err.next_step_flag.as_deref(), Some("--token"));
+        // `--bogus=<secret>` roop mein bhi value echo nahi hoga.
+        let err = check_args(&v(&["--bogus=s3cr3t-value"]), &["--id"]).unwrap_err();
+        assert!(!err.message.contains("s3cr3t-value"), "{}", err.message);
+        assert_eq!(err.next_step_flag.as_deref(), Some("--bogus"));
+        // Stray positional: not echoed at all.
+        let err = check_args(&v(&["s3cr3t-value"]), &["--id"]).unwrap_err();
+        assert!(!err.message.contains("s3cr3t-value"), "{}", err.message);
+        assert_eq!(err.next_step_kind, "remove_positional");
+        assert_eq!(err.next_step_flag, None);
+        // Duplicate and missing value.
+        let err = check_args(&v(&["--id", "a", "--id", "b"]), &["--id"]).unwrap_err();
+        assert_eq!(err.next_step_kind, "keep_one_occurrence");
+        assert_eq!(err.next_step_flag.as_deref(), Some("--id"));
+        let err = check_args(&v(&["--id"]), &["--id"]).unwrap_err();
+        assert_eq!(err.next_step_kind, "supply_value");
+        assert_eq!(err.next_step_flag.as_deref(), Some("--id"));
+        // A flag where a value belongs is consumed as the value by the
+        // existing opt() lookup; check_args must not silently accept a
+        // trailing known flag with no value.
+        assert!(check_args(&v(&["--id", "a", "--host"]), &["--id", "--host"]).is_err());
+    }
+
+    /// Hint replay (fixture only): mechanically applying the typed
+    /// next_step in a test harness must reach a check_args-clean argv.
+    /// Production never auto-applies a hint — any corrected command
+    /// still goes through normal approval. A hint that does not replay
+    /// clean, or that carries a value, fails this gate.
+    #[test]
+    fn next_step_replays_to_clean_args() {
+        fn apply_hint(args: &[String], err: &ArgError) -> Vec<String> {
+            let mut out: Vec<String> = Vec::new();
+            let mut i = 0;
+            match err.next_step_kind {
+                "drop_or_correct_flag" => {
+                    let flag = err.next_step_flag.as_deref().unwrap();
+                    while i < args.len() {
+                        if args[i] == flag {
+                            i += 2; // drop flag + its value
+                        } else {
+                            out.push(args[i].clone());
+                            i += 1;
+                        }
+                    }
+                }
+                "keep_one_occurrence" => {
+                    let flag = err.next_step_flag.as_deref().unwrap();
+                    let mut kept = false;
+                    while i < args.len() {
+                        if args[i] == flag {
+                            if kept {
+                                i += 2;
+                                continue;
+                            }
+                            kept = true;
+                        }
+                        out.push(args[i].clone());
+                        i += 1;
+                    }
+                }
+                "supply_value" => {
+                    out = args.to_vec();
+                    out.push("placeholder".to_string());
+                }
+                "remove_positional" => {
+                    while i < args.len() {
+                        if args[i].starts_with("--") {
+                            out.push(args[i].clone());
+                            if i + 1 < args.len() {
+                                out.push(args[i + 1].clone());
+                            }
+                            i += 2;
+                        } else {
+                            i += 1; // drop the positional, value never read
+                        }
+                    }
+                }
+                other => panic!("unknown next_step kind {other}"),
+            }
+            out
+        }
+
+        let cases: Vec<(Vec<String>, &[&str])> = vec![
+            (v(&["--token", "s3cr3t-value", "--id", "a"]), &["--id"]),
+            (v(&["--id", "a", "--id", "b"]), &["--id"]),
+            (v(&["--id", "a", "--host"]), &["--id", "--host"]),
+            (v(&["stray", "--id", "a"]), &["--id"]),
+        ];
+        for (args, allowed) in cases {
+            let err = check_args(&args, allowed).unwrap_err();
+            assert!(
+                !err.message.contains("s3cr3t-value")
+                    && err.next_step_flag.as_deref() != Some("s3cr3t-value"),
+                "hint must be value-free: {err:?}"
+            );
+            let fixed = apply_hint(&args, &err);
+            assert!(
+                check_args(&fixed, allowed).is_ok(),
+                "hint {:?} did not replay clean for {args:?} -> {fixed:?}",
+                err.next_step_kind
+            );
+        }
+    }
+
+    #[test]
+    fn browser_error_contract_retryable_only_when_pre_dispatch() {
+        // Safe after nextStep: failure known pre-dispatch / re-observe.
+        for code in [
+            "STALE_REF",
+            "UNKNOWN_REF",
+            "REF_CHANGED",
+            "CLICK_BLOCKED",
+            "TARGET_NOT_FOUND",
+            "DOCUMENT_REPLACED",
+            "BROWSER_LAUNCH_FAILED",
+            "CHROME_NOT_FOUND",
+            "CHROME_NOT_EXECUTABLE",
+            "ROOT_FORBIDDEN",
+        ] {
+            let s = error_contract_for(code).unwrap_or_else(|| panic!("{code} unmapped"));
+            assert!(s.retryable, "{code} should be retryable after nextStep");
+        }
+        // Unknown outcome / policy / money: never blind-retry.
+        for code in [
+            "TIMEOUT",
+            "CDP_TIMEOUT",
+            "NAVIGATION_FAILED",
+            "CLICK_NOT_DELIVERED",
+            "SESSION_CLOSED",
+            "BROWSER_UNAVAILABLE",
+            "CDP_EOF",
+            "HANDOFF_REQUIRED",
+            "PLAIN_FILL_SENSITIVE_FIELD",
+            "EGRESS_GATE_FAILED",
+            "BUNDLE_BUDGET_EXCEEDED",
+            "BUNDLE_DUPLICATE_SPEND",
+            "PAY_UNKNOWN",
+            "PAY_STILL_UNKNOWN",
+            "INTERNAL_ERROR",
+            "AMBIGUOUS_TARGET",
+            "MALFORMED_INPUT",
+            "REPLAY_STEP_FAILURES",
+            "REPLAY_PREFLIGHT_REFUSED",
+            "REPLAY_OUTCOME_UNKNOWN",
+            "MISSING_IDEMPOTENCY_KEY",
+            "DUPLICATE_IDEMPOTENCY_KEY",
+            "IDEMPOTENCY_KEY_CONFLICT",
+            "ALREADY_EXECUTED",
+            "FORBIDDEN_IN_REPLAY",
+            "CONTINUATION_AFTER_FAILURE_FORBIDDEN",
+            "PRESS_SENSITIVE_FIELD",
+        ] {
+            let s = error_contract_for(code).unwrap_or_else(|| panic!("{code} unmapped"));
+            assert!(!s.retryable, "{code} must not be blind-retryable");
+        }
+    }
+
+    #[test]
+    fn browser_error_contract_unknown_code_fails_closed() {
+        assert!(error_contract_for("SOME_FUTURE_CODE").is_none());
+        assert!(error_contract_for("").is_none());
+        assert!(error_contract_for("stale_ref").is_none()); // codes are exact
+    }
+
+    #[test]
+    fn browser_error_contract_hints_are_value_free() {
+        // Static literals only: kind is snake_case, message carries no
+        // placeholder/canary/URL that could smuggle a value through.
+        for code in [
+            "STALE_REF",
+            "TIMEOUT",
+            "SESSION_CLOSED",
+            "PAY_UNKNOWN",
+            "SECRET_NOT_FOUND",
+            "PLAIN_FILL_SENSITIVE_FIELD",
+            "ROOT_FORBIDDEN",
+        ] {
+            let s = error_contract_for(code).unwrap();
+            assert!(
+                s.next_step_kind
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{} kind not snake_case",
+                s.next_step_kind
+            );
+            for bad in ["s3cr3t", "CANARY", "http://", "https://", "{", "}", "%s"] {
+                assert!(
+                    !s.next_step_message.contains(bad) && !s.next_step_kind.contains(bad),
+                    "{code} hint leaks {bad}"
+                );
+            }
+            assert!(s.next_step_message.len() <= 160, "{code} hint unbounded");
+        }
+        // Existing shipped kinds are preserved verbatim.
+        assert_eq!(
+            error_contract_for("ROOT_FORBIDDEN").unwrap().next_step_kind,
+            "rerun_as_non_root"
+        );
+        assert_eq!(
+            error_contract_for("CHROME_NOT_FOUND")
+                .unwrap()
+                .next_step_kind,
+            "install_chrome_or_set_path"
+        );
+    }
+
+    #[test]
+    fn blind_agent_recovery_decision_table() {
+        // A context-blind agent sees only {code, retryable, nextStep.kind}.
+        // Its only safe moves: retry-once-after-nextStep iff retryable,
+        // else stop/verify/handoff. Simulate that policy over the table.
+        fn blind_move(code: &str) -> &'static str {
+            match error_contract_for(code) {
+                Some(s) if s.retryable => "next_step_then_retry_once",
+                Some(s) if s.next_step_kind == "human_handoff" => "stop_handoff",
+                Some(s)
+                    if s.next_step_kind.contains("verify")
+                        || s.next_step_kind.contains("reconcile")
+                        || s.next_step_kind.contains("inspect") =>
+                {
+                    "stop_verify_state"
+                }
+                Some(_) => "stop_fix_then_new_request",
+                None => "stop_unknown_code",
+            }
+        }
+        assert_eq!(blind_move("STALE_REF"), "next_step_then_retry_once");
+        assert_eq!(blind_move("DOCUMENT_REPLACED"), "next_step_then_retry_once");
+        assert_eq!(blind_move("TIMEOUT"), "stop_verify_state");
+        assert_eq!(blind_move("SESSION_CLOSED"), "stop_verify_state");
+        assert_eq!(blind_move("PAY_UNKNOWN"), "stop_verify_state");
+        assert_eq!(blind_move("HANDOFF_REQUIRED"), "stop_handoff");
+        assert_eq!(blind_move("AMBIGUOUS_TARGET"), "stop_fix_then_new_request");
+        assert_eq!(blind_move("SOME_FUTURE_CODE"), "stop_unknown_code");
+    }
+}

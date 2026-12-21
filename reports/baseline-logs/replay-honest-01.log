@@ -1,0 +1,10 @@
+PASS partial ok:false False
+PASS code REPLAY_STEP_FAILURES 
+PASS failedSteps [2] 
+PASS result counts 
+PASS all 3 step records kept 
+PASS compact ok:false+failedSteps {"error": {"code": "REPLAY_STEP_FAILURES", "details": {"failedSteps": [2], "stepsFailed": 1, "stepsSucceeded": 2, "stepsTotal": 3}, "message": "Replay finished with 1 of 3 step(s) failed"}, "id": "r1"
+PASS terse error code+failedSteps {"e": {"c": "REPLAY_STEP_FAILURES", "d": {"failedSteps": [2], "stepsFailed": 1, "stepsSucceeded": 2, "stepsTotal": 3}, "m": "Replay finished with 1 of 3 step(s) failed"}, "i": "r1", "o": "replay"}
+PASS all-pass ok:true 
+PASS stopOnFailure:true unchanged 
+9/9

@@ -1,0 +1,96 @@
+
+> nexus-browser-runtime@0.1.0 test:unit
+> node --test test/unit.test.js test/isolation.test.js test/input.test.js test/gate-scripts.test.js test/wait-replacement.test.js
+
+✔ check-chrome fails closed when --version fails (8.991886ms)
+✔ check-chrome passes when --version succeeds (7.856992ms)
+✔ check-chrome fails when explicit path does not exist (4.24744ms)
+✔ Dockerfile provides C toolchain for ring and gate-accessible cargo (1.908898ms)
+✔ gate.sh resolves cargo from CARGO_HOME, not only $HOME (0.362454ms)
+✔ check-chrome fails when --version exits 0 with the wrong pinned version (45.080113ms)
+✔ check-chrome passes only on exact pinned version, not a prefix match (10.598299ms)
+✔ check-chrome fails when --version exits 0 with no numeric version (5.986091ms)
+✔ Dockerfile pins the expected Chrome version into the gate environment (0.320161ms)
+✔ sigterm verifier: zombie pid is not cleanup (allPidsGone) (11.620815ms)
+✔ sigterm verifier: wait-pending confirmed only when ping stays blocked (89.002205ms)
+✔ verifier fixtures are least-privilege (no world-writable/readable temp) (10.53883ms)
+✔ sigterm verifier: wait marker is request-id exact (0.545059ms)
+✔ malformed interactive JSON does not echo secret canaries and keeps MALFORMED_INPUT (1.145ms)
+✔ malformed replay JSONL does not echo secret canaries and preserves lineNumber (0.412509ms)
+✔ CLI JSONL mode does not echo secret canaries on malformed JSON (120.618004ms)
+✔ CLI --params and --params-file do not echo secret canaries on malformed JSON (340.911503ms)
+✔ substituteParams copies __proto__ as own property without mutating prototype (2.506415ms)
+✔ executor rejects nested replay steps after substitution with MALFORMED_INPUT and failedStep (3.563693ms)
+✔ isolation: buildIsolatedEnv uses minimal safe headless allowlist and 0700 private dirs (46.017951ms)
+✔ isolation: long session path uses short 0700 /tmp/nx-* TMPDIR, preserves HOME, and cleans up (2.813336ms)
+✔ security: rejects URL userinfo and redacts CDP endpoint secrets (1.378711ms)
+✔ launch timeout stays strictly inside the operation deadline (0.211247ms)
+✔ driver CDP isolation: never exposes CDP endpoint secrets in getInfo, ping, or launch errors (701.726954ms)
+✔ driver discovery, extraction, assertion, and fill error isolation with PlaywrightBrowserDriver (8.826528ms)
+✖ real Chrome sandboxed launch probe: preserves chromiumSandbox, scrubs canary env, cleans up session dirs (159.152203ms)
+✔ security: validates navigation and loopback-only CDP URLs (1.730629ms)
+✔ security: sanitizes and bounds untrusted page text (0.3859ms)
+✔ metrics: enforces sample thresholds for p50, p95, p99, and p99.9 (0.992501ms)
+✔ isolation: creates private 0700 dirs, isolated env, and cleans up (13.100277ms)
+✔ protocol & replay: interactive parsing, JSONL parsing, and parameter substitution (1.542658ms)
+✔ executor (mock driver): full workflow, replay, stale refs, duplicates, timeouts, aborted batch (150.664514ms)
+✔ CLI (mock mode): JSONL stream, malformed input, and EOF temp-dir cleanup (145.718715ms)
+✔ CLI (mock mode): interactive REPL commands and SIGINT cleanup (266.516739ms)
+✔ PlaywrightBrowserDriver: monotonic refs across rediscovery/navigation/reset and sandbox metadata (2.368237ms)
+✔ compactResponse: preserves actionable fields, untrusted flags, and replay stopOnFailure=false failures (11.487104ms)
+✔ CLI (mock mode): JSONL normal vs --compact including malformed JSON (166.514612ms)
+✔ CLI (mock mode): replay success and failure normal vs --compact (247.632585ms)
+✔ benchmark: assessTargetBudgets never passes with errors or zero samples (0.635644ms)
+✔ benchmark: synthetic real-browser error accounting, comparable ops, and partial failure status (5.784138ms)
+✔ benchmark CLI: --protocol-only succeeds without Chrome and failed real run exits nonzero with JSON (925.821553ms)
+✔ benchmark protocol: validates setup replies, stdio response IDs, separate fill/extract bytes, and private per-run dirs (73.816746ms)
+✔ wait lifecycle: foreign replacement mid-wait stops with value-free DOCUMENT_REPLACED (63.514722ms)
+✔ wait lifecycle: same-document slow load passes without false failure (34.930156ms)
+✔ wait lifecycle: same-origin replacement reports origin_changed=false (63.700551ms)
+✔ wait lifecycle: unreplaced loading document times out as TIMEOUT (62.034569ms)
+✔ document identity helper: replacement decision mirrors native contract (38.303052ms)
+ℹ tests 47
+ℹ suites 0
+ℹ pass 46
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2579.992118
+
+✖ failing tests:
+
+test at test/isolation.test.js:696:1
+✖ real Chrome sandboxed launch probe: preserves chromiumSandbox, scrubs canary env, cleans up session dirs (159.152203ms)
+  AssertionError [ERR_ASSERTION]: Unexpected Chrome launch failure: Failed to initialize Chrome: browserType.launch: Target page, context or browser has been closed
+  Browser logs:
+  Chromium sandboxing failed!
+  ================================
+  To avoid the sandboxing issue, do either of the following:
+    - (preferred): Configure your environment to support sandboxing
+    - (alternative): Launch Chromium without sandbox using 'chromiumSandbox: false' option
+  ================================
+  
+  Call log:
+    - <launching> /opt/google/chrome/chrome --disable-field-trial-config --disable-background-networking --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-back-forward-cache --disable-breakpad --disable-component-extensions-with-background-pages --disable-component-update --no-default-browser-check --disable-default-apps --disable-dev-shm-usage --disable-edgeupdater --disable-extensions --disable-features=AvoidUnnecessaryBeforeUnloadCheckSync,DestroyProfileOnBrowserClose,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable,LensOverlay,MediaRouter,PaintHolding,SuppressFullscreenFromUnfocusedView,ThirdPartyStoragePartitioning,AvoidCorsURLLoaderRestartOnRedirect,TcpPortRandomizationWin,OptimizationHints,NetworkTimeServiceQuerying,AimEnabled,PreconnectToSearch,msForceBrowserSignIn,msEdgeUpdateLaunchServicesPreferredVersion --enable-features=CDPScreenshotNewSurface,SkipListAccountsWithoutGaiaCookies --allow-pre-commit-input --disable-hang-monitor --disable-ipc-flooding-protection --disable-popup-blocking --disable-prompt-on-repost --disable-renderer-backgrounding --disable-updater-scheduler --force-color-profile=srgb --metrics-recording-only --optimization-guide-performance-class=8 --no-first-run --password-store=basic --use-mock-keychain --no-service-autorun --disable-search-engine-choice-screen --unsafely-disable-devtools-self-xss-warnings --enable-unsafe-swiftshader --edge-skip-compat-layer-relaunch --disable-stack-profiler --disable-infobars --disable-sync --do-not-de-elevate --headless --hide-scrollbars --mute-audio --blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4 --no-first-run --no-default-browser-check --disable-background-networking --disable-sync --user-data-dir=/tmp/playwright_chromiumdev_profile-A7Ehr5 --remote-debugging-pipe --no-startup-window
+    - <launched> pid=3300
+    - [pid=3300][err] [1219/040211.386406:WARNING:chrome/app/chrome_main_linux.cc:84] Read channel stable from /opt/google/chrome/CHROME_VERSION_EXTRA
+    - [pid=3300][err] [3300:3300:1219/040211.436717:ERROR:content/browser/zygote_host/zygote_host_impl_linux.cc:118] Running as root without --no-sandbox is not supported. See https://crbug.com/638180.
+    - [pid=3300] <gracefully close start>
+    - [pid=3300] <kill>
+    - [pid=3300] <will force kill>
+    - [pid=3300] <process did exit: exitCode=1, signal=null>
+    - [pid=3300] starting temporary directories cleanup
+    - [pid=3300] finished temporary directories cleanup
+    - [pid=3300] <gracefully close end>
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/isolation.test.js:718:14)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }

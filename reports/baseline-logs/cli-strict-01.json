@@ -1,0 +1,173 @@
+{
+ "passed": 14,
+ "total": 14,
+ "results": [
+  {
+   "argv": [
+    "schedule",
+    "list"
+   ],
+   "rc": 0,
+   "want": 0,
+   "ok": true,
+   "head": "{\"modelCalls\":0,\"ok\":true,\"op\":\"schedule-list\",\"result\":{\"count\":0,\"jobs\":[]}}\n"
+  },
+  {
+   "argv": [
+    "schedule",
+    "list",
+    "extra"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"SCHEDULE_INVALID\",\"message\":\"unexpected argument: extra\",\"retryable\":false},\"id\":null,\"modelCalls\":0,\""
+  },
+  {
+   "argv": [
+    "schedule",
+    "run-due",
+    "--force"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"SCHEDULE_INVALID\",\"message\":\"unknown argument: --force\",\"retryable\":false},\"id\":null,\"modelCalls\":0,\"o"
+  },
+  {
+   "argv": [
+    "schedule",
+    "remove",
+    "a",
+    "b"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"SCHEDULE_INVALID\",\"message\":\"unexpected argument: b\",\"retryable\":false},\"id\":null,\"modelCalls\":0,\"ok\":"
+  },
+  {
+   "argv": [
+    "schedule",
+    "add",
+    "j",
+    "--every",
+    "1h",
+    "--every",
+    "2h",
+    "--file",
+    "r.jsonl"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"SCHEDULE_INVALID\",\"message\":\"duplicate argument: --every\",\"retryable\":false},\"id\":null,\"modelCalls\":0,"
+  },
+  {
+   "argv": [
+    "ledger",
+    "list"
+   ],
+   "rc": 0,
+   "want": 0,
+   "ok": true,
+   "head": "{\"modelCalls\":0,\"ok\":true,\"op\":\"ledger-delta\",\"result\":{\"activeClaims\":[],\"count\":0,\"lastSeq\":0,\"notes\":[]}}\n"
+  },
+  {
+   "argv": [
+    "ledger",
+    "list",
+    "extra"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"LEDGER_INVALID\",\"message\":\"unexpected argument: extra\",\"retryable\":false},\"id\":null,\"modelCalls\":0,\"ok"
+  },
+  {
+   "argv": [
+    "ledger",
+    "delta",
+    "--since",
+    "3"
+   ],
+   "rc": 0,
+   "want": 0,
+   "ok": true,
+   "head": "{\"modelCalls\":0,\"ok\":true,\"op\":\"ledger-delta\",\"result\":{\"activeClaims\":[],\"count\":0,\"lastSeq\":3,\"notes\":[]}}\n"
+  },
+  {
+   "argv": [
+    "ledger",
+    "delta",
+    "--sinec",
+    "3"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"LEDGER_INVALID\",\"message\":\"unknown argument: --sinec\",\"retryable\":false},\"id\":null,\"modelCalls\":0,\"ok\""
+  },
+  {
+   "argv": [
+    "ledger",
+    "search",
+    "q1",
+    "q2"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"LEDGER_INVALID\",\"message\":\"unexpected argument: q2\",\"retryable\":false},\"id\":null,\"modelCalls\":0,\"ok\":f"
+  },
+  {
+   "argv": [
+    "ledger",
+    "claim",
+    "--agent",
+    "a",
+    "--scope",
+    "https://x.test/",
+    "--agent",
+    "b"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "{\"error\":{\"code\":\"LEDGER_INVALID\",\"message\":\"duplicate argument: --agent\",\"retryable\":false},\"id\":null,\"modelCalls\":0,\"o"
+  },
+  {
+   "argv": [
+    "trade",
+    "demo"
+   ],
+   "rc": 0,
+   "want": 0,
+   "ok": true,
+   "head": "{\"afterKill\":\"TRADE_KILL_SWITCH\",\"committedNotionalMinor\":500000,\"duplicate\":{\"clientOrderId\":\"demo-1\",\"duplicate\":true,"
+  },
+  {
+   "argv": [
+    "trade",
+    "demo",
+    "extra"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "usage: nexus trade demo|paper|strategy|journal-submit|journal-recover\n"
+  },
+  {
+   "argv": [
+    "trade",
+    "strategy",
+    "demo",
+    "extra"
+   ],
+   "rc": 2,
+   "want": 2,
+   "ok": true,
+   "head": "usage: nexus trade strategy demo|journal <path> status|approve --plan-id <id>|queue|settle|kill\n"
+  }
+ ]
+}

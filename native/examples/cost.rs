@@ -56,10 +56,7 @@ fn dispatch_stub(cmd: &Value) -> Result<u64, &'static str> {
                 .get("target")
                 .and_then(Value::as_str)
                 .ok_or("missing target")?;
-            let timeout_ms = obj
-                .get("timeoutMs")
-                .and_then(Value::as_u64)
-                .unwrap_or(5000);
+            let timeout_ms = obj.get("timeoutMs").and_then(Value::as_u64).unwrap_or(5000);
             Ok(timeout_ms + target.len() as u64 + id.len() as u64)
         }
         "fill" => {
@@ -87,7 +84,7 @@ fn dispatch_stub(cmd: &Value) -> Result<u64, &'static str> {
 fn nearest_rank(sorted_ns: &[u64], num: usize, den: usize) -> f64 {
     let n = sorted_ns.len();
     assert!(n > 0, "cannot compute percentile of empty slice");
-    let rank_1based = (n * num + den - 1) / den;
+    let rank_1based = (n * num).div_ceil(den);
     let idx = rank_1based.saturating_sub(1).min(n - 1);
     (sorted_ns[idx] as f64) / 1_000.0
 }

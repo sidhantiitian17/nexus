@@ -12,13 +12,17 @@
     "build:native": "bash ./scripts/native-build.sh",
     "test:native": "bash ./scripts/native-test.sh",
     "bench:native": "node bench/native-oracle.mjs",
-    "test:unit": "node --test test/unit.test.js test/isolation.test.js test/input.test.js",
+    "test:unit": "node --test test/unit.test.js test/isolation.test.js test/input.test.js test/gate-scripts.test.js test/wait-replacement.test.js test/error-contract.test.js test/capture-capname.test.js",
     "test:e2e": "node --test test/browser.e2e.test.js",
     "test:worker": "node --test test/deployment.test.js test/stages.test.js test/worker.test.js test/pipes.test.js",
-    "test": "node --test test/unit.test.js test/isolation.test.js test/input.test.js test/browser.e2e.test.js",
+    "test": "node --test test/unit.test.js test/isolation.test.js test/input.test.js test/browser.e2e.test.js test/gate-scripts.test.js",
     "bench": "node ./bench/benchmark.js",
     "bench:stages": "node ./bench/stages.js",
-    "package:worker": "node ./scripts/package-worker.mjs"
+    "package:worker": "node ./scripts/package-worker.mjs",
+    "package:payload": "bash ./scripts/package-install.sh",
+    "nexus:install": "bash ./scripts/install.sh",
+    "nexus:uninstall": "bash ./scripts/uninstall.sh",
+    "test:install": "bash ./scripts/test-install.sh && python3 -m unittest discover -s scripts -p 'test_nexus_uninstall.py'"
   },
   "dependencies": {
     "playwright-core": "^1.52.0"

@@ -1,0 +1,66 @@
+{
+ "fixture": "cross-process journal proof, local file venue, no real money",
+ "submit": {
+  "committedNotionalMinor": 500000,
+  "ok": true,
+  "phase": "submit",
+  "receipt": {
+   "clientOrderId": "journal-demo-1",
+   "duplicate": false,
+   "notionalMinor": 500000,
+   "state": "UNKNOWN"
+  },
+  "venueSubmits": 1
+ },
+ "recover": {
+  "committedNotionalMinor": 500000,
+  "duplicate": {
+   "clientOrderId": "journal-demo-1",
+   "duplicate": true,
+   "notionalMinor": 500000,
+   "state": "UNKNOWN"
+  },
+  "ok": true,
+  "phase": "recover",
+  "reconciled": {
+   "clientOrderId": "journal-demo-1",
+   "duplicate": false,
+   "notionalMinor": 500000,
+   "state": "FILLED"
+  },
+  "recoveredState": "UNKNOWN",
+  "venueSubmits": 1
+ },
+ "recoverAgain": {
+  "committedNotionalMinor": 500000,
+  "duplicate": {
+   "clientOrderId": "journal-demo-1",
+   "duplicate": true,
+   "notionalMinor": 500000,
+   "state": "FILLED"
+  },
+  "ok": true,
+  "phase": "recover",
+  "reconciled": {
+   "clientOrderId": "journal-demo-1",
+   "duplicate": false,
+   "notionalMinor": 500000,
+   "state": "FILLED"
+  },
+  "recoveredState": "FILLED",
+  "venueSubmits": 1
+ },
+ "journalMode": "0o600",
+ "checks": {
+  "submit_unknown": true,
+  "recovered_unknown": true,
+  "duplicate_no_dispatch": true,
+  "reconciled_filled": true,
+  "committed_held": true,
+  "third_process_still_one_submit": true,
+  "journal_0600": true,
+  "exit_codes_zero": true
+ },
+ "passed": 8,
+ "total": 8
+}

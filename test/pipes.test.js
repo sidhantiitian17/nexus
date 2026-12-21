@@ -297,7 +297,11 @@ test('supervisor CLI & worker: immutable CLI flags only and browserStages requir
   //    Must run runSandboxProbe first; if sandbox fails, fails closed with SANDBOX_FAILED without running browserStages
   const proc = spawn(
     process.execPath,
-    [path.join(ROOT, 'worker', 'supervisor.js'), '--grant', 'browserStages'],
+    // browserStages runs the sandbox probe plus a multi-launch benchmark;
+    // on constrained hardware that legitimately exceeds the 30s default.
+    // This test verifies grant/probe gating, not speed, so give it a
+    // budget that cannot mask the outcome as TIMEOUT.
+    [path.join(ROOT, 'worker', 'supervisor.js'), '--grant', 'browserStages', '--timeout-ms', '120000'],
     { stdio: ['pipe', 'pipe', 'pipe'] }
   );
   proc.stdin.end(`${JSON.stringify({ id: 'stages-1', op: 'browserStages' })}\n`);

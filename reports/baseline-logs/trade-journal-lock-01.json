@@ -1,0 +1,11 @@
+{
+  "checks": {
+    "initial_submit_unknown": true,
+    "second_process_locked": true,
+    "venue_untouched_while_locked": true,
+    "recover_after_release": true,
+    "journal_0600": true
+  },
+  "lockedRefusalMs": 5.03,
+  "pass": true
+}

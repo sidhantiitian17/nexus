@@ -1,0 +1,56 @@
+{
+ "mode": "PAPER",
+ "realMoney": false,
+ "checks": [
+  {
+   "name": "queue process: approved+queued pending=1",
+   "pass": true,
+   "detail": "{\"cashMinor\":10000,\"equityMinor\":10000,\"journalKinds\":[\"approved\",\"mark\",\"trigger\",\"order_queued\"],\"killed\":false,\"mode\":\"PAPER\",\"pending\":1,\"positions\":[],\"queued\":true,\"realMoney\":false,\"step\":\"queu"
+  },
+  {
+   "name": "journal 0600",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "settle process: fill 999 cash 7003 pending 0",
+   "pass": true,
+   "detail": "{\"cashMinor\":7003,\"equityMinor\":10000,\"fillPriceMinor\":999,\"journalKinds\":[\"approved\",\"mark\",\"trigger\",\"order_queued\",\"mark\",\"pending_settled\"],\"killed\":false,\"mode\":\"PAPER\",\"pending\":0,\"positions\":[{"
+  },
+  {
+   "name": "status process: cash 7003 equity 10000 pos qty 3",
+   "pass": true,
+   "detail": "{\"cashMinor\":7003,\"equityMinor\":10000,\"journalKinds\":[\"approved\",\"mark\",\"trigger\",\"order_queued\",\"mark\",\"pending_settled\"],\"killed\":false,\"mode\":\"PAPER\",\"pending\":0,\"positions\":[{\"costBasisMinor\":2997"
+  },
+  {
+   "name": "audit kinds replay",
+   "pass": true,
+   "detail": "['approved', 'mark', 'trigger', 'order_queued', 'mark', 'pending_settled']"
+  },
+  {
+   "name": "second queue refused ALREADY_APPROVED",
+   "pass": true,
+   "detail": "STRATEGY_ALREADY_APPROVED"
+  },
+  {
+   "name": "kill process rc0",
+   "pass": true,
+   "detail": ""
+  },
+  {
+   "name": "killed durable across processes",
+   "pass": true,
+   "detail": ""
+  }
+ ],
+ "passed": 8,
+ "total": 8,
+ "journalBytes": 2819,
+ "journalRecords": 9,
+ "statusProcessMs": {
+  "n": 20,
+  "p50": 1.21,
+  "min": 1.12,
+  "note": "process start + replay, VM shared CPU"
+ }
+}

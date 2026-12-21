@@ -12,20 +12,19 @@ npm-debug.log*
 *.swp
 *.swo
 
-# Local configuration, personal assistants and credentials
+# Secrets and credentials — never commit
 .aws/
-.codex/
-.agents/
 .env
 .env.*
 *.pem
 *.key
-*.p12
-*.log
-__pycache__/
-*.pyc
-target/
-research/browse/
+id_rsa*
+credentials
 
-.nexus/
-.venv/
+# Build outputs
+native/target/
+nexus-slim.tar.gz
+
+# Claude Code Stop-hook local state
+.claude/.stop-hook-pass
+.claude/.stop-hook-last.log

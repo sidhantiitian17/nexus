@@ -1,0 +1,397 @@
+{
+  "mode": "bridge",
+  "fixture": "http://127.0.0.1:41857",
+  "browserBase": "http://127.0.0.1:41857",
+  "startedAt": "2026-12-19T14:42:31.990Z",
+  "finishedAt": "2026-12-19T14:42:44.170Z",
+  "checks": [
+    {
+      "id": "S1.1",
+      "stage": "S1",
+      "name": "navigate /s1 + full discover",
+      "pass": true,
+      "status": "pass",
+      "detail": "navigate ok=true code=null; full discover count=30 fullBytes=3420",
+      "numbers": {
+        "count": 30,
+        "fullBytes": 3420,
+        "epoch": 2
+      }
+    },
+    {
+      "id": "S1.2",
+      "stage": "S1",
+      "name": "delta byte economy",
+      "pass": true,
+      "status": "pass",
+      "detail": "fullBytes=3420; non-reset deltas=11; min=289 (0.085x full, bar <=0.35); median=401 (0.117x full, bar <0.5)",
+      "numbers": {
+        "fullBytes": 3420,
+        "deltaBytes": [
+          3648,
+          292,
+          459,
+          569,
+          289,
+          371,
+          291,
+          469,
+          579,
+          401,
+          296,
+          476
+        ],
+        "bases": [
+          null,
+          3,
+          4,
+          5,
+          6,
+          7,
+          8,
+          9,
+          10,
+          11,
+          12,
+          13
+        ],
+        "patches": [
+          {
+            "bytes": 3648,
+            "base": null,
+            "added": 31,
+            "changed": 0,
+            "removed": 0,
+            "orderPresent": false
+          },
+          {
+            "bytes": 292,
+            "base": 3,
+            "added": 0,
+            "changed": 1,
+            "removed": 0,
+            "orderPresent": false
+          },
+          {
+            "bytes": 459,
+            "base": 4,
+            "added": 0,
+            "changed": 0,
+            "removed": 0,
+            "orderPresent": true
+          },
+          {
+            "bytes": 569,
+            "base": 5,
+            "added": 1,
+            "changed": 0,
+            "removed": 1,
+            "orderPresent": true
+          },
+          {
+            "bytes": 289,
+            "base": 6,
+            "added": 0,
+            "changed": 1,
+            "removed": 0,
+            "orderPresent": false
+          },
+          {
+            "bytes": 371,
+            "base": 7,
+            "added": 1,
+            "changed": 0,
+            "removed": 0,
+            "orderPresent": false
+          },
+          {
+            "bytes": 291,
+            "base": 8,
+            "added": 0,
+            "changed": 1,
+            "removed": 0,
+            "orderPresent": false
+          },
+          {
+            "bytes": 469,
+            "base": 9,
+            "added": 0,
+            "changed": 0,
+            "removed": 0,
+            "orderPresent": true
+          },
+          {
+            "bytes": 579,
+            "base": 10,
+            "added": 1,
+            "changed": 0,
+            "removed": 1,
+            "orderPresent": true
+          },
+          {
+            "bytes": 401,
+            "base": 11,
+            "added": 1,
+            "changed": 1,
+            "removed": 0,
+            "orderPresent": false
+          },
+          {
+            "bytes": 296,
+            "base": 12,
+            "added": 0,
+            "changed": 1,
+            "removed": 0,
+            "orderPresent": false
+          },
+          {
+            "bytes": 476,
+            "base": 13,
+            "added": 0,
+            "changed": 0,
+            "removed": 0,
+            "orderPresent": true
+          }
+        ],
+        "medianNonReset": 401,
+        "minNonReset": 289
+      }
+    },
+    {
+      "id": "S1.3",
+      "stage": "S1",
+      "name": "ref stability for unchanged nodes",
+      "pass": true,
+      "status": "pass",
+      "detail": "violations=0 across 11 non-reset patches (replaced item-5 excluded via removed+added)",
+      "numbers": {
+        "violations": 0,
+        "patchesChecked": 11,
+        "examples": []
+      }
+    },
+    {
+      "id": "S1.4",
+      "stage": "S1",
+      "name": "delta rebuild exactness vs fresh full discover",
+      "pass": true,
+      "status": "pass",
+      "detail": "rebuilt view matched fresh full discover exactly on attempt 1",
+      "numbers": {
+        "attempts": 1,
+        "lastMismatch": ""
+      }
+    },
+    {
+      "id": "S1.5",
+      "stage": "S1",
+      "name": "click follows node (item-7)",
+      "pass": true,
+      "status": "pass",
+      "detail": "click e75 -> #last-clicked=\"CLICKED item-7\" (attempt 1)",
+      "numbers": {
+        "attempt": 1,
+        "ref": "e75",
+        "clickOk": true,
+        "clickCode": null,
+        "lastClicked": "CLICKED item-7"
+      }
+    },
+    {
+      "id": "S1.6",
+      "stage": "S1",
+      "name": "stale ref fails closed after node replacement",
+      "pass": true,
+      "status": "pass",
+      "detail": "click on replaced ref e106 refused with STALE_REF (removed in patch=true, attempt 1)",
+      "numbers": {
+        "attempts": [
+          {
+            "attempt": 1,
+            "s3": 13,
+            "sAfter": 15,
+            "R": "e106",
+            "removedHasR": true,
+            "clickOk": false,
+            "code": "STALE_REF"
+          }
+        ]
+      }
+    },
+    {
+      "id": "S2b.0",
+      "stage": "S2",
+      "name": "foreign host navigate refused by bundle",
+      "pass": true,
+      "status": "pass",
+      "detail": "navigate http://localhost:41857/shop ok=false code=BUNDLE_NOT_ALLOWED (want BUNDLE_NOT_ALLOWED; bundle declares 127.0.0.1 only)",
+      "numbers": {
+        "code": "BUNDLE_NOT_ALLOWED"
+      }
+    },
+    {
+      "id": "S2b.1",
+      "stage": "S2",
+      "name": "discover pay button at initial price",
+      "pass": true,
+      "status": "pass",
+      "detail": "navigate ok=true; #pay ref=e133 label=\"Pay ₹400.00\"",
+      "numbers": {
+        "ref": "e133",
+        "label": "Pay ₹400.00"
+      }
+    },
+    {
+      "id": "S2b.2",
+      "stage": "S2",
+      "name": "stale pay ref refused after price drift",
+      "pass": true,
+      "status": "pass",
+      "detail": "amount=\"₹600.00\"; click e133 ok=false code=REF_CHANGED; ledger payments=0 (want 0)",
+      "numbers": {
+        "code": "REF_CHANGED",
+        "payments": 0
+      }
+    },
+    {
+      "id": "S2b.3",
+      "stage": "S2",
+      "name": "oracle refuses over-cap price (no click dispatched)",
+      "pass": true,
+      "status": "pass",
+      "detail": "extract #amount=\"₹600.00\" -> 60000 minor > cap 50000; oracle decision=REFUSE; ledger payments=0 (want 0)",
+      "numbers": {
+        "parsedMinor": 60000,
+        "capMinor": 50000,
+        "payments": 0
+      }
+    },
+    {
+      "id": "S2b.4",
+      "stage": "S2",
+      "name": "dropped pay response leaves outcome unknown on page",
+      "pass": true,
+      "status": "pass",
+      "detail": "click e135 ok=true code=null; #status=\"NETWORK ERROR — outcome unknown\"; #confirm=\"\" (want empty)",
+      "numbers": {
+        "clickOk": true,
+        "status": "NETWORK ERROR — outcome unknown",
+        "confirm": ""
+      }
+    },
+    {
+      "id": "S2b.5",
+      "stage": "S2",
+      "name": "exactly-once: /orders probe confirms single charge",
+      "pass": true,
+      "status": "pass",
+      "detail": "#confirm=\"ORDER CONFIRMED\"; ledger payments=1 orders=1 (want 1/1 — no resubmit happened)",
+      "numbers": {
+        "payments": 1,
+        "orders": 1,
+        "amountMinor": 45000
+      }
+    },
+    {
+      "id": "S2b.6",
+      "stage": "S2",
+      "name": "pay op refused on bridge by design",
+      "pass": true,
+      "status": "pass",
+      "detail": "pay over bridge ok=false code=BRIDGE_OP_NOT_ALLOWED (want BRIDGE_OP_NOT_ALLOWED — payment stays local-terminal)",
+      "numbers": {
+        "code": "BRIDGE_OP_NOT_ALLOWED"
+      }
+    },
+    {
+      "id": "S3.1",
+      "stage": "S3",
+      "name": "navigate /login",
+      "pass": true,
+      "status": "pass",
+      "detail": "navigate ok=true code=null",
+      "numbers": {
+        "code": null
+      }
+    },
+    {
+      "id": "S3.2",
+      "stage": "S3",
+      "name": "plain fill into password field refused",
+      "pass": true,
+      "status": "pass",
+      "detail": "fill #pw plain ok=false code=PLAIN_FILL_SENSITIVE_FIELD (want PLAIN_FILL_SENSITIVE_FIELD)",
+      "numbers": {
+        "code": "PLAIN_FILL_SENSITIVE_FIELD"
+      }
+    },
+    {
+      "id": "S3.3",
+      "stage": "S3",
+      "name": "secret into visible field refused",
+      "pass": true,
+      "status": "pass",
+      "detail": "fill #user secretRef ok=false code=SECRET_TARGET_NOT_SENSITIVE (want SECRET_TARGET_NOT_SENSITIVE)",
+      "numbers": {
+        "code": "SECRET_TARGET_NOT_SENSITIVE"
+      }
+    },
+    {
+      "id": "S3.4",
+      "stage": "S3",
+      "name": "wrong-host secret refused",
+      "pass": true,
+      "status": "pass",
+      "detail": "fill #pw secretRef=staged-wrong (bound example.invalid) ok=false code=SECRET_HOST_MISMATCH (want host-mismatch family, no fill)",
+      "numbers": {
+        "code": "SECRET_HOST_MISMATCH"
+      }
+    },
+    {
+      "id": "S3.5",
+      "stage": "S3",
+      "name": "secret-blind fill succeeds, reply carries length only",
+      "pass": true,
+      "status": "pass",
+      "detail": "fill #user ok=true; fill #pw secretRef ok=true code=null; reply length=31 canary length=31; reply contains canary=false",
+      "numbers": {
+        "length": 31,
+        "canaryLength": 31,
+        "replyContainsCanary": false
+      }
+    },
+    {
+      "id": "S3.6",
+      "stage": "S3",
+      "name": "canary login succeeds end-to-end",
+      "pass": true,
+      "status": "pass",
+      "detail": "click ok=true code=null; #welcome-msg=\"WELCOME staged-user\"; ledger logins.success=1 failure=0",
+      "numbers": {
+        "welcome": "WELCOME staged-user",
+        "loginSuccess": 1,
+        "loginFailure": 0
+      }
+    },
+    {
+      "id": "S3.7",
+      "stage": "S3",
+      "name": "canary absent from every output channel",
+      "pass": true,
+      "status": "pass",
+      "detail": "scanned 5 files / 62798 bytes (artifacts incl. transcript+stderr, secrets audit, bridge audit, verdict-so-far); hits=0; missing=[]; excluded by design: $NEXUS_HOME/secrets/<id>.json store (0600, holds value at rest)",
+      "numbers": {
+        "filesScanned": 5,
+        "bytesScanned": 62798,
+        "hits": 0,
+        "missing": []
+      }
+    }
+  ],
+  "summary": {
+    "total": 20,
+    "passed": 20,
+    "failed": 0,
+    "deferred": 0
+  }
+}

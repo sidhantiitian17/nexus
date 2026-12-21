@@ -1,0 +1,21 @@
+PASS navigate ok {'id': '1', 'modelCalls': 0, 'ok': True, 'op': 'navigate', 'result': {'epoch': 1, 'status': 200, 'title': {'bytes': 0, 'text': '', 'truncated': False, 'untrusted': True}, 'url': 'http://127.0.0.1:36273/'}, 'timing': {'confirmMs': 48.112, 'd
+PASS discover ok {'id': '2', 'modelCalls': 0, 'ok': True, 'op': 'discover', 'result': {'count': 2, 'elements': [{'disabled': False, 'id': 'light', 'label': 'Light Button', 'ref': 'e1', 'role': 'button', 'tag': 'button', 'type': None}, {'disabled': False, 'i
+PASS light button present ['light', 'leaky']
+FAIL chart canvas present+label [('light', 'Light Button'), ('leaky', 'Safe Labelvar a="CANARY_BTN_SCRIPT_41";.x{content:"CANARY_BTN_STYLE_42"}')]
+FAIL chart tag/role canvas [{'disabled': False, 'id': 'light', 'label': 'Light Button', 'ref': 'e1', 'role': 'button', 'tag': 'button', 'type': None}, {'disabled': False, 'id': 'leaky', 'label': 'Safe Labelvar a="CANARY_BTN_SCRIPT_41";.x{content:"CANARY_BTN_STYLE_42"
+FAIL fallback canvas label saaf [('light', 'Light Button'), ('leaky', 'Safe Labelvar a="CANARY_BTN_SCRIPT_41";.x{content:"CANARY_BTN_STYLE_42"}')]
+FAIL titled canvas label [('light', 'Light Button'), ('leaky', 'Safe Labelvar a="CANARY_BTN_SCRIPT_41";.x{content:"CANARY_BTN_STYLE_42"}')]
+FAIL sparkline canvas present ['light', 'leaky']
+FAIL shadow canvas present ['light', 'leaky']
+FAIL frame canvas present ['light', 'leaky']
+PASS tiny tracker canvas absent ['light', 'leaky']
+PASS hidden canvas absent ['light', 'leaky']
+PASS aria-hidden decorative absent ['light', 'leaky']
+FAIL no script/style canary in discover {"id": "2", "modelCalls": 0, "ok": true, "op": "discover", "result": {"count": 2, "elements": [{"disabled": false, "id": "light", "label": "Light Button", "ref": "e1", "role": "button", "tag": "button", "type": null}, {"disabled": false, "i
+PASS leaky button label saaf [('light', 'Light Button'), ('leaky', 'Safe Labelvar a="CANARY_BTN_SCRIPT_41";.x{content:"CANARY_BTN_STYLE_42"}')]
+FAIL click chart by ref no ref
+FAIL canvas click effect centre-ish no ref
+FAIL extract fallback by ref saaf no ref
+FAIL fill canvas fail-closed no ref
+PASS observe rows light-DOM only (2) {'id': '4', 'modelCalls': 0, 'ok': True, 'op': 'observe', 'result': {'revision': '6223f855545e27e98aeb22e7f772d574-1', 'rows': [[2, -1, 1, 0, 0, 0, 0, 0], [2, -1, 1, 0, 0, 0, 0, 0]], 'truncated': False, 'unchanged': False}, 'timing': {'conf
+8/20

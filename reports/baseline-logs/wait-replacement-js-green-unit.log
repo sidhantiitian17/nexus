@@ -1,0 +1,98 @@
+
+> nexus-browser-runtime@0.1.0 test:unit
+> node --test test/unit.test.js test/isolation.test.js test/input.test.js test/gate-scripts.test.js test/wait-replacement.test.js
+
+✔ check-chrome fails closed when --version fails (10.853121ms)
+✔ check-chrome passes when --version succeeds (50.406934ms)
+✔ check-chrome fails when explicit path does not exist (3.777814ms)
+✔ Dockerfile provides C toolchain for ring and gate-accessible cargo (2.382499ms)
+✔ gate.sh resolves cargo from CARGO_HOME, not only $HOME (0.28641ms)
+✔ check-chrome fails when --version exits 0 with the wrong pinned version (7.029158ms)
+✔ check-chrome passes only on exact pinned version, not a prefix match (8.02922ms)
+✔ check-chrome fails when --version exits 0 with no numeric version (4.208942ms)
+✔ Dockerfile pins the expected Chrome version into the gate environment (0.323206ms)
+✔ sigterm verifier: zombie pid is not cleanup (allPidsGone) (5.278508ms)
+✔ sigterm verifier: wait-pending confirmed only when ping stays blocked (87.166928ms)
+✔ verifier fixtures are least-privilege (no world-writable/readable temp) (3.993158ms)
+✔ sigterm verifier: wait marker is request-id exact (0.406811ms)
+✔ malformed interactive JSON does not echo secret canaries and keeps MALFORMED_INPUT (1.378461ms)
+✔ malformed replay JSONL does not echo secret canaries and preserves lineNumber (0.50603ms)
+✔ CLI JSONL mode does not echo secret canaries on malformed JSON (164.145774ms)
+✔ CLI --params and --params-file do not echo secret canaries on malformed JSON (225.762154ms)
+✔ substituteParams copies __proto__ as own property without mutating prototype (1.276247ms)
+✔ executor rejects nested replay steps after substitution with MALFORMED_INPUT and failedStep (1.543869ms)
+✔ isolation: buildIsolatedEnv uses minimal safe headless allowlist and 0700 private dirs (4.877266ms)
+✔ isolation: long session path uses short 0700 /tmp/nx-* TMPDIR, preserves HOME, and cleans up (0.932711ms)
+✔ security: rejects URL userinfo and redacts CDP endpoint secrets (1.583999ms)
+✔ launch timeout stays strictly inside the operation deadline (0.33932ms)
+✔ driver CDP isolation: never exposes CDP endpoint secrets in getInfo, ping, or launch errors (630.636613ms)
+✔ driver discovery, extraction, assertion, and fill error isolation with PlaywrightBrowserDriver (54.605119ms)
+✖ real Chrome sandboxed launch probe: preserves chromiumSandbox, scrubs canary env, cleans up session dirs (7.531052ms)
+✔ security: validates navigation and loopback-only CDP URLs (1.782036ms)
+✔ security: sanitizes and bounds untrusted page text (0.400201ms)
+✔ metrics: enforces sample thresholds for p50, p95, p99, and p99.9 (1.082596ms)
+✖ isolation: creates private 0700 dirs, isolated env, and cleans up (1.533884ms)
+✔ protocol & replay: interactive parsing, JSONL parsing, and parameter substitution (1.404871ms)
+✔ executor (mock driver): full workflow, replay, stale refs, duplicates, timeouts, aborted batch (115.906547ms)
+✔ CLI (mock mode): JSONL stream, malformed input, and EOF temp-dir cleanup (166.064636ms)
+✔ CLI (mock mode): interactive REPL commands and SIGINT cleanup (226.043417ms)
+✔ PlaywrightBrowserDriver: monotonic refs across rediscovery/navigation/reset and sandbox metadata (2.631312ms)
+✔ compactResponse: preserves actionable fields, untrusted flags, and replay stopOnFailure=false failures (12.601107ms)
+✔ CLI (mock mode): JSONL normal vs --compact including malformed JSON (168.651722ms)
+✔ CLI (mock mode): replay success and failure normal vs --compact (238.322721ms)
+✔ benchmark: assessTargetBudgets never passes with errors or zero samples (0.527101ms)
+✔ benchmark: synthetic real-browser error accounting, comparable ops, and partial failure status (6.101134ms)
+✔ benchmark CLI: --protocol-only succeeds without Chrome and failed real run exits nonzero with JSON (863.627475ms)
+✔ benchmark protocol: validates setup replies, stdio response IDs, separate fill/extract bytes, and private per-run dirs (80.640706ms)
+✔ wait lifecycle: foreign replacement mid-wait stops with value-free DOCUMENT_REPLACED (34.808584ms)
+✔ wait lifecycle: same-document slow load passes without false failure (31.84981ms)
+✔ wait lifecycle: same-origin replacement reports origin_changed=false (46.866335ms)
+✔ wait lifecycle: unreplaced loading document times out as TIMEOUT (67.716042ms)
+✔ document identity helper: replacement decision mirrors native contract (4.577015ms)
+ℹ tests 47
+ℹ suites 0
+ℹ pass 45
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2389.204176
+
+✖ failing tests:
+
+test at test/isolation.test.js:696:1
+✖ real Chrome sandboxed launch probe: preserves chromiumSandbox, scrubs canary env, cleans up session dirs (7.531052ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'BROWSER_UNAVAILABLE'
+  - 'BROWSER_LAUNCH_FAILED'
+             ^
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/isolation.test.js:716:14)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'BROWSER_UNAVAILABLE',
+    expected: 'BROWSER_LAUNCH_FAILED',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/unit.test.js:132:1
+✖ isolation: creates private 0700 dirs, isolated env, and cleans up (1.533884ms)
+  Error [NexusError]: No executable Chrome/Chromium binary found in approved system paths
+      at resolveChromeExecutable (file:///home/hatch/workspace/project-incoming/extracted/nexus/src/isolation.js:49:9)
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/unit.test.js:144:18)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    code: 'BROWSER_UNAVAILABLE',
+    details: { checked: [ '/opt/google/chrome/chrome', '/usr/bin/google-chrome-stable', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser' ] },
+    retryable: false
+  }

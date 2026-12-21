@@ -1,0 +1,15 @@
+PASS first replay ok {"id": "replay", "modelCalls": 0, "ok": true, "op": "replay", "result": {"modelCalls": 0, "steps": [{"id": null, "modelC
+PASS duplicate after restart refused {"error": {"code": "REPLAY_DUPLICATE", "details": {"priorOutcome": "succeeded", "stepsExecuted": 0}, "message": "Replay idempotency key already claimed; no step
+PASS priorOutcome succeeded
+PASS stepsExecuted 0
+PASS conflict on different spec {"error": {"code": "REPLAY_IDEMPOTENCY_CONFLICT", "details": {"stepsExecuted": 0}, "message": "Idempotency key was claimed for a different replay spec", "retrya
+PASS bad key 42 malformed
+PASS bad key '' malformed
+PASS bad key 'has space' malformed
+PASS no key runs twice (compat)
+PASS failed replay honest
+PASS failed duplicate blocked {"error": {"code": "REPLAY_DUPLICATE", "details": {"priorOutcome": "failed", "stepsExecuted": 0}, "message": "Replay idempotency key already claimed; no steps e
+PASS journal has 2 claims ['d108618f13d03bd1fe3b6c0d712235e3bbfc8ccc2e5ae20af46cd4a2ad475d4e.json', '0bafe22156d2698c143b86040446d366ead863ba600d5c924f3d15c786ef4057.json']
+PASS key plaintext not stored
+PASS claim perms 0600
+14/14 checks passed

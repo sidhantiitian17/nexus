@@ -1,0 +1,66 @@
+navigate http://127.0.0.1:44075/slow-foreign ok= True code= None 1487ms {"epoch": 1, "status": 200, "title": {"bytes": 0, "text": "", "truncated": false, "untrusted": true}, "url": "http://127.0.0.1:44075/slow-foreign"}
+wait load ok= True code= None 753ms {"satisfied": true, "waited": "load"}
+extract  ok= True code= None 2ms {"bytes": 8, "mode": "text", "text": "ORIGIN-A", "truncated": false, "untrusted": true}
+navigate http://127.0.0.1:44075/slow-same ok= True code= None 17ms {"epoch": 2, "status": 200, "title": {"bytes": 0, "text": "", "truncated": false, "untrusted": true}, "url": "http://127.0.0.1:44075/slow-same"}
+wait load ok= False code= DOCUMENT_REPLACED 757ms null
+wait load ok= True code= None 3ms {"satisfied": true, "waited": "load"}
+extract  ok= True code= None 2ms {"bytes": 10, "mode": "text", "text": "FINAL-SAME", "truncated": false, "untrusted": true}
+exit  ok= True code= None 66ms {"exited": true}
+navigate http://127.0.0.1:44075/slow-foreign2 ok= True code= None 1486ms {"epoch": 1, "status": 200, "title": {"bytes": 0, "text": "", "truncated": false, "untrusted": true}, "url": "http://127.0.0.1:44075/slow-foreign2"}
+wait load ok= False code= DOCUMENT_REPLACED 757ms null
+wait load ok= True code= None 2ms {"satisfied": true, "waited": "load"}
+extract  ok= False code= BUNDLE_NOT_ALLOWED 0ms null
+exit  ok= True code= None 53ms {"exited": true}
+{
+ "A_wait": {
+  "ok": true,
+  "code": null,
+  "wallMs": 753,
+  "details": null
+ },
+ "A_layer": "fetch-block",
+ "A_extract": {
+  "ok": true,
+  "code": null,
+  "text": "ORIGIN-A"
+ },
+ "B_wait": {
+  "ok": false,
+  "code": "DOCUMENT_REPLACED",
+  "wallMs": 757,
+  "details": {
+   "documentReplaced": true,
+   "origin_changed": false
+  }
+ },
+ "C_wait": {
+  "ok": false,
+  "code": "DOCUMENT_REPLACED",
+  "wallMs": 757,
+  "details": {
+   "documentReplaced": true,
+   "origin_changed": true
+  }
+ },
+ "C_rewait": {
+  "ok": true,
+  "code": null
+ },
+ "C_extract_after_rewait": {
+  "ok": false,
+  "code": "BUNDLE_NOT_ALLOWED",
+  "text": null
+ },
+ "hits": {
+  "127.0.0.1/slow-foreign": 1,
+  "127.0.0.1/slowimg": 2,
+  "127.0.0.1/slow-same": 1,
+  "127.0.0.1/final-same": 1,
+  "127.0.0.1/favicon.ico": 1,
+  "127.0.0.1/slow-foreign2": 1,
+  "127.0.0.2/foreign?token=canary": 1,
+  "127.0.0.2/favicon.ico": 1
+ }
+}
+CHECKS {"A_nav_ok": true, "A_wait_value_free": true, "A_wait_ok_on_origin": true, "A_extract_origin": true, "A_never_secret": true, "B_nav_ok": true, "B_wait_stops": true, "B_origin_unchanged": true, "B_rewait_ok": true, "B_extract_final": true, "C_nav_ok": true, "C_wait_stops": true, "C_origin_changed": true, "C_wait_value_free": true, "C_rewait_ok": true, "C_extract_scope_rejects": true, "C_never_secret": true, "foreign_hits_recorded": true}
+ALL CHECKS PASS

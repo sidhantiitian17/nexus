@@ -1,0 +1,82 @@
+{
+  "checks": [
+    {
+      "name": "full: ack format",
+      "pass": true,
+      "detail": "{'format': 'full', 'ok': True, 'op': 'bridge-auth'}"
+    },
+    {
+      "name": "full: discover ok",
+      "pass": true,
+      "detail": "count=15 bytes={'ping': 592, 'navigate': 273, 'discover': 1737}"
+    },
+    {
+      "name": "compact: ack format",
+      "pass": true,
+      "detail": "{'format': 'compact', 'ok': True, 'op': 'bridge-auth'}"
+    },
+    {
+      "name": "compact: discover ok",
+      "pass": true,
+      "detail": "count=15 bytes={'ping': 121, 'navigate': 165, 'discover': 1018}"
+    },
+    {
+      "name": "terse: ack format",
+      "pass": true,
+      "detail": "{'format': 'terse', 'ok': True, 'op': 'bridge-auth'}"
+    },
+    {
+      "name": "terse: discover ok",
+      "pass": true,
+      "detail": "count=15 bytes={'ping': 39, 'navigate': 96, 'discover': 461}"
+    },
+    {
+      "name": "discover count identical across formats",
+      "pass": true,
+      "detail": "{15}"
+    },
+    {
+      "name": "terse < compact < full bytes",
+      "pass": true,
+      "detail": "full=2602 compact=1304 terse=596"
+    },
+    {
+      "name": "unknown format refused",
+      "pass": true,
+      "detail": "{'error': {'code': 'BRIDGE_FORMAT_UNSUPPORTED', 'message': 'BRIDGE_FORMAT_UNSUPPORTED', 'retryable': False}, 'id': None, 'modelCalls': 0, 'ok': False, 'op': None}"
+    },
+    {
+      "name": "no format defaults to full (back-compat)",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "--terse default: no-format client gets terse",
+      "pass": true,
+      "detail": "bytes={'ping': 39, 'navigate': 96, 'discover': 452}"
+    },
+    {
+      "name": "--terse default: explicit full overrides",
+      "pass": true,
+      "detail": ""
+    }
+  ],
+  "bytes": {
+    "full": {
+      "ping": 592,
+      "navigate": 273,
+      "discover": 1737
+    },
+    "compact": {
+      "ping": 121,
+      "navigate": 165,
+      "discover": 1018
+    },
+    "terse": {
+      "ping": 39,
+      "navigate": 96,
+      "discover": 461
+    }
+  },
+  "discover_count": 15
+}

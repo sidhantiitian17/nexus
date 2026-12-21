@@ -1,0 +1,41 @@
+{
+  "checks": [
+    {
+      "name": "start process: clock-skew observation",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "24 steps complete, skew steps dikhe",
+      "pass": true,
+      "detail": "skewSteps=8"
+    },
+    {
+      "name": "history file bani, 0600",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "history process: count=1 score/fingerprint report se match",
+      "pass": true,
+      "detail": "score=8300 fp=476076a037c8dd15"
+    },
+    {
+      "name": "history se level verdicts bane",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "dobara step par count phir bhi 1",
+      "pass": true,
+      "detail": ""
+    },
+    {
+      "name": "tamper par GYM_HISTORY_CORRUPT",
+      "pass": true,
+      "detail": "GYM_HISTORY_CORRUPT"
+    }
+  ],
+  "passed": 7,
+  "total": 7
+}

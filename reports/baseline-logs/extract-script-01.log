@@ -1,0 +1,31 @@
+PASS navigate ok {"id": "n", "modelCalls": 0, "ok": true, "op": "navigate", "result": {"epoch": 1, "status": 200, "title": {"bytes": 0, "text": "", "truncated": false, "untrusted": true}, "url": "http://127.0.0.1:4058
+PASS extract text ok+visible Visible result 42
+PASS extract text no canary leak []
+PASS extract html ok+visible Visible result 42
+
+
+
+
+
+
+<input type="password" id="pw">
+<input type="text" id="name" value="visible-name">
+
+PASS extract html no canary leak []
+PASS extract value ok+visible Visible result 42
+
+
+
+
+
+
+
+
+
+PASS extract value no canary leak []
+PASS direct script extract refused {"error": {"code": "UNSUPPORTED_OP", "message": "Extraction is blocked for password, one-time-code, hidden, and non-visible (script/style/noscript/template) elements", "retryable": false}, "id": "s", 
+PASS direct hidden extract refused {"error": {"code": "UNSUPPORTED_OP", "message": "Extraction is blocked for password, one-time-code, hidden, and non-visible (script/style/noscript/template) elements", "retryable": false}, "id": "hid"
+PASS assert failure no canary leak {"error": {"code": "ASSERTION_FAILED", "details": {"actual": {"bytes": 17, "text": "Visible result 42", "truncated": false, "untrusted": true}, "expected": "nope"}, "message": "Expected equals \"nope\
+PASS plain extract unchanged Plain visible text
+PASS visible input value unchanged visible-name
+12/12

@@ -1,6 +1,6 @@
 ---
 name: nexus-workflow
-description: Route natural-language Nexus requests for browser features, debugging, optimization, research and review through Codex planning and authorized implementation and verification.
+description: Route natural-language Nexus requests for browser features, debugging, optimization, research and review through Codex planning and Antigravity-only implementation and verification.
 ---
 
 # Nexus workflow

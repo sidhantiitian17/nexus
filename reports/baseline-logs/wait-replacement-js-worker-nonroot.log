@@ -1,0 +1,47 @@
+Configuration file /tmp/nexus-js-test/worker/deploy/nexus-host-sandboxProbe.service is marked world-writable. Please remove world writability permission bits. Proceeding anyway.
+motd-news.timer: Timer unit lacks value setting. Refusing.
+apt-daily.timer: Timer unit lacks value setting. Refusing.
+apt-daily-upgrade.timer: Timer unit lacks value setting. Refusing.
+Configuration file /tmp/nexus-js-test/worker/deploy/nexus-host-fixtureReplay.service is marked world-writable. Please remove world writability permission bits. Proceeding anyway.
+Configuration file /tmp/nexus-js-test/worker/deploy/nexus-host-benchmark.service is marked world-writable. Please remove world writability permission bits. Proceeding anyway.
+Configuration file /tmp/nexus-js-test/worker/deploy/nexus-host-browserStages.service is marked world-writable. Please remove world writability permission bits. Proceeding anyway.
+Configuration file /tmp/nexus-js-test/worker/deploy/nexus-host-publicReplay.service is marked world-writable. Please remove world writability permission bits. Proceeding anyway.
+# Not showing unlisted system calls, couldn't retrieve kernel system call list: No such file or directory
+✔ deploy units: fixed per-op units exist and legacy unparameterized template is absent (2.763891ms)
+✔ deploy units: all units enforce stdin, DynamicUser, env -i, /opt/nexus-host, cgroup bounds, and no weakening (6.964822ms)
+✔ deploy units: local units enforce PrivateNetwork=yes loopback; publicReplay disabled unless reviewed policy (5.128694ms)
+✔ deploy units: supervisor.js accepts unit StandardInputText format and rejects mismatched grant (113.35867ms)
+✔ deploy units: systemd-analyze verify passes on all unit templates when available (173.806865ms)
+✔ deploy README: documents reviewed bundle install, fixed systemctl commands, and host boundaries (0.67229ms)
+✔ package-worker: allowlist includes required runtime files and excludes tests/logs/secrets (12.021086ms)
+✔ package-worker: produces deterministic private archive and validates unpacked fresh root (2608.964516ms)
+✔ package-worker: rejects symlinks in allowlisted paths (1.9104ms)
+✔ protocol: allows browserStages, enforces strict safe id, rejects duplicate/escaped keys, never echoes unknown fields (3.566357ms)
+✔ supervisor: rejects fake worker second line, id/op mismatch, malformed replies, and projects/strips synthetic canaries (357.210545ms)
+✔ supervisor CLI: exits on bounded stdin deadline even if stdin pipe is never closed (1114.327517ms)
+✔ supervisor: cleans up process group and ephemeral dirs on SIGTERM (242.311161ms)
+✔ supervisor CLI & worker: immutable CLI flags only and browserStages requires sandboxProbe (20797.674882ms)
+✔ computeNearestRankStats enforces p50>=2, p95>=20, p99>=100, p99.9>=1000 thresholds (1.653483ms)
+✔ parseStageArgs and sanitizeStageError handle flags and allow only fixed codes (3.46865ms)
+✔ runProtocolStages measures serialization, byte-echo IPC, and no-browser ping dispatch (197.569238ms)
+✔ runBrowserStages runs in private cwd with fixed sandboxed Chrome, no ambient config, and synthetic pass (12.138973ms)
+✔ runBrowserStages reports nonzero errors and sanitized failures on synthetic Chrome ENOSYS (1.596809ms)
+✔ regression: navigate title must be {text, untrusted: true} for both executor and JSONL (9.157425ms)
+✔ regression: credential canary in thrown error message and code never enters stage reports (79.555797ms)
+✔ stages CLI --protocol-only runs 2000+ samples and outputs valid JSON (334.902137ms)
+✔ protocol: accepts bounded {id, op} and rejects unknown fields, prototype keys, oversize, and multi-line (2.488188ms)
+✔ environment & grants: rejects ambient browser/CDP overrides, credentials, and invalid grants (0.717218ms)
+✔ supervisor: enforces separate grant, sanitized env, private 0700 ephemeral dirs, private pipes, and cleanup (31.371762ms)
+✔ supervisor: enforces timeout, kills entire process group, and cleans ephemeral dirs (2608.262852ms)
+✔ ops: fixtureReplay, benchmark, browserStages, publicReplay, and sandboxProbe enforce contracts and numeric/boolean outputs (18.24172ms)
+✔ smoke: real supervisor CLI + real worker fail-closed sandboxProbe leaves no raw errors or temp state (3474.321318ms)
+✔ ops: resolveHostChrome resolves ONLY /opt/google/chrome/chrome regular executable with matching realpath (0.715444ms)
+✔ supervisor: rejects worker success if child exits nonzero (77.643934ms)
+ℹ tests 30
+ℹ suites 0
+ℹ pass 30
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 22688.143636

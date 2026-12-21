@@ -232,13 +232,18 @@ const naming = (() => {
     identityNameFor: (element, role) => nameFromAuthorOnlyRoles.has(role) ? authorAccessibleName(element) : accessibleName(element)
   };
 })()
+// Nexus patch (T2 final audit): element names must never be cut
+// in-page before Rust redaction -- slicing a mirrored secret
+// splits it into a fragment the registry cannot recognise.
+// capName returns the full name up to 8192 and drops it above
+// that; Rust limits labels to 120 bytes after redacting.
 return ((rootOrSettings, locatorSettings, naming) => {
   const settings = locatorSettings ?? rootOrSettings, truncate = (value, maxLength) => {
     if (value.length <= maxLength)
       return value;
     const prefix = value.slice(0, maxLength + 1), boundary = prefix.lastIndexOf(" ");
     return `${prefix.slice(0, boundary >= Math.floor(maxLength * 0.6) ? boundary : maxLength).trimEnd()}...`;
-  }, quote = (value) => value.replace(/\\/g, "\\\\").replace(/"/g, "\\\""), {
+  }, capName = (value) => value.length > 8192 ? "" : value, quote = (value) => value.replace(/\\/g, "\\\\").replace(/"/g, "\\\""), {
     normalize,
     styleOf,
     isVisible,
@@ -959,7 +964,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
               baseDepth,
               ...parentKeys.length > 0 ? { parentKeys } : {},
               role: "navigation",
-              name: truncate(labelledName(navigation), 100) || "Navigation",
+              name: capName(labelledName(navigation)) || "Navigation",
               details: `${count} ${count === 1 ? "link" : "links"}, collapsed`,
               priority: 0
             });
@@ -1008,7 +1013,7 @@ return ((rootOrSettings, locatorSettings, naming) => {
     const identityName = isInteractive ? identityNameFor(element, role) : displayName, isDisabled = element.disabled === !0 || element.getAttribute("aria-disabled") === "true";
     if (isInteractive && isDisabled && !displayName && !element.getAttribute("name") && !isNativeTextControl(element))
       continue;
-    const fallbackName = role === "group" ? "Group" : role === "dialog" || role === "alertdialog" ? "Dialog" : role === "listbox" ? "Listbox" : role === "menu" ? "Menu" : role === "table" ? "Table" : role === "list" ? "List" : role === "tablist" ? "Tab list" : isInteractive ? element.getAttribute("name") || element.getAttribute("data-testid") || element.getAttribute("data-test-id") || element.getAttribute("data-test") || role : "", name = truncate(displayName || fallbackName, isParagraph || isSafetyText || isStructural ? 180 : 120);
+    const fallbackName = role === "group" ? "Group" : role === "dialog" || role === "alertdialog" ? "Dialog" : role === "listbox" ? "Listbox" : role === "menu" ? "Menu" : role === "table" ? "Table" : role === "list" ? "List" : role === "tablist" ? "Tab list" : isInteractive ? element.getAttribute("name") || element.getAttribute("data-testid") || element.getAttribute("data-test-id") || element.getAttribute("data-test") || role : "", name = capName(displayName || fallbackName);
     if (!name)
       continue;
     const unnamed = !displayName && (!isInteractive || fallbackName === role), details = isHeading ? `level=${headingDepth(element) + 1}` : isFrame ? frameSource(element) : detailsFor(element), primaryLink = role === "link" && isPrimaryLink(element) || headerCandidateSet.has(element), baseDepth = headingDepth(element), parentKeys = structuralParentKeys(element), overlayAncestor = element.closest?.("dialog, [role='dialog'], [role='alertdialog'], [role='listbox'], [role='menu']") ?? null, inActiveOverlay = Boolean((isInteractive || role === "dialog" || role === "alertdialog" || role === "listbox" || role === "menu") && overlayAncestor && overlayAncestor.getAttribute("aria-label") !== "slider" && overlayAncestor.getAttribute("aria-roledescription") !== "carousel"), labelProxy = (() => {

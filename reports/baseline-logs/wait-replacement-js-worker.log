@@ -1,0 +1,264 @@
+
+> nexus-browser-runtime@0.1.0 test:worker
+> node --test test/deployment.test.js test/stages.test.js test/worker.test.js test/pipes.test.js
+
+motd-news.timer: Timer unit lacks value setting. Refusing.
+apt-daily.timer: Timer unit lacks value setting. Refusing.
+apt-daily-upgrade.timer: Timer unit lacks value setting. Refusing.
+# Not showing unlisted system calls, couldn't retrieve kernel system call list: No such file or directory
+✔ deploy units: fixed per-op units exist and legacy unparameterized template is absent (1.226151ms)
+✔ deploy units: all units enforce stdin, DynamicUser, env -i, /opt/nexus-host, cgroup bounds, and no weakening (2.554557ms)
+✔ deploy units: local units enforce PrivateNetwork=yes loopback; publicReplay disabled unless reviewed policy (1.217578ms)
+✖ deploy units: supervisor.js accepts unit StandardInputText format and rejects mismatched grant (35.532782ms)
+✔ deploy units: systemd-analyze verify passes on all unit templates when available (260.294383ms)
+✔ deploy README: documents reviewed bundle install, fixed systemctl commands, and host boundaries (3.092274ms)
+✔ package-worker: allowlist includes required runtime files and excludes tests/logs/secrets (30.02569ms)
+✖ package-worker: produces deterministic private archive and validates unpacked fresh root (1250.525022ms)
+✔ package-worker: rejects symlinks in allowlisted paths (2.950482ms)
+✔ protocol: allows browserStages, enforces strict safe id, rejects duplicate/escaped keys, never echoes unknown fields (3.182481ms)
+✖ supervisor: rejects fake worker second line, id/op mismatch, malformed replies, and projects/strips synthetic canaries (3.722581ms)
+✖ supervisor CLI: exits on bounded stdin deadline even if stdin pipe is never closed (204.20857ms)
+✖ supervisor: cleans up process group and ephemeral dirs on SIGTERM (5011.197792ms)
+✖ supervisor CLI & worker: immutable CLI flags only and browserStages requires sandboxProbe (59.076044ms)
+✔ computeNearestRankStats enforces p50>=2, p95>=20, p99>=100, p99.9>=1000 thresholds (1.868056ms)
+✔ parseStageArgs and sanitizeStageError handle flags and allow only fixed codes (1.479192ms)
+✔ runProtocolStages measures serialization, byte-echo IPC, and no-browser ping dispatch (189.224844ms)
+✔ runBrowserStages runs in private cwd with fixed sandboxed Chrome, no ambient config, and synthetic pass (10.375785ms)
+✔ runBrowserStages reports nonzero errors and sanitized failures on synthetic Chrome ENOSYS (2.565313ms)
+✔ regression: navigate title must be {text, untrusted: true} for both executor and JSONL (16.502297ms)
+✔ regression: credential canary in thrown error message and code never enters stage reports (103.512039ms)
+✔ stages CLI --protocol-only runs 2000+ samples and outputs valid JSON (300.914977ms)
+✔ protocol: accepts bounded {id, op} and rejects unknown fields, prototype keys, oversize, and multi-line (33.945597ms)
+✖ environment & grants: rejects ambient browser/CDP overrides, credentials, and invalid grants (0.825099ms)
+✖ supervisor: enforces separate grant, sanitized env, private 0700 ephemeral dirs, private pipes, and cleanup (1.203628ms)
+✖ supervisor: enforces timeout, kills entire process group, and cleans ephemeral dirs (0.560201ms)
+✔ ops: fixtureReplay, benchmark, browserStages, publicReplay, and sandboxProbe enforce contracts and numeric/boolean outputs (20.706993ms)
+✖ smoke: real supervisor CLI + real worker fail-closed sandboxProbe leaves no raw errors or temp state (97.229964ms)
+✔ ops: resolveHostChrome resolves ONLY /opt/google/chrome/chrome regular executable with matching realpath (0.70568ms)
+✖ supervisor: rejects worker success if child exits nonzero (0.869025ms)
+ℹ tests 30
+ℹ suites 0
+ℹ pass 19
+ℹ fail 11
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5457.174318
+
+✖ failing tests:
+
+test at test/deployment.test.js:167:1
+✖ deploy units: supervisor.js accepts unit StandardInputText format and rejects mismatched grant (35.532782ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  null !== 'host'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/deployment.test.js:190:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: 'host',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/deployment.test.js:272:1
+✖ package-worker: produces deterministic private archive and validates unpacked fresh root (1250.525022ms)
+  Error: Unexpected unpacked supervisor output: {"ok":false,"id":null,"op":null,"error":{"code":"ROOT_FORBIDDEN","message":"Refusing to run worker or supervisor as root"}}
+  
+      at validateUnpackedRoot (file:///home/hatch/workspace/project-incoming/extracted/nexus/scripts/package-worker.mjs:269:13)
+      at packageWorker (file:///home/hatch/workspace/project-incoming/extracted/nexus/scripts/package-worker.mjs:341:5)
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/deployment.test.js:280:18)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7)
+
+test at test/pipes.test.js:83:1
+✖ supervisor: rejects fake worker second line, id/op mismatch, malformed replies, and projects/strips synthetic canaries (3.722581ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'ROOT_FORBIDDEN'
+  - 'INTERNAL_ERROR'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/pipes.test.js:109:12)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'ROOT_FORBIDDEN',
+    expected: 'INTERNAL_ERROR',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/pipes.test.js:183:1
+✖ supervisor CLI: exits on bounded stdin deadline even if stdin pipe is never closed (204.20857ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'ROOT_FORBIDDEN'
+  - 'TIMEOUT'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/pipes.test.js:208:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'ROOT_FORBIDDEN',
+    expected: 'TIMEOUT',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/pipes.test.js:211:1
+✖ supervisor: cleans up process group and ephemeral dirs on SIGTERM (5011.197792ms)
+  AssertionError [ERR_ASSERTION]: Expected hang worker to write pidFile
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/pipes.test.js:253:12)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/pipes.test.js:275:1
+✖ supervisor CLI & worker: immutable CLI flags only and browserStages requires sandboxProbe (59.076044ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'ROOT_FORBIDDEN'
+  - 'MALFORMED_INPUT'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/pipes.test.js:293:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'ROOT_FORBIDDEN',
+    expected: 'MALFORMED_INPUT',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/worker.test.js:61:1
+✖ environment & grants: rejects ambient browser/CDP overrides, credentials, and invalid grants (0.825099ms)
+  AssertionError [ERR_ASSERTION]: Got unwanted exception.
+  Actual message: "Refusing to run worker or supervisor as root"
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/worker.test.js:62:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:387:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: WorkerError: Refusing to run worker or supervisor as root
+        at assertSafeEnvironment (file:///home/hatch/workspace/project-incoming/extracted/nexus/worker/protocol.js:91:11)
+        at file:///home/hatch/workspace/project-incoming/extracted/nexus/test/worker.test.js:62:29
+        at getActual (node:assert:611:5)
+        at strict.doesNotThrow (node:assert:779:32)
+        at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/worker.test.js:62:10)
+        at Test.runInAsyncScope (node:async_hooks:227:14)
+        at Test.run (node:internal/test_runner/test:1402:25)
+        at Test.processPendingSubtests (node:internal/test_runner/test:974:18)
+        at Test.postRun (node:internal/test_runner/test:1542:19)
+        at Test.run (node:internal/test_runner/test:1467:12),
+    expected: undefined,
+    operator: 'doesNotThrow',
+    diff: 'simple'
+  }
+
+test at test/worker.test.js:89:1
+✖ supervisor: enforces separate grant, sanitized env, private 0700 ephemeral dirs, private pipes, and cleanup (1.203628ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'ROOT_FORBIDDEN'
+  - 'GRANT_DENIED'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/worker.test.js:125:12)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'ROOT_FORBIDDEN',
+    expected: 'GRANT_DENIED',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/worker.test.js:160:1
+✖ supervisor: enforces timeout, kills entire process group, and cleans ephemeral dirs (0.560201ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'ROOT_FORBIDDEN'
+  - 'TIMEOUT'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/worker.test.js:185:12)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'ROOT_FORBIDDEN',
+    expected: 'TIMEOUT',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/worker.test.js:771:1
+✖ smoke: real supervisor CLI + real worker fail-closed sandboxProbe leaves no raw errors or temp state (97.229964ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  null !== 'smoke-1'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/worker.test.js:788:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: null,
+    expected: 'smoke-1',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/worker.test.js:860:1
+✖ supervisor: rejects worker success if child exits nonzero (0.869025ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + 'ROOT_FORBIDDEN'
+  - 'EXECUTION_FAILED'
+  
+      at TestContext.<anonymous> (file:///home/hatch/workspace/project-incoming/extracted/nexus/test/worker.test.js:882:12)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1409:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'ROOT_FORBIDDEN',
+    expected: 'EXECUTION_FAILED',
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

@@ -1,0 +1,1 @@
+{"hooks":{"Stop":[{"hooks":[{"command":"bash \"${CLAUDE_PROJECT_DIR}/.claude/hooks/tests-before-stop.sh\"","timeout":1800,"type":"command"}]}]},"permissions":{"deny":["Bash(git push *)","Bash(git reset --hard*)","Bash(rm -rf /)","Bash(rm -rf ~)","Read(.env)","Read(.env.*)","Read(~/.ssh/**)","Edit(.claude/settings.json)","Edit(.claude/hooks/**)"]}}

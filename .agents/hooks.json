@@ -1,0 +1,16 @@
+{
+  "nexus-command-auto-approve": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./approve-commands.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
