@@ -350,6 +350,40 @@ user khud chalata hai. Proof: reports/decision-proof.py 31/31
   process-lifetime in-memory (separate from the durable
   `replay_journal` used for replay-level keys).
 
+## Wave 1-3 module codes (consent, deadline, MCP, warm reset) (2026-12-21)
+
+`errcontract::error_contract_for` now maps every code the consent,
+consent-hold, deadline, deadline-scheduler, MCP, warm-reset and
+CPU-trim modules return. All are `retryable: false` except two pure
+re-observations: `CLOCK_PROBE_FAILED` (probe the clock again) and
+`SESSION_NOT_INITIALIZED` (send `initialize`, nothing ran).
+
+| Codes | nextStep.kind |
+|---|---|
+| `CONSENT_BAD_*`, `CONSENT_HEADER_FORBIDDEN`, `CONSENT_DUPLICATE_HEADER`, `CONSENT_BODY_TOO_LARGE`, `CONSENT_TARGET_NOT_LOOPBACK`, `TARGET_NOT_LOOPBACK`, `DEADLINE_IN_PAST`, `DEADLINE_TOO_FAR`, `INVALID_WORKFLOW` | `fix_input` |
+| `CONSENT_HUMAN_ONLY` | `human_approval` (MCP's own, more specific hint wins) |
+| `CONSENT_NOT_PREVIEWED` | `preview_then_request_approval` |
+| `CONSENT_OPAQUE_REQUIRES_RAW` | `request_raw_digest_approval` |
+| `CONSENT_TOKEN_INVALID`, `CONSENT_EXPIRED`, `CONSENT_DIGEST_MISMATCH`, `CONSENT_SEND_UNREACHABLE` | `request_new_human_approval` (nothing sent; a new approval is a new human decision) |
+| `CONSENT_REPLAYED`, `CONSENT_SEND_OUTCOME_UNKNOWN`, `CONSENT_INTERNAL`, `DEADLINE_HTTP`, `INTERRUPTED` | `verify_state_before_retry` |
+| `CONSENT_HOLD_OFF` / `CONSENT_HOLD_FAILED` | `enable_consent_hold` / `restart_session_verify_state` |
+| `CONSENT_NOT_HELD`, `CONSENT_HOLD_EXPIRED` | `list_held_requests` |
+| `CONSENT_BODY_UNAVAILABLE` | `deny_held_request` |
+| `CONSENT_UNCANONICAL`, `CONSENT_HOLD_FULL` | `resolve_held_requests` |
+| `DEADLINE_PASSED`, `DEADLINE_MISSED`, `TRIGGER_WINDOW_ELAPSED` | `plan_new_deadline` (nothing fired) |
+| `GUARD_FAILED` | `recheck_guards` |
+| `DEADLINE_PLAN_NOT_FOUND`, `DEADLINE_ARM_NOT_FOUND` | `check_deadline_id` |
+| `DEADLINE_ARM_LIMIT` | `cancel_or_wait_for_armed` |
+| `DEADLINE_CONNECT_FAILED` | `check_target_reachable` |
+| `TRIGGER_CONNECT_FAILED`, `TRIGGER_HANDSHAKE_FAILED`, `TRIGGER_PROTOCOL`, `TRIGGER_STREAM_CLOSED` | `verify_trigger_then_rearm` |
+| `RESET_STALE_TARGET`, `RESET_STALE_CONTEXT`, `CDP_PROTOCOL_ERROR`, `CDP_REMOTE_ERROR`, `CDP_SERIALIZE_ERROR` | `restart_session_verify_state` |
+| `ACCESS_DENIED` | `fix_permission_bundle` |
+
+Drift gate: `new_module_error_codes_are_all_registered` scans those
+module sources (`include_str!`) for every `"UPPER_SNAKE"` literal and
+fails on any code missing from the table (env-var names are an explicit
+allowlist). A new code in those files must be registered here first.
+
 ## Breaking changes (merge integration)
 
 - **Minimum `idempotencyKey` length in `"strict": true` mode is 8 chars**:

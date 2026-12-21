@@ -1630,6 +1630,7 @@ impl Chrome {
         }
         // CPU-COST: trim optional Chrome work; the sandbox guard below
         // still checks the final list.
+        crate::cpu_cost::apply_network_quiet(&mut launch_args);
         crate::cpu_cost::apply_cpu_trim(&mut launch_args, crate::cpu_cost::enabled_from_env());
         assert_launch_args_sandboxed(&launch_args)?;
         cmd.args(&launch_args);

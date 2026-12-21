@@ -337,6 +337,157 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "use_secret_ref",
             "Printable press into sensitive focus is refused; fill secrets only via secretRef.",
         ),
+        // ---- Wave 1-3 modules (consent, deadline, MCP, warm reset). ----
+        // Caller input: a corrected request is a new request.
+        "CONSENT_BAD_METHOD"
+        | "CONSENT_BAD_URL"
+        | "CONSENT_BAD_HEADER"
+        | "CONSENT_HEADER_FORBIDDEN"
+        | "CONSENT_DUPLICATE_HEADER"
+        | "CONSENT_BODY_TOO_LARGE"
+        | "CONSENT_BAD_TTL"
+        | "CONSENT_BAD_DIGEST"
+        | "CONSENT_BAD_LABEL"
+        | "CONSENT_BAD_REQUEST"
+        | "CONSENT_TARGET_NOT_LOOPBACK"
+        | "TARGET_NOT_LOOPBACK"
+        | "DEADLINE_IN_PAST"
+        | "DEADLINE_TOO_FAR"
+        | "INVALID_WORKFLOW" => spec(
+            false,
+            "fix_input",
+            "Correct the malformed input, then send the corrected request.",
+        ),
+        // Consent is human-only (owner rule): never self-approve.
+        "CONSENT_HUMAN_ONLY" => spec(
+            false,
+            "human_approval",
+            "Ask the human operator to approve outside the agent channel.",
+        ),
+        "CONSENT_NOT_PREVIEWED" => spec(
+            false,
+            "preview_then_request_approval",
+            "Run consent_preview on the exact request, then ask the human to approve it.",
+        ),
+        "CONSENT_OPAQUE_REQUIRES_RAW" => spec(
+            false,
+            "request_raw_digest_approval",
+            "The body is opaque; ask the human for a raw-digest approval of it.",
+        ),
+        // Token unusable; nothing was sent with it. A new approval is a
+        // new human decision, never an automatic retry.
+        "CONSENT_TOKEN_INVALID"
+        | "CONSENT_EXPIRED"
+        | "CONSENT_DIGEST_MISMATCH"
+        | "CONSENT_SEND_UNREACHABLE" => spec(
+            false,
+            "request_new_human_approval",
+            "Nothing was sent; preview again and get a fresh human approval first.",
+        ),
+        // Approval already used or send outcome unknown: may have landed.
+        "CONSENT_REPLAYED" | "CONSENT_SEND_OUTCOME_UNKNOWN" | "CONSENT_INTERNAL" => spec(
+            false,
+            "verify_state_before_retry",
+            "The request may already have been sent; verify state, never resend blind.",
+        ),
+        "CONSENT_HOLD_OFF" => spec(
+            false,
+            "enable_consent_hold",
+            "Turn consent hold mode on for this session before using held requests.",
+        ),
+        "CONSENT_HOLD_FAILED" => spec(
+            false,
+            "restart_session_verify_state",
+            "The Fetch hold could not be enabled; restart the session and re-check.",
+        ),
+        "CONSENT_NOT_HELD" | "CONSENT_HOLD_EXPIRED" => spec(
+            false,
+            "list_held_requests",
+            "List the currently held requests and act on a live id; do not resend.",
+        ),
+        "CONSENT_BODY_UNAVAILABLE" => spec(
+            false,
+            "deny_held_request",
+            "Nexus cannot see this body, so it cannot be approved; deny it instead.",
+        ),
+        // The hold failed the page's request; the page decides whether
+        // to send it again, which is a new held request.
+        "CONSENT_UNCANONICAL" | "CONSENT_HOLD_FULL" => spec(
+            false,
+            "resolve_held_requests",
+            "Release or deny held requests, then let the page send again.",
+        ),
+        // Deadline plans and arms: nothing fired.
+        "DEADLINE_PASSED" | "DEADLINE_MISSED" | "TRIGGER_WINDOW_ELAPSED" => spec(
+            false,
+            "plan_new_deadline",
+            "The deadline window is gone and nothing fired; plan a new deadline.",
+        ),
+        "GUARD_FAILED" => spec(
+            false,
+            "recheck_guards",
+            "No branch guard passed and nothing fired; re-check the page state.",
+        ),
+        "DEADLINE_PLAN_NOT_FOUND" | "DEADLINE_ARM_NOT_FOUND" => spec(
+            false,
+            "check_deadline_id",
+            "Use an id returned by deadline_plan or deadline_arm in this session.",
+        ),
+        "DEADLINE_ARM_LIMIT" => spec(
+            false,
+            "cancel_or_wait_for_armed",
+            "Too many armed deadlines; cancel one or wait for one to finish.",
+        ),
+        "DEADLINE_CONNECT_FAILED" => spec(
+            false,
+            "check_target_reachable",
+            "The target refused the connection; check it is up before planning again.",
+        ),
+        // Bytes may have left: outcome unknown.
+        "DEADLINE_HTTP" => spec(
+            false,
+            "verify_state_before_retry",
+            "The exchange broke mid-way; verify state before any new deadline.",
+        ),
+        // Pure re-observation: probing the clock again is safe.
+        "CLOCK_PROBE_FAILED" => spec(
+            true,
+            "check_time_endpoint_then_retry",
+            "Check the target's time endpoint answers, then probe again.",
+        ),
+        "TRIGGER_CONNECT_FAILED"
+        | "TRIGGER_HANDSHAKE_FAILED"
+        | "TRIGGER_PROTOCOL"
+        | "TRIGGER_STREAM_CLOSED" => spec(
+            false,
+            "verify_trigger_then_rearm",
+            "The trigger stream failed; check deadline_status, then arm again if needed.",
+        ),
+        "INTERRUPTED" => spec(
+            false,
+            "verify_state_before_retry",
+            "The op was interrupted; re-observe state before deciding.",
+        ),
+        // Warm reset / CDP plumbing: the browser state is uncertain.
+        "RESET_STALE_TARGET"
+        | "RESET_STALE_CONTEXT"
+        | "CDP_PROTOCOL_ERROR"
+        | "CDP_REMOTE_ERROR"
+        | "CDP_SERIALIZE_ERROR" => spec(
+            false,
+            "restart_session_verify_state",
+            "Restart the session, re-observe state, then decide; do not blind-retry.",
+        ),
+        "ACCESS_DENIED" => spec(
+            false,
+            "fix_permission_bundle",
+            "Get the required grant approved for this action; do not bypass it.",
+        ),
+        "SESSION_NOT_INITIALIZED" => spec(
+            true,
+            "initialize_then_retry",
+            "Send initialize first; nothing ran, so the request is safe to resend.",
+        ),
         _ => return None,
     })
 }
@@ -584,6 +735,137 @@ mod tests {
                 .next_step_kind,
             "install_chrome_or_set_path"
         );
+    }
+
+    /// Sources of the wave-1..3 modules. Every UPPER_SNAKE string literal
+    /// in them is an error code unless listed in NOT_ERROR_CODES, and
+    /// every error code must be registered, so new codes cannot drift.
+    const NEW_MODULE_SOURCES: &[(&str, &str)] = &[
+        ("consent.rs", include_str!("consent.rs")),
+        ("consent_hold.rs", include_str!("consent_hold.rs")),
+        ("consent_tests.rs", include_str!("consent_tests.rs")),
+        (
+            "consent_hold_tests.rs",
+            include_str!("consent_hold_tests.rs"),
+        ),
+        (
+            "consent_hold_engine_tests.rs",
+            include_str!("consent_hold_engine_tests.rs"),
+        ),
+        ("deadline.rs", include_str!("deadline.rs")),
+        ("deadline_sched.rs", include_str!("deadline_sched.rs")),
+        (
+            "deadline_sched_tests.rs",
+            include_str!("deadline_sched_tests.rs"),
+        ),
+        ("mcp.rs", include_str!("mcp.rs")),
+        ("engine/warm_reset.rs", include_str!("engine/warm_reset.rs")),
+        ("cdp/warm_context.rs", include_str!("cdp/warm_context.rs")),
+        ("cpu_cost.rs", include_str!("cpu_cost.rs")),
+    ];
+
+    /// Env vars and other non-error UPPER_SNAKE literals in those files.
+    const NOT_ERROR_CODES: &[&str] = &[
+        "CARGO_PKG_VERSION",
+        "NEXUS_NO_CPU_TRIM",
+        "NX_COLD_ITERS",
+        "NX_WARM_ITERS",
+    ];
+
+    /// `"UPPER_SNAKE"` literals (at least one `_`) in `src`.
+    fn snake_literals(src: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        // Splitting on quotes also yields code between literals, but code
+        // is never a bare UPPER_SNAKE run, so this is enough for drift.
+        for part in src.split('"') {
+            let ok = part.len() > 2
+                && part.contains('_')
+                && part.starts_with(|c: char| c.is_ascii_uppercase())
+                && part
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if ok {
+                out.push(part);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn new_module_error_codes_are_all_registered() {
+        let mut missing = Vec::new();
+        for (file, src) in NEW_MODULE_SOURCES {
+            for code in snake_literals(src) {
+                if NOT_ERROR_CODES.contains(&code) {
+                    continue;
+                }
+                if error_contract_for(code).is_none() {
+                    missing.push(format!("{file}: {code}"));
+                }
+            }
+        }
+        missing.sort();
+        missing.dedup();
+        assert!(missing.is_empty(), "unregistered error codes: {missing:#?}");
+        // Codes without `_` are invisible to the scan: list them here.
+        assert!(
+            error_contract_for("INTERRUPTED").is_some(),
+            "INTERRUPTED unregistered"
+        );
+    }
+
+    #[test]
+    fn new_module_codes_follow_fail_closed_rules() {
+        // Approval, send and trigger failures are never blind-retryable.
+        for code in [
+            "CONSENT_HUMAN_ONLY",
+            "CONSENT_SEND_OUTCOME_UNKNOWN",
+            "CONSENT_SEND_UNREACHABLE",
+            "CONSENT_REPLAYED",
+            "CONSENT_TOKEN_INVALID",
+            "CONSENT_DIGEST_MISMATCH",
+            "CONSENT_EXPIRED",
+            "CONSENT_INTERNAL",
+            "DEADLINE_HTTP",
+            "DEADLINE_MISSED",
+            "GUARD_FAILED",
+            "TRIGGER_STREAM_CLOSED",
+            "RESET_STALE_TARGET",
+            "RESET_STALE_CONTEXT",
+        ] {
+            let s = error_contract_for(code).unwrap_or_else(|| panic!("{code} unmapped"));
+            assert!(!s.retryable, "{code} must not be blind-retryable");
+            assert!(s.next_step_message.len() <= 160, "{code} hint unbounded");
+            assert!(
+                s.next_step_kind
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{code} kind not snake_case"
+            );
+        }
+        // Human-only stays a human handoff, matching mcp.rs's own hint.
+        assert_eq!(
+            error_contract_for("CONSENT_HUMAN_ONLY")
+                .unwrap()
+                .next_step_kind,
+            "human_approval"
+        );
+        // Outcome-unknown codes must route a blind agent to verify.
+        for code in [
+            "CONSENT_SEND_OUTCOME_UNKNOWN",
+            "CONSENT_REPLAYED",
+            "DEADLINE_HTTP",
+        ] {
+            assert!(
+                error_contract_for(code)
+                    .unwrap()
+                    .next_step_kind
+                    .contains("verify"),
+                "{code} must say verify"
+            );
+        }
+        // Pure re-observation is retryable.
+        assert!(error_contract_for("CLOCK_PROBE_FAILED").unwrap().retryable);
     }
 
     #[test]
