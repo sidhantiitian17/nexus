@@ -7,9 +7,11 @@
 //! (`localhost`, outside the 127.0.0.1 bundle); the egress gate must
 //! keep it off the wire.
 //!
-//! Needs real Chrome and a non-root user (parallel refuses root):
+//! Needs real Chrome and a non-root user (parallel refuses root). The
+//! hosted gate runs as a non-root user, so it runs there; as root it
+//! prints a skip note and returns, so a root `cargo test` stays green.
+//! Locally: /home/claude/briefs/nobody-test.sh style, or
 //!   reports/warm-parallel-e2e.sh <worktree>/native <target dir>
-//! Ignored by default so a root `cargo test` stays green.
 
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
@@ -86,9 +88,17 @@ fn nexus(home: &std::path::Path, args: &[&str]) -> std::process::Output {
         .expect("run nexus")
 }
 
+fn running_as_root() -> bool {
+    // SAFETY: getuid/geteuid have no preconditions and cannot fail.
+    unsafe { libc::getuid() == 0 || libc::geteuid() == 0 }
+}
+
 #[test]
-#[ignore]
 fn warm_reuse_gated_parallel_no_cross_task_leak_no_foreign_hit() {
+    if running_as_root() {
+        eprintln!("skip: nexus parallel and Chrome refuse root; the non-root gate runs this");
+        return;
+    }
     let tasks_n: usize = std::env::var("NX_E2E_TASKS")
         .ok()
         .and_then(|v| v.parse().ok())
