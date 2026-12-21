@@ -1,0 +1,565 @@
+//! Browser consent hold (BET1-CONSENT-02): wire-bound consent for
+//! requests Chrome itself makes.
+//!
+//! Opt-in per session with the `consent_hold` JSONL op. While on,
+//! Chrome's paused `Fetch.requestPaused` requests go through
+//! [`ConsentHold::on_paused`]: every non-safe method (and GET/HEAD/
+//! OPTIONS while a `consent_arm` window is active) is held, still
+//! paused inside Chrome, as a [`CanonicalRequest`] with its digest.
+//! Nothing reaches the server until a human-approved token from the
+//! existing `consent_approve` op verifies against that exact digest.
+//!
+//! Ops (engine dispatch, all need Chrome):
+//! - `consent_hold {on?: bool, holdTtlMs?: u64}`: turn hold mode on
+//!   (default) or off. Off fails every still-held request.
+//! - `consent_held {waitMs?: u64, min?: u64}`: pumps CDP events for up
+//!   to `waitMs` (or until `min` requests are held), expires stale
+//!   holds, and lists held requests with decoded fields + digest.
+//!   Listing is the preview: each listed digest becomes approvable.
+//! - `consent_release {heldId, token}`: verify-and-consume the token
+//!   against the held request's canonical bytes, then
+//!   `Fetch.continueRequest` with the canonical method/URL/body and
+//!   only the bound headers plus `Idempotency-Key`. A token for other
+//!   bytes (page JS changed the body or URL) is `CONSENT_DIGEST_MISMATCH`
+//!   and the request stays held; a used token is `CONSENT_REPLAYED`.
+//! - `consent_deny {heldId}`: `Fetch.failRequest` (BlockedByClient).
+//!
+//! One Fetch owner: `cdp.rs::answer_paused` stays the single place that
+//! answers pauses. In bundle mode the bundle egress guard decides first
+//! (a foreign request is blocked exactly as before, never held); only
+//! requests the guard allows reach the hold. Without a bundle, hold
+//! mode enables Fetch itself and safe requests continue immediately.
+//!
+//! Limits, stated plainly:
+//! - Chrome's network stack adds headers after the Request stage
+//!   (cookies, Host, Content-Length, ...); the hold controls what Nexus
+//!   sends in `continueRequest`, not those stack-added headers.
+//! - A request whose body CDP does not surface (`hasPostData` without
+//!   `postData`/`postDataEntries`, e.g. large uploads) is held but can
+//!   only be denied: releasing it would send bytes the digest did not
+//!   cover (`CONSENT_BODY_UNAVAILABLE`).
+//! - Holds live in the Chrome session; a browser restart drops them
+//!   (Chrome cancels its paused requests with it).
+//! - Redirect hops arrive as new paused requests; a non-safe redirect
+//!   hop is held again and needs its own approval.
+//!
+//! Paybridge (design note, not wired): `paybridge` already owns a
+//! persistent key, a journal and the outbox. It can sit on this layer by
+//! treating a held checkout request as its wire request: use the held
+//! digest as the action hash it journals, issue the approval from its
+//! own mandate check instead of a human `consent_approve`, and record
+//! the release's `Idempotency-Key` as its outbox key before calling
+//! `consent_release`, so a crash after release is reconciled by key
+//! rather than re-sent.
+
+use crate::consent::{self, CanonicalRequest, ConsentAuthority};
+use serde_json::{json, Map, Value};
+use std::time::{Duration, Instant};
+
+type CErr = &'static str;
+
+/// Most requests held at once; more fail closed.
+pub const MAX_HELD: usize = 64;
+/// Default and maximum time a request may stay held.
+pub const DEFAULT_HOLD_TTL_MS: u64 = consent::MAX_TTL_MS;
+const MAX_WAIT_MS: u64 = 30_000;
+
+#[derive(Debug, Clone)]
+pub struct HeldRequest {
+    pub id: u64,
+    request_id: String,
+    session: Option<String>,
+    pub canonical: CanonicalRequest,
+    pub dropped: Vec<String>,
+    pub resource_type: String,
+    pub held_at_ms: u64,
+    pub body_available: bool,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum PausedDecision {
+    /// Not held: continue unchanged.
+    Continue,
+    /// Held; stays paused in Chrome.
+    Held(u64),
+    /// Fail closed (cannot canonicalize, or too many held).
+    Fail(&'static str),
+}
+
+/// A CDP command to send to the session that paused the request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub method: &'static str,
+    pub params: Value,
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Released {
+    pub reply: Reply,
+    pub digest: String,
+    pub idempotency_key: String,
+    pub label: String,
+}
+
+#[derive(Debug)]
+pub struct ConsentHold {
+    pub hold_ttl_ms: u64,
+    held: Vec<HeldRequest>,
+    next_id: u64,
+    pub released: u64,
+    pub denied: u64,
+    pub expired: u64,
+    pub failed_closed: u64,
+}
+
+impl Default for ConsentHold {
+    fn default() -> Self {
+        Self::new(DEFAULT_HOLD_TTL_MS)
+    }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+pub fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = B64.iter().position(|&x| x == c)? as u32;
+        acc = (acc << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// Builds the canonical request from `Fetch.requestPaused` params.
+/// Returns (canonical, dropped header names, body available).
+pub fn canonical_from_paused(
+    params: &Value,
+) -> Result<(CanonicalRequest, Vec<String>, bool), CErr> {
+    let req = params.get("request").ok_or("CONSENT_BAD_REQUEST")?;
+    let method = req
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or("CONSENT_BAD_METHOD")?;
+    let url = req
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or("CONSENT_BAD_URL")?;
+    let mut headers = Vec::new();
+    if let Some(h) = req.get("headers").and_then(Value::as_object) {
+        for (k, v) in h {
+            if let Some(s) = v.as_str() {
+                headers.push((k.clone(), s.to_string()));
+            }
+        }
+    }
+    let mut body = Vec::new();
+    let mut surfaced = false;
+    if let Some(entries) = req.get("postDataEntries").and_then(Value::as_array) {
+        for e in entries {
+            if let Some(b) = e.get("bytes").and_then(Value::as_str) {
+                body.extend(b64_decode(b).ok_or("CONSENT_BAD_REQUEST")?);
+                surfaced = true;
+            }
+        }
+    }
+    if !surfaced {
+        if let Some(pd) = req.get("postData").and_then(Value::as_str) {
+            body.extend_from_slice(pd.as_bytes());
+            surfaced = true;
+        }
+    }
+    let has_post = req.get("hasPostData").and_then(Value::as_bool) == Some(true);
+    let body_available = surfaced || !has_post;
+    let (canonical, dropped) = CanonicalRequest::new(method, url, &headers, &[], body)?;
+    Ok((canonical, dropped, body_available))
+}
+
+impl ConsentHold {
+    pub fn new(hold_ttl_ms: u64) -> Self {
+        ConsentHold {
+            hold_ttl_ms: hold_ttl_ms.clamp(1, DEFAULT_HOLD_TTL_MS),
+            held: Vec::new(),
+            next_id: 1,
+            released: 0,
+            denied: 0,
+            expired: 0,
+            failed_closed: 0,
+        }
+    }
+
+    pub fn held(&self) -> &[HeldRequest] {
+        &self.held
+    }
+
+    /// Decide one paused request. `armed` = a consent arm window is on.
+    pub fn on_paused(
+        &mut self,
+        session: Option<&str>,
+        params: &Value,
+        armed: bool,
+        now: u64,
+    ) -> PausedDecision {
+        let Some(request_id) = params.get("requestId").and_then(Value::as_str) else {
+            // Unanswerable pause stays paused (contained).
+            return PausedDecision::Held(0);
+        };
+        let method = params
+            .get("request")
+            .and_then(|r| r.get("method"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        // A missing method is treated as non-safe: held, never passed.
+        if !method.is_empty() && !consent::is_held(method, armed) {
+            return PausedDecision::Continue;
+        }
+        let (canonical, dropped, body_available) = match canonical_from_paused(params) {
+            Ok(v) => v,
+            Err(_) => {
+                self.failed_closed += 1;
+                return PausedDecision::Fail("CONSENT_UNCANONICAL");
+            }
+        };
+        if self.held.len() >= MAX_HELD {
+            self.failed_closed += 1;
+            return PausedDecision::Fail("CONSENT_HOLD_FULL");
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.held.push(HeldRequest {
+            id,
+            request_id: request_id.to_string(),
+            session: session.map(str::to_string),
+            canonical,
+            dropped,
+            resource_type: params
+                .get("resourceType")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            held_at_ms: now,
+            body_available,
+        });
+        PausedDecision::Held(id)
+    }
+
+    fn fail_reply(h: &HeldRequest) -> Reply {
+        Reply {
+            method: "Fetch.failRequest",
+            params: json!({ "requestId": h.request_id, "errorReason": "BlockedByClient" }),
+            session: h.session.clone(),
+        }
+    }
+
+    /// Fails every hold older than the hold TTL.
+    pub fn expire(&mut self, now: u64) -> Vec<Reply> {
+        let ttl = self.hold_ttl_ms;
+        let (old, keep): (Vec<_>, Vec<_>) = self
+            .held
+            .drain(..)
+            .partition(|h| now.saturating_sub(h.held_at_ms) >= ttl);
+        self.held = keep;
+        self.expired += old.len() as u64;
+        old.iter().map(Self::fail_reply).collect()
+    }
+
+    pub fn deny(&mut self, id: u64) -> Result<Reply, CErr> {
+        let pos = self
+            .held
+            .iter()
+            .position(|h| h.id == id)
+            .ok_or("CONSENT_NOT_HELD")?;
+        let h = self.held.remove(pos);
+        self.denied += 1;
+        Ok(Self::fail_reply(&h))
+    }
+
+    /// Fails everything (hold mode off).
+    pub fn deny_all(&mut self) -> Vec<Reply> {
+        let all = std::mem::take(&mut self.held);
+        self.denied += all.len() as u64;
+        all.iter().map(Self::fail_reply).collect()
+    }
+
+    /// Verify-and-consume `token` against held request `id`, then
+    /// build the exact `Fetch.continueRequest`. On refusal the request
+    /// stays held and the token stays unused.
+    pub fn release(
+        &mut self,
+        id: u64,
+        token: &str,
+        auth: &mut ConsentAuthority,
+        now: u64,
+    ) -> Result<Released, CErr> {
+        let pos = self
+            .held
+            .iter()
+            .position(|h| h.id == id)
+            .ok_or("CONSENT_NOT_HELD")?;
+        if now.saturating_sub(self.held[pos].held_at_ms) >= self.hold_ttl_ms {
+            return Err("CONSENT_HOLD_EXPIRED");
+        }
+        if !self.held[pos].body_available {
+            return Err("CONSENT_BODY_UNAVAILABLE");
+        }
+        let v = auth.verify_and_consume(token, &self.held[pos].canonical, now)?;
+        let h = self.held.remove(pos);
+        self.released += 1;
+        let mut headers: Vec<Value> = h
+            .canonical
+            .headers
+            .iter()
+            .map(|(n, val)| json!({ "name": n, "value": val }))
+            .collect();
+        headers.push(json!({ "name": "Idempotency-Key", "value": v.idempotency_key }));
+        let mut params = json!({
+            "requestId": h.request_id,
+            "method": h.canonical.method,
+            "url": h.canonical.url,
+            "headers": headers,
+        });
+        if !h.canonical.body.is_empty() {
+            params["postData"] = Value::from(b64_encode(&h.canonical.body));
+        }
+        Ok(Released {
+            reply: Reply {
+                method: "Fetch.continueRequest",
+                params,
+                session: h.session,
+            },
+            digest: v.digest,
+            idempotency_key: v.idempotency_key,
+            label: v.label,
+        })
+    }
+}
+
+/// Whether a consent arm window is active (fails closed to armed).
+pub fn armed_now() -> bool {
+    let now = consent::now_ms();
+    consent::with_authority(|a| a.armed(now)).unwrap_or(true)
+}
+
+type OpErr = (&'static str, String);
+
+fn op_err(code: &'static str) -> OpErr {
+    let msg = match code {
+        "CONSENT_NOT_HELD" => "No held request with that id",
+        "CONSENT_HOLD_OFF" => "Consent hold mode is not on",
+        "CONSENT_HOLD_EXPIRED" => "Held request expired",
+        "CONSENT_BODY_UNAVAILABLE" => "Request body not visible to Nexus; deny only",
+        "CONSENT_DIGEST_MISMATCH" => "Request differs from the approved bytes",
+        "CONSENT_REPLAYED" => "Approval already used",
+        "CONSENT_EXPIRED" => "Approval expired",
+        "CONSENT_TOKEN_INVALID" => "Approval token is not valid",
+        "CONSENT_OPAQUE_REQUIRES_RAW" => "Opaque request needs raw-digest approval",
+        "CONSENT_HOLD_FAILED" => "Could not enable the Fetch hold",
+        "CONSENT_SEND_OUTCOME_UNKNOWN" => "Release outcome unknown; not retried",
+        _ => "Consent operation refused",
+    };
+    (code, msg.to_string())
+}
+
+fn req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, OpErr> {
+    obj.get(key)
+        .and_then(Value::as_u64)
+        .ok_or(("MISSING_PARAM", format!("Missing integer param \"{key}\"")))
+}
+
+fn send_replies(chrome: &mut crate::cdp::Chrome, replies: Vec<Reply>) {
+    for r in replies {
+        chrome.reply_detached(r.method, r.params, r.session.as_deref());
+    }
+}
+
+/// Engine dispatch for `consent_hold`, `consent_held`,
+/// `consent_release` and `consent_deny`.
+pub fn handle_op(
+    chrome: &mut crate::cdp::Chrome,
+    op: &str,
+    obj: &Map<String, Value>,
+    timeout_ms: u64,
+) -> Result<Value, OpErr> {
+    let now = consent::now_ms();
+    if op == "consent_hold" {
+        let on = obj.get("on").and_then(Value::as_bool).unwrap_or(true);
+        if !on {
+            let replies = chrome
+                .take_consent_hold()
+                .map(|mut h| h.deny_all())
+                .unwrap_or_default();
+            let denied = replies.len();
+            send_replies(chrome, replies);
+            if !chrome.fetch_guard_active() {
+                let _ = chrome.call("Fetch.disable", json!({}), timeout_ms);
+            }
+            return Ok(json!({ "hold": false, "denied": denied }));
+        }
+        let ttl = obj
+            .get("holdTtlMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_HOLD_TTL_MS);
+        if chrome.consent_hold().is_none() {
+            // Install before Fetch.enable so no pause arrives unheld.
+            chrome.set_consent_hold(ConsentHold::new(ttl));
+            if !chrome.fetch_guard_active() {
+                let enabled = chrome.call(
+                    "Fetch.enable",
+                    json!({
+                        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
+                        "handleAuthRequests": false
+                    }),
+                    timeout_ms,
+                );
+                if enabled.is_err() {
+                    chrome.take_consent_hold();
+                    return Err(op_err("CONSENT_HOLD_FAILED"));
+                }
+            }
+        } else if let Some(h) = chrome.consent_hold_mut() {
+            h.hold_ttl_ms = ttl.clamp(1, DEFAULT_HOLD_TTL_MS);
+        }
+        let owner = if chrome.fetch_guard_active() {
+            "bundle_guard"
+        } else {
+            "consent_hold"
+        };
+        return Ok(json!({ "hold": true, "fetchOwner": owner }));
+    }
+    if chrome.consent_hold().is_none() {
+        return Err(op_err("CONSENT_HOLD_OFF"));
+    }
+    match op {
+        "consent_held" => {
+            let wait = obj
+                .get("waitMs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                .min(timeout_ms)
+                .min(MAX_WAIT_MS);
+            let min = obj.get("min").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            let deadline = Instant::now() + Duration::from_millis(wait);
+            loop {
+                chrome.wait_any_event(&[], 25);
+                let count = chrome.consent_hold().map_or(0, |h| h.held().len());
+                if count >= min || Instant::now() >= deadline {
+                    break;
+                }
+            }
+            let now = consent::now_ms();
+            let replies = chrome
+                .consent_hold_mut()
+                .map(|h| h.expire(now))
+                .unwrap_or_default();
+            send_replies(chrome, replies);
+            let hold = chrome.consent_hold().ok_or(op_err("CONSENT_HOLD_OFF"))?;
+            let mut list = Vec::new();
+            for h in hold.held() {
+                let p =
+                    consent::with_authority(|a| a.preview(&h.canonical, now)).map_err(op_err)?;
+                let headers: Vec<Value> = h
+                    .canonical
+                    .headers
+                    .iter()
+                    .map(|(n, v)| json!([n, v]))
+                    .collect();
+                list.push(json!({
+                    "heldId": h.id,
+                    "method": h.canonical.method,
+                    "url": h.canonical.url,
+                    "resourceType": h.resource_type,
+                    "digest": p.digest,
+                    "opaque": p.decoded.opaque || !h.body_available,
+                    "opaqueReason": if h.body_available { Value::from(p.decoded.opaque_reason) } else { Value::from("body_unavailable") },
+                    "approvable": if !h.body_available { "deny_only" } else if p.decoded.opaque { "raw_digest_only" } else { "fields" },
+                    "fields": p.decoded.fields.iter().map(|f| json!({"source": f.source, "name": f.name, "value": f.value})).collect::<Vec<_>>(),
+                    "headers": headers,
+                    "droppedHeaders": h.dropped,
+                    "bodyBytes": h.canonical.body.len(),
+                    "heldForMs": now.saturating_sub(h.held_at_ms),
+                }));
+            }
+            Ok(json!({
+                "held": list,
+                "count": hold.held().len(),
+                "released": hold.released,
+                "denied": hold.denied,
+                "expired": hold.expired,
+                "failedClosed": hold.failed_closed,
+            }))
+        }
+        "consent_release" => {
+            let id = req_u64(obj, "heldId")?;
+            let token = obj.get("token").and_then(Value::as_str).ok_or((
+                "MISSING_PARAM",
+                "Missing string param \"token\"".to_string(),
+            ))?;
+            let hold = chrome
+                .consent_hold_mut()
+                .ok_or(op_err("CONSENT_HOLD_OFF"))?;
+            let rel = consent::with_authority(|a| hold.release(id, token, a, now))
+                .map_err(op_err)?
+                .map_err(op_err)?;
+            // Write-ahead: the token is consumed; a failed write is an
+            // unknown outcome, never a resend.
+            if !chrome.reply_detached(
+                rel.reply.method,
+                rel.reply.params,
+                rel.reply.session.as_deref(),
+            ) {
+                return Err(op_err("CONSENT_SEND_OUTCOME_UNKNOWN"));
+            }
+            Ok(json!({
+                "released": true,
+                "heldId": id,
+                "digest": rel.digest,
+                "idempotencyKey": rel.idempotency_key,
+                "label": rel.label,
+            }))
+        }
+        "consent_deny" => {
+            let id = req_u64(obj, "heldId")?;
+            let hold = chrome
+                .consent_hold_mut()
+                .ok_or(op_err("CONSENT_HOLD_OFF"))?;
+            let r = hold.deny(id).map_err(op_err)?;
+            chrome.reply_detached(r.method, r.params, r.session.as_deref());
+            Ok(json!({ "denied": true, "heldId": id }))
+        }
+        _ => Err((
+            "UNSUPPORTED_OP",
+            "Unsupported consent operation".to_string(),
+        )),
+    }
+}
+
+#[cfg(test)]
+#[path = "consent_hold_tests.rs"]
+mod tests;
