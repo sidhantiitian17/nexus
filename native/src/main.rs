@@ -4,6 +4,7 @@ mod bridge;
 mod browse;
 mod bundle;
 mod cdp;
+mod consent;
 mod deadline;
 mod decision;
 mod decision_sync;

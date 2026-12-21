@@ -3135,6 +3135,17 @@ impl Engine {
             "pay" => self.op_pay(obj, timeout_ms),
             "pay_status" => self.op_pay_status(obj),
             "pay_reconcile" => self.op_pay_reconcile(obj, timeout_ms),
+            // BET1-CONSENT-01: wire-bound consent (consent.rs).
+            "consent_preview" | "consent_approve" | "consent_send" | "consent_arm" => {
+                let start = Instant::now();
+                crate::consent::handle_op(canonical_op, obj, timeout_ms)
+                    .map(|data| OpSuccess {
+                        data,
+                        dispatch_ms: elapsed_ms(start),
+                        confirm_ms: 0.0,
+                    })
+                    .map_err(|(code, msg)| EngineError::new(code, msg))
+            }
             _ => Err(EngineError::new("UNSUPPORTED_OP", "Unsupported operation")),
         })();
         let outcome = match (fetch_blocked_before, outcome) {
@@ -8790,6 +8801,10 @@ fn is_supported_op(op: &str) -> bool {
             | "pay"
             | "pay_status"
             | "pay_reconcile"
+            | "consent_preview"
+            | "consent_approve"
+            | "consent_send"
+            | "consent_arm"
             | "reset"
             | "latency"
             | "exit"
