@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 use tempfile::TempDir;
 
+/// WARM-RESET-01: fresh BrowserContext swap for a warm-worker reset.
+mod warm_context;
+
 /// Chrome discovery: NEXUS_CHROME_PATH override, then per-OS defaults.
 /// The ceremony runs on the user's own machine, so the binary must not be
 /// hardcoded to one Linux path.

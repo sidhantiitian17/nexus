@@ -7,6 +7,9 @@ use url::Url;
 
 use crate::cdp::Chrome;
 
+/// WARM-RESET-01: `reset` = fresh BrowserContext per lease.
+mod warm_reset;
+
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
 const MIN_TIMEOUT_MS: u64 = 10;
 const MAX_TIMEOUT_MS: u64 = 60000;
@@ -3110,7 +3113,7 @@ impl Engine {
                     confirm_ms: 0.0,
                 })
             }
-            "reset" => self.op_reset(timeout_ms),
+            "reset" => self.op_reset_isolated(timeout_ms),
             "navigate" => self.op_navigate(obj, timeout_ms),
             "discover" => self.op_discover(obj, timeout_ms),
             "click" => self.op_click(obj, timeout_ms),

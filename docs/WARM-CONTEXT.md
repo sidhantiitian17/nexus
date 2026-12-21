@@ -101,3 +101,76 @@ canary as regression fixture on Chrome upgrades and in pool
 integration tests; per-session attestation only if a cheaper
 design with a real threat model appears. Pass means the pinned
 Chrome passed these checks, not an isolation certificate.
+
+## WARM-RESET-01 — provable warm-worker reset in the engine (2026-12-21)
+
+`reset` no longer navigates the one page to about:blank. It now
+swaps the session to a blank target in a brand-new BrowserContext
+and disposes every earlier context; default-context pages from the
+first lease are closed (code: `native/src/engine/warm_reset.rs`,
+`native/src/cdp/warm_context.rs`). Chrome stays warm; renderers are
+never shared across BrowserContexts. Two pipelined browser round
+trips (createBrowserContext + inventory; createTarget overlapped
+with disposeBrowserContext/closeTarget), then a teardown proof
+(only the new context listed, no page outside it), attach + domain
+enables, and `Browser.setDownloadBehavior deny` for the new context.
+Any failure, or a failed bundle-guard re-arm, closes the whole
+browser (`isolation: "browser_closed"`); the next op cold-launches.
+In bundle mode auto-attach is switched off for the swap and
+`ensure_fetch_guard` re-arms Fetch + auto-attach on the new target;
+the new context is pinned to the same SOCKS egress gate.
+
+Approach (a) (fresh context per lease) was chosen over (b) (in-place
+clearDataForOrigin + cookie/cache clear + SW unregister) because (b)
+needs to know every origin a task touched and misses surfaces
+(permissions, partitioned storage) by construction; disposal drops
+the whole storage partition.
+
+Leak canary (`warm_reset_leak_canary_in_chrome`, real Chrome 159,
+sandbox on, non-root): loopback `std::net::TcpListener` fixture;
+each lease seeds cookie (JS), HttpOnly Set-Cookie, localStorage,
+sessionStorage, IndexedDB, Cache Storage, service worker, HTTP
+cache (server hit count), Browser.grantPermissions (geolocation,
+notifications) and a download (setDownloadBehavior allow). The
+same-lease positive control sees all 11; after `reset` the next
+lease sees 0 of 11, and its first navigation reaches the server
+with no Cookie header. Checked for default→fresh and fresh→fresh.
+RED before the change (old about:blank reset): 10/11 leaked (all
+but download, which the per-tab download throttle masked). Detector
+checks by mutation: allowing downloads in the new context makes the
+download surface fail.
+
+Bundle mode (`warm_reset_rearms_bundle_guard_in_chrome`): after each
+of 2 resets the guard is re-armed (a foreign page in the lease
+context is caught by auto-attach; a foreign fetch never reaches the
+server; declared traffic flows through the egress gate). Mutation:
+skipping the re-arm fails the test. Not distinguishable by test on
+Chrome 159: the explicit per-context proxy pin and the explicit
+download deny (contexts already inherit the launch proxy and do not
+download by default); both kept as defence in depth.
+
+Numbers (debug build, nobody, sandbox on, Chrome 159, load avg ~2,
+`warm_reset_bench_in_chrome`, n=30 warm / 10 cold):
+release-time reset p50 105.3 ms / p95 146.9 ms (phases p50:
+context+inventory 6.4, target+teardown 49.2, teardown proof 39.4,
+attach+enables 10.0); pooled checkout→page ready (navigate after a
+release-time reset) p50 40.0 ms / p95 55.3 ms; reset+navigate
+p50 152.7 / p95 199.6 ms; cold launch→ready p50 339.9 / p95 409.5
+ms (2.2x). Under load avg 4–10 the same bench gave reset p50
+186–335 ms and pooled checkout p50 ~127 ms: report load with every
+number.
+
+`nexus parallel run --warm-reuse` (opt-in): a worker with no
+provisioned secrets whose task ended without a transport error is
+kept only if its `reset` answers `isolation: "fresh_context"` (or
+`no_browser`), and goes back to the pool with the same origin pin;
+otherwise it is exited and recycled as before. E2E (12 read tasks,
+each setting a cookie, jobs 2, ungated loopback, debug build):
+wall 5.05 s → 2.77 s, child CPU 0.73 → 0.35 s/task, and all 12
+first navigations carried no cookie.
+
+Scope honesty: storage/permission/download isolation on the tested
+surfaces; contexts share the browser process (not process
+isolation); TLS session cache and engine-process state other than
+the page (e.g. the in-memory replay registry) are not reset by
+design; download files a lease wrote stay where it wrote them.
