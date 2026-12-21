@@ -1324,6 +1324,9 @@ pub struct Chrome {
     /// only on confirmed guard arming (or worker -32601 when the
     /// egress gate is active); otherwise the target is closed.
     pending_guarded_release: HashMap<u64, (String, String, GuardedKind)>,
+    /// BET1-CONSENT-02: opt-in wire-bound consent hold (consent_hold.rs).
+    /// Consulted inside answer_paused, after the bundle guard allows.
+    consent_hold: Option<crate::consent_hold::ConsentHold>,
     /// COLD-03: init mein target kaise mila — launch marks mein
     /// jaata hai taaki poll-vs-event ablation binary ke bahar se
     /// verify ho sake, andaze se nahi.
@@ -1715,6 +1718,7 @@ impl Chrome {
             main_target_id: None,
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
+            consent_hold: None,
             target_stats: TargetStats {
                 font_seed_ms: Some(font_seed_ms),
                 ..TargetStats::default()
@@ -2147,6 +2151,65 @@ impl Chrome {
         self.fetch_blocked.clone()
     }
 
+    /// BET1-CONSENT-02 hooks (consent_hold.rs owns the logic).
+    pub fn fetch_guard_active(&self) -> bool {
+        self.fetch_guard.is_some()
+    }
+
+    pub fn consent_hold(&self) -> Option<&crate::consent_hold::ConsentHold> {
+        self.consent_hold.as_ref()
+    }
+
+    pub fn consent_hold_mut(&mut self) -> Option<&mut crate::consent_hold::ConsentHold> {
+        self.consent_hold.as_mut()
+    }
+
+    pub fn set_consent_hold(&mut self, hold: crate::consent_hold::ConsentHold) {
+        self.consent_hold = Some(hold);
+    }
+
+    pub fn take_consent_hold(&mut self) -> Option<crate::consent_hold::ConsentHold> {
+        self.consent_hold.take()
+    }
+
+    /// Fire-and-forget answer to a paused request (main session when
+    /// `session` is None). False when the write failed.
+    pub fn reply_detached(&mut self, method: &str, params: Value, session: Option<&str>) -> bool {
+        let session = session
+            .map(str::to_string)
+            .or_else(|| self.session_id.clone());
+        self.write_detached(method, params, session.as_deref())
+            .is_some()
+    }
+
+    /// Runs the consent hold on one paused request. True when it
+    /// answered or kept the pause (held / failed closed); false means
+    /// the caller continues it as before.
+    fn consent_paused(&mut self, msg: &Value) -> bool {
+        let Some(hold) = self.consent_hold.as_mut() else {
+            return false;
+        };
+        let session = msg.get("sessionId").and_then(Value::as_str);
+        let params = msg.get("params").unwrap_or(&Value::Null);
+        let armed = crate::consent_hold::armed_now();
+        match hold.on_paused(session, params, armed, crate::consent::now_ms()) {
+            crate::consent_hold::PausedDecision::Continue => false,
+            crate::consent_hold::PausedDecision::Held(_) => true,
+            crate::consent_hold::PausedDecision::Fail(_) => {
+                if let Some(rid) = params.get("requestId").and_then(Value::as_str) {
+                    let rid = rid.to_string();
+                    let session = session.map(str::to_string);
+                    self.reply_detached(
+                        "Fetch.failRequest",
+                        json!({ "requestId": rid, "errorReason": "BlockedByClient" }),
+                        session.as_deref(),
+                    );
+                }
+                true
+            }
+        }
+    }
+
     pub fn has_egress_gate(&self) -> bool {
         self.egress_gate.is_some()
     }
@@ -2185,6 +2248,7 @@ impl Chrome {
             main_target_id: None,
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
+            consent_hold: None,
             target_stats: TargetStats::default(),
         }
     }
@@ -2377,6 +2441,19 @@ impl Chrome {
 
     fn answer_paused(&mut self, msg: &Value) {
         let Some(guard) = self.fetch_guard.clone() else {
+            // BET1-CONSENT-02: hold mode without a bundle owns Fetch on
+            // the main session only; anything not held continues.
+            let msg_session = msg.get("sessionId").and_then(Value::as_str);
+            let main = msg_session.is_none() || msg_session == self.session_id.as_deref();
+            if main && self.consent_hold.is_some() && !self.consent_paused(msg) {
+                if let Some((request_id, ..)) = fetch_paused_parts(msg) {
+                    self.reply_detached(
+                        "Fetch.continueRequest",
+                        json!({ "requestId": request_id }),
+                        msg_session,
+                    );
+                }
+            }
             return;
         };
         // Only pauses on sessions we guard are ours to answer: the
@@ -2423,6 +2500,10 @@ impl Chrome {
                 }
             }
             self.fetch_blocked.last_host = Some(blocked_host_label(&url));
+        }
+        // BET1-CONSENT-02: what the guard allows may still be held.
+        if allow && self.consent_hold.is_some() && self.consent_paused(msg) {
+            return;
         }
         let (method, params) = if allow {
             ("Fetch.continueRequest", json!({ "requestId": request_id }))
@@ -3642,6 +3723,7 @@ mod chrome_discovery_tests {
             main_target_id: None,
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
+            consent_hold: None,
             target_stats: TargetStats::default(),
         };
         let results = chrome
@@ -3733,6 +3815,7 @@ mod chrome_discovery_tests {
             main_target_id: None,
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
+            consent_hold: None,
             target_stats: TargetStats::default(),
         };
         chrome.call_detached("Runtime.releaseObject", json!({"objectId":"x"}));
@@ -3898,6 +3981,7 @@ mod chrome_discovery_tests {
             main_target_id: None,
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
+            consent_hold: None,
             target_stats: TargetStats::default(),
         };
         (chrome, peer)
@@ -4191,6 +4275,7 @@ mod chrome_discovery_tests {
             main_target_id: None,
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
+            consent_hold: None,
             target_stats: TargetStats::default(),
         };
         (chrome, peer)
@@ -5061,5 +5146,44 @@ mod chrome_discovery_tests {
             std::fs::read(outside.path().join("keep.txt")).unwrap(),
             b"keep"
         );
+    }
+
+    // BET1-CONSENT-02: one Fetch owner. The bundle guard decides
+    // first (foreign request blocked, never held); an allowed POST is
+    // held (no answer written); an allowed GET continues.
+    #[test]
+    fn consent_hold_coexists_with_bundle_guard() {
+        let (mut chrome, peer) = fence_chrome(vec![]);
+        chrome.set_fetch_guard(
+            Arc::new(|url| url.starts_with("http://127.0.0.1")),
+            Some("F1".into()),
+        );
+        chrome.set_consent_hold(crate::consent_hold::ConsentHold::default());
+        let paused = |rid: &str, method: &str, url: &str| {
+            json!({
+                "method": "Fetch.requestPaused",
+                "sessionId": "s1",
+                "params": {
+                    "requestId": rid,
+                    "frameId": "F1",
+                    "resourceType": "Fetch",
+                    "request": {"method": method, "url": url, "headers": {},
+                                "postData": "a=1", "hasPostData": true}
+                }
+            })
+        };
+        chrome.answer_paused(&paused("foreign", "POST", "http://evil.example/x"));
+        chrome.answer_paused(&paused("held", "POST", "http://127.0.0.1:9/x"));
+        chrome.answer_paused(&paused("get", "GET", "http://127.0.0.1:9/y"));
+        assert_eq!(chrome.consent_hold().unwrap().held().len(), 1);
+        assert_eq!(chrome.fetch_blocked.egress, 1);
+        let mut buf = Vec::new();
+        let first = peer_read_frame(peer, &mut buf);
+        assert_eq!(first["method"], "Fetch.failRequest");
+        assert_eq!(first["params"]["requestId"], "foreign");
+        let second = peer_read_frame(peer, &mut buf);
+        assert_eq!(second["method"], "Fetch.continueRequest");
+        assert_eq!(second["params"]["requestId"], "get");
+        unsafe { libc::close(peer) };
     }
 }

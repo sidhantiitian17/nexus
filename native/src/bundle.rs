@@ -34,6 +34,9 @@ pub const MAX_TITLE_BYTES: usize = 128;
 pub const KNOWN_ACTIONS: &[&str] = &[
     "navigate", "observe", "discover", "click", "fill", "press", "extract", "wait", "assert",
     "spend", "pay",
+    // BET1-CONSENT-02: consent_preview/approve/send/arm/hold/held/
+    // release/deny authorize as one action; default stays deny.
+    "consent",
 ];
 
 /// One debit request against the envelope.

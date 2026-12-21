@@ -1,0 +1,293 @@
+//! BET1-CONSENT-02 engine tests: bundle grant of the consent family,
+//! and the browser hold end-to-end in a real (sandboxed) Chrome.
+use super::*;
+use crate::bundle::{append_bundle, Bundle, Chunk, Manifest};
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+fn bundle_engine(actions: &[&str]) -> (Engine, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bundles.jsonl");
+    let now = crate::bundle::now_unix();
+    let manifest = Manifest {
+        task: "Consent fixture".into(),
+        currency: None,
+        expires_unix: now + 3600,
+        chunks: vec![Chunk {
+            title: "Fixture".into(),
+            sites: vec!["127.0.0.1".into()],
+            actions: actions.iter().map(|a| a.to_string()).collect(),
+            budget_minor: None,
+            observe_fields: None,
+        }],
+    };
+    let mut bundle = Bundle::declare(manifest, now).unwrap();
+    bundle.approve(now).unwrap();
+    let id = bundle.id.clone();
+    append_bundle(&path, &bundle).unwrap();
+    let mut engine = Engine::new();
+    engine.bundle_id = Some(id);
+    engine.bundle_path = path;
+    engine.current_host = Some("127.0.0.1".into());
+    engine.current_url = Some("http://127.0.0.1:8080/".into());
+    (engine, dir)
+}
+
+#[test]
+fn consent_ops_denied_by_default_and_grantable_in_bundle() {
+    let obj = Map::new();
+    let (mut plain, _d1) = bundle_engine(&["navigate", "click"]);
+    for op in [
+        "consent_preview",
+        "consent_approve",
+        "consent_arm",
+        "consent_hold",
+        "consent_held",
+        "consent_release",
+        "consent_deny",
+    ] {
+        let err = plain.bundle_gate(op, &obj, 5000).unwrap_err();
+        assert_eq!(err.code, "BUNDLE_NOT_ALLOWED", "op={op}");
+    }
+    let (mut granted, _d2) = bundle_engine(&["navigate", "consent"]);
+    for op in [
+        "consent_preview",
+        "consent_approve",
+        "consent_held",
+        "consent_release",
+    ] {
+        assert!(granted.bundle_gate(op, &obj, 5000).is_ok(), "op={op}");
+    }
+    // Still origin-bound: a foreign page gets nothing.
+    granted.current_host = Some("evil.example.com".into());
+    granted.current_url = Some("http://evil.example.com/".into());
+    assert!(granted.bundle_gate("consent_release", &obj, 5000).is_err());
+}
+
+type Effects = Arc<Mutex<Vec<(String, Option<String>)>>>;
+
+const PAGE: &str = r#"<!doctype html><html><body>
+<form id="f" action="/submit" method="post">
+<input name="item" value="book"><input name="amount" value="10">
+</form>
+<script>
+window.send = () => fetch('/submit', {method: 'POST',
+  body: new URLSearchParams(new FormData(document.getElementById('f')))})
+  .then(r => r.text()).then(t => { document.title = 'done:' + t; })
+  .catch(() => { document.title = 'failed'; });
+</script></body></html>"#;
+
+fn serve(stream: std::net::TcpStream, effects: Effects) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).is_err() {
+        return;
+    }
+    let mut len = 0usize;
+    let mut idem = None;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+            break;
+        }
+        if let Some((n, v)) = h.split_once(':') {
+            let n = n.trim().to_ascii_lowercase();
+            if n == "content-length" {
+                len = v.trim().parse().unwrap_or(0);
+            } else if n == "idempotency-key" {
+                idem = Some(v.trim().to_string());
+            }
+        }
+    }
+    let mut body = vec![0u8; len];
+    let _ = reader.read_exact(&mut body);
+    let mut out = stream;
+    let resp = if line.starts_with("POST /submit") {
+        effects
+            .lock()
+            .unwrap()
+            .push((String::from_utf8_lossy(&body).into_owned(), idem));
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+    } else if line.starts_with("GET / ") {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+            PAGE.len()
+        )
+    } else {
+        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+    };
+    let _ = out.write_all(resp.as_bytes());
+}
+
+fn fixture() -> (u16, Effects) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let effects: Effects = Arc::new(Mutex::new(Vec::new()));
+    let fx = effects.clone();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let fx = fx.clone();
+            std::thread::spawn(move || serve(s, fx));
+        }
+    });
+    (port, effects)
+}
+
+fn ok(engine: &mut Engine, cmd: Value) -> Value {
+    let resp = engine.execute(&cmd);
+    assert_eq!(resp["ok"], true, "cmd={cmd} resp={resp}");
+    resp["result"].clone()
+}
+
+fn eval(engine: &mut Engine, js: &str) {
+    engine
+        .chrome
+        .as_mut()
+        .unwrap()
+        .call("Runtime.evaluate", json!({ "expression": js }), 5000)
+        .expect("evaluate");
+}
+
+fn held(engine: &mut Engine, min: usize) -> Vec<Value> {
+    let r = ok(
+        engine,
+        json!({"id": "h", "op": "consent_held", "waitMs": 5000, "min": min, "timeoutMs": 8000}),
+    );
+    r["held"].as_array().unwrap().clone()
+}
+
+fn effect_count(effects: &Effects) -> usize {
+    effects.lock().unwrap().len()
+}
+
+#[test]
+fn consent_hold_in_chrome_releases_exactly_once_with_idempotency_key() {
+    if crate::cdp::running_as_root() {
+        eprintln!("skip: Chrome refuses root; run via nobody-test.sh");
+        return;
+    }
+    let (port, effects) = fixture();
+    let mut engine = Engine::new();
+    {
+        let _env = crate::cdp::CHROME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let url = format!("http://127.0.0.1:{port}/");
+        ok(
+            &mut engine,
+            json!({"id": "n", "op": "navigate", "url": url}),
+        );
+    }
+    let on = ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+    assert_eq!(on["fetchOwner"], "consent_hold");
+
+    // 1. Without approval: held, zero server effects.
+    eval(&mut engine, "send()");
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "{list:?}");
+    let first = list[0].clone();
+    assert_eq!(first["method"], "POST");
+    assert_eq!(first["approvable"], "fields");
+    let fields: Vec<(String, String)> = first["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["name"].as_str().unwrap().to_string(),
+                f["value"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert!(
+        fields.contains(&("item".into(), "book".into())),
+        "{fields:?}"
+    );
+    assert!(
+        fields.contains(&("amount".into(), "10".into())),
+        "{fields:?}"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        effect_count(&effects),
+        0,
+        "held request must not reach the server"
+    );
+
+    let digest = first["digest"].as_str().unwrap().to_string();
+    let ap = ok(
+        &mut engine,
+        json!({"id": "a", "op": "consent_approve", "digest": digest, "label": "Buy book for 10", "ttlMs": 60000}),
+    );
+    let token = ap["token"].as_str().unwrap().to_string();
+    let key = ap["idempotencyKey"].as_str().unwrap().to_string();
+
+    // 2. Page JS changes the body after preview: the old approval is refused.
+    eval(
+        &mut engine,
+        "document.querySelector('[name=amount]').value='9999'; send()",
+    );
+    let list = held(&mut engine, 2);
+    let changed = list
+        .iter()
+        .find(|h| h["digest"] != digest.as_str())
+        .expect("changed request held")
+        .clone();
+    let resp = engine.execute(&json!({"id": "r", "op": "consent_release",
+        "heldId": changed["heldId"], "token": token}));
+    assert_eq!(resp["ok"], false, "{resp}");
+    assert_eq!(resp["error"]["code"], "CONSENT_DIGEST_MISMATCH");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(effect_count(&effects), 0);
+
+    // 3. Approve the previewed bytes: exactly one effect, with the key.
+    let rel = ok(
+        &mut engine,
+        json!({"id": "r", "op": "consent_release", "heldId": first["heldId"], "token": token}),
+    );
+    assert_eq!(rel["idempotencyKey"], key.as_str());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while effect_count(&effects) < 1 && Instant::now() < deadline {
+        // Keep reading CDP so Chrome is never blocked on us.
+        ok(
+            &mut engine,
+            json!({"id": "p", "op": "consent_held", "waitMs": 100}),
+        );
+    }
+    {
+        let fx = effects.lock().unwrap();
+        assert_eq!(fx.len(), 1, "{fx:?}");
+        assert_eq!(fx[0].0, "item=book&amount=10");
+        assert_eq!(fx[0].1.as_deref(), Some(key.as_str()));
+    }
+
+    // 4. Replay: same bytes again, same token -> refused, still 1.
+    eval(
+        &mut engine,
+        "document.querySelector('[name=amount]').value='10'; send()",
+    );
+    let list = held(&mut engine, 2);
+    let again = list
+        .iter()
+        .find(|h| h["digest"] == digest.as_str())
+        .expect("same bytes held again")
+        .clone();
+    let resp = engine.execute(&json!({"id": "r", "op": "consent_release",
+        "heldId": again["heldId"], "token": token}));
+    assert_eq!(resp["error"]["code"], "CONSENT_REPLAYED", "{resp}");
+    for h in &list {
+        ok(
+            &mut engine,
+            json!({"id": "d", "op": "consent_deny", "heldId": h["heldId"]}),
+        );
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    held(&mut engine, 0);
+    assert_eq!(effect_count(&effects), 1);
+    let off = ok(
+        &mut engine,
+        json!({"id": "o", "op": "consent_hold", "on": false}),
+    );
+    assert_eq!(off["hold"], false);
+}

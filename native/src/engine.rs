@@ -3149,6 +3149,21 @@ impl Engine {
             "pay_status" => self.op_pay_status(obj),
             "pay_reconcile" => self.op_pay_reconcile(obj, timeout_ms),
             // BET1-CONSENT-01: wire-bound consent (consent.rs).
+            // BET1-CONSENT-02: browser consent hold (consent_hold.rs).
+            "consent_hold" | "consent_held" | "consent_release" | "consent_deny" => {
+                let start = Instant::now();
+                self.ensure_ready(timeout_ms)?;
+                let chrome = self.chrome.as_mut().ok_or_else(|| {
+                    EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running")
+                })?;
+                crate::consent_hold::handle_op(chrome, canonical_op, obj, timeout_ms)
+                    .map(|data| OpSuccess {
+                        data,
+                        dispatch_ms: elapsed_ms(start),
+                        confirm_ms: 0.0,
+                    })
+                    .map_err(|(code, msg)| EngineError::new(code, msg))
+            }
             "consent_preview" | "consent_approve" | "consent_send" | "consent_arm" => {
                 let start = Instant::now();
                 crate::consent::handle_op(canonical_op, obj, timeout_ms)
@@ -3270,6 +3285,8 @@ impl Engine {
         // payments on a host or it does not.
         let op = match op {
             "pay_preview" | "pay" | "pay_reconcile" => "pay",
+            // BET1-CONSENT-02: the consent family is one grantable action.
+            o if o.starts_with("consent_") => "consent",
             other => other,
         };
         if !crate::bundle::KNOWN_ACTIONS.contains(&op) {
@@ -8818,6 +8835,10 @@ fn is_supported_op(op: &str) -> bool {
             | "consent_approve"
             | "consent_send"
             | "consent_arm"
+            | "consent_hold"
+            | "consent_held"
+            | "consent_release"
+            | "consent_deny"
             | "reset"
             | "latency"
             | "exit"
@@ -13009,6 +13030,10 @@ mod settled_wait_tests {
         assert!(JS_PREPARE_FILL.contains("getBoundingClientRect"));
     }
 }
+
+#[cfg(test)]
+#[path = "consent_hold_engine_tests.rs"]
+mod consent_hold_engine_tests;
 
 #[cfg(test)]
 mod click_hit_check_tests {

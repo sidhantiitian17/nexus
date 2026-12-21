@@ -873,6 +873,14 @@ fn authority() -> &'static Mutex<ConsentAuthority> {
     AUTH.get_or_init(|| Mutex::new(ConsentAuthority::new()))
 }
 
+/// Runs `f` against the per-process authority (consent_hold.rs uses
+/// it to preview and consume against browser-held requests, so CLI and
+/// browser approvals share one key and one consumed ledger).
+pub(crate) fn with_authority<R>(f: impl FnOnce(&mut ConsentAuthority) -> R) -> Result<R, CErr> {
+    let mut auth = authority().lock().map_err(|_| "CONSENT_INTERNAL")?;
+    Ok(f(&mut auth))
+}
+
 type OpErr = (&'static str, String);
 
 fn op_err(code: &'static str) -> OpErr {

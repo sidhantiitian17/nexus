@@ -5,6 +5,7 @@ mod browse;
 mod bundle;
 mod cdp;
 mod consent;
+mod consent_hold;
 mod cpu_cost;
 mod deadline;
 mod deadline_sched;
