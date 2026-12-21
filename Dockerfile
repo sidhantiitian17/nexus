@@ -37,9 +37,10 @@ RUN curl -fsSL -o /tmp/chrome.zip \
       "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/linux64/chrome-linux64.zip" \
     && unzip -q /tmp/chrome.zip -d /opt \
     && rm /tmp/chrome.zip \
-    && ln -s /opt/chrome-linux64/chrome /usr/local/bin/google-chrome \
-    && mkdir -p /opt/google/chrome && ln -s /opt/chrome-linux64/chrome /opt/google/chrome/chrome \
-    && actual="$(/opt/chrome-linux64/chrome --version)" \
+    && mkdir -p /opt/google \
+    && mv /opt/chrome-linux64 /opt/google/chrome \
+    && ln -s /opt/google/chrome/chrome /usr/local/bin/google-chrome \
+    && actual="$(/opt/google/chrome/chrome --version)" \
     && echo "Chrome: ${actual}" \
     && [ "$(echo "${actual}" | awk '{print $NF}')" = "${CHROME_VERSION}" ] \
     || { echo "ERROR: Chrome version mismatch, expected ${CHROME_VERSION}"; exit 1; }
@@ -47,7 +48,7 @@ RUN curl -fsSL -o /tmp/chrome.zip \
 # The gate re-checks the pin at run time (scripts/check-chrome.sh):
 # build-time correctness does not prove the binary still reports the
 # pinned version when the gate actually runs.
-ENV NEXUS_CHROME_PATH=/opt/chrome-linux64/chrome \
+ENV NEXUS_CHROME_PATH=/opt/google/chrome/chrome \
     NEXUS_EXPECTED_CHROME_VERSION=${CHROME_VERSION}
 
 # Pinned Rust toolchain (matches rust-toolchain.toml). Installed under

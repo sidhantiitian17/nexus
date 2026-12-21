@@ -31,7 +31,10 @@ stage "node e2e"
 npm run test:e2e || fail "node e2e"
 
 stage "node worker"
-npm run test:worker || fail "node worker"
+# The host worker refuses ambient browser overrides by design
+# (AMBIENT_OVERRIDE_REJECTED), so its suite runs without the image's
+# NEXUS_CHROME_PATH; it uses the fixed /opt/google/chrome/chrome path.
+env -u NEXUS_CHROME_PATH npm run test:worker || fail "node worker"
 
 stage "replay negative controls"
 # Positive: real fixture replay must pass with server ledger 0 -> 1.
