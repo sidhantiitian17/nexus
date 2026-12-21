@@ -15,6 +15,12 @@
 //!   still gated by the plan's live-state guards (`deadline::fire_now`).
 //!   The listening window ends at T + margin (then `missed`). One matching
 //!   frame is evaluated once: a failed guard is terminal (`guard_failed`).
+//! - `sse` / `ndjson` (wire-first over plain HTTP/1.1): GET a loopback
+//!   `http://` stream (`text/event-stream` events joined from `data:`
+//!   lines, or one JSON value per line), chunked or close-delimited, and
+//!   apply the same clauses, live-guard-before-fire rule and window as
+//!   `ws`. Lines are bounded (MAX_STREAM_LINE); a longer one is a
+//!   protocol error, never a match.
 //!
 //! Bounds: at most MAX_ARMED pending arms, T within 24 h (enforced by
 //! `deadline::compile`). Arms live in this process only: if the process
@@ -42,6 +48,8 @@ const CANCEL_WAIT: Duration = Duration::from_millis(3_000);
 const MAX_CLAUSES: usize = 8;
 const MAX_WS_MESSAGE: usize = 64 * 1024;
 const MAX_HANDSHAKE: usize = 8 * 1024;
+const MAX_STREAM_LINE: usize = 64 * 1024;
+const MAX_CHUNK_LINE: usize = 128;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 fn derr(code: &'static str, message: impl Into<String>) -> DeadlineError {
@@ -75,10 +83,26 @@ struct WsTrigger {
     clauses: Vec<Clause>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StreamFormat {
+    Sse,
+    Ndjson,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct StreamTrigger {
+    format: StreamFormat,
+    addr: SocketAddr,
+    host_header: String,
+    path: String,
+    clauses: Vec<Clause>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Trigger {
     Clock,
     Ws(WsTrigger),
+    Stream(StreamTrigger),
 }
 
 impl Trigger {
@@ -86,6 +110,10 @@ impl Trigger {
         match self {
             Trigger::Clock => "clock",
             Trigger::Ws(_) => "ws",
+            Trigger::Stream(t) => match t.format {
+                StreamFormat::Sse => "sse",
+                StreamFormat::Ndjson => "ndjson",
+            },
         }
     }
 }
@@ -155,37 +183,9 @@ fn parse_trigger(v: Option<&Value>) -> Result<Trigger, DeadlineError> {
     }
     match o.get("kind").and_then(Value::as_str) {
         Some("clock") if o.len() == 1 => Ok(Trigger::Clock),
-        Some("ws") => {
-            let raw = o
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| derr("MISSING_PARAM", "ws trigger requires \"url\""))?;
-            let u = url::Url::parse(raw)
-                .map_err(|_| derr("INVALID_URL", "trigger url is not a valid URL"))?;
-            if u.scheme() != "ws" {
-                return Err(derr(
-                    "TARGET_NOT_LOOPBACK",
-                    "trigger url scheme must be ws (loopback fixture)",
-                ));
-            }
-            if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
-                return Err(derr(
-                    "INVALID_URL",
-                    "trigger url must not carry credentials",
-                ));
-            }
-            let host = u
-                .host_str()
-                .ok_or_else(|| derr("INVALID_URL", "trigger url has no host"))?;
-            let port = u
-                .port_or_known_default()
-                .ok_or_else(|| derr("INVALID_URL", "trigger url has no port"))?;
-            let (addr, host_header) = deadline::parse_target(&format!("http://{host}:{port}"))?;
-            let mut path = u.path().to_string();
-            if let Some(q) = u.query() {
-                path = format!("{path}?{q}");
-            }
-            let path = deadline::check_path(&path, "trigger url path")?;
+        Some(kind @ ("ws" | "sse" | "ndjson")) => {
+            let scheme = if kind == "ws" { "ws" } else { "http" };
+            let (addr, host_header, path) = parse_loopback_url(o, kind, scheme)?;
             let clauses = match o.get("match") {
                 Some(Value::Array(a)) if !a.is_empty() && a.len() <= MAX_CLAUSES => a
                     .iter()
@@ -195,11 +195,24 @@ fn parse_trigger(v: Option<&Value>) -> Result<Trigger, DeadlineError> {
                 _ => {
                     return Err(derr(
                         "MALFORMED_INPUT",
-                        format!("ws trigger needs \"match\": 1..={MAX_CLAUSES} clauses"),
+                        format!("{kind} trigger needs \"match\": 1..={MAX_CLAUSES} clauses"),
                     ))
                 }
             };
-            Ok(Trigger::Ws(WsTrigger {
+            let format = match kind {
+                "ws" => {
+                    return Ok(Trigger::Ws(WsTrigger {
+                        addr,
+                        host_header,
+                        path,
+                        clauses,
+                    }))
+                }
+                "sse" => StreamFormat::Sse,
+                _ => StreamFormat::Ndjson,
+            };
+            Ok(Trigger::Stream(StreamTrigger {
+                format,
                 addr,
                 host_header,
                 path,
@@ -208,9 +221,49 @@ fn parse_trigger(v: Option<&Value>) -> Result<Trigger, DeadlineError> {
         }
         _ => Err(derr(
             "MALFORMED_INPUT",
-            "trigger.kind must be \"clock\" or \"ws\"",
+            "trigger.kind must be \"clock\", \"ws\", \"sse\" or \"ndjson\"",
         )),
     }
+}
+
+/// Loopback-only trigger URL with the given scheme; no credentials or
+/// fragment. Returns the socket address, Host header and request path.
+fn parse_loopback_url(
+    o: &Map<String, Value>,
+    kind: &str,
+    scheme: &str,
+) -> Result<(SocketAddr, String, String), DeadlineError> {
+    let raw = o
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| derr("MISSING_PARAM", format!("{kind} trigger requires \"url\"")))?;
+    let u =
+        url::Url::parse(raw).map_err(|_| derr("INVALID_URL", "trigger url is not a valid URL"))?;
+    if u.scheme() != scheme {
+        return Err(derr(
+            "TARGET_NOT_LOOPBACK",
+            format!("{kind} trigger url scheme must be {scheme} (loopback fixture)"),
+        ));
+    }
+    if !u.username().is_empty() || u.password().is_some() || u.fragment().is_some() {
+        return Err(derr(
+            "INVALID_URL",
+            "trigger url must not carry credentials",
+        ));
+    }
+    let host = u
+        .host_str()
+        .ok_or_else(|| derr("INVALID_URL", "trigger url has no host"))?;
+    let port = u
+        .port_or_known_default()
+        .ok_or_else(|| derr("INVALID_URL", "trigger url has no port"))?;
+    let (addr, host_header) = deadline::parse_target(&format!("http://{host}:{port}"))?;
+    let mut path = u.path().to_string();
+    if let Some(q) = u.query() {
+        path = format!("{path}?{q}");
+    }
+    let path = deadline::check_path(&path, "trigger url path")?;
+    Ok((addr, host_header, path))
 }
 
 fn pick<'a>(v: &'a Value, field: &str) -> Option<&'a Value> {
@@ -471,6 +524,271 @@ fn ws_wait_and_fire(plan: &Plan, t: &WsTrigger, stop: &AtomicBool) -> Result<Val
     }
 }
 
+// ------------------------------------------------- http stream (sse/ndjson)
+
+fn proto(m: &str) -> DeadlineError {
+    derr("TRIGGER_PROTOCOL", m.to_string())
+}
+
+/// Incremental `Transfer-Encoding: chunked` decoder (trailers ignored).
+#[derive(Default)]
+struct Dechunk {
+    left: usize,
+    crlf: bool,
+    done: bool,
+}
+
+impl Dechunk {
+    /// Moves decoded bytes from `raw` to `out`; `Ok(true)` once the
+    /// terminal zero-size chunk has been read.
+    fn feed(&mut self, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bool, DeadlineError> {
+        loop {
+            if self.done {
+                return Ok(true);
+            }
+            if self.left > 0 {
+                if raw.is_empty() {
+                    return Ok(false);
+                }
+                let n = self.left.min(raw.len());
+                out.extend_from_slice(&raw[..n]);
+                raw.drain(..n);
+                self.left -= n;
+                self.crlf = self.left == 0;
+            } else if self.crlf {
+                if raw.len() < 2 {
+                    return Ok(false);
+                }
+                if &raw[..2] != b"\r\n" {
+                    return Err(proto("bad chunk terminator"));
+                }
+                raw.drain(..2);
+                self.crlf = false;
+            } else {
+                let Some(p) = raw.windows(2).position(|w| w == b"\r\n") else {
+                    if raw.len() > MAX_CHUNK_LINE {
+                        return Err(proto("chunk size line too long"));
+                    }
+                    return Ok(false);
+                };
+                if p > MAX_CHUNK_LINE {
+                    return Err(proto("chunk size line too long"));
+                }
+                let line =
+                    std::str::from_utf8(&raw[..p]).map_err(|_| proto("bad chunk size line"))?;
+                let hex = line.split(';').next().unwrap_or("").trim();
+                if hex.is_empty() || hex.len() > 8 {
+                    return Err(proto("bad chunk size"));
+                }
+                let size = usize::from_str_radix(hex, 16).map_err(|_| proto("bad chunk size"))?;
+                raw.drain(..p + 2);
+                if size == 0 {
+                    self.done = true;
+                } else {
+                    self.left = size;
+                }
+            }
+        }
+    }
+}
+
+/// Splits the decoded body into messages: one SSE event (its `data:`
+/// lines joined with `\n`) or one non-blank NDJSON line.
+struct LineDecoder {
+    format: StreamFormat,
+    body: Vec<u8>,
+    data: Vec<u8>,
+    has_data: bool,
+}
+
+impl LineDecoder {
+    fn new(format: StreamFormat) -> Self {
+        LineDecoder {
+            format,
+            body: Vec::new(),
+            data: Vec::new(),
+            has_data: false,
+        }
+    }
+
+    fn next_message(&mut self) -> Result<Option<Vec<u8>>, DeadlineError> {
+        loop {
+            let Some(p) = self.body.iter().position(|&b| b == b'\n') else {
+                if self.body.len() > MAX_STREAM_LINE {
+                    return Err(proto("stream line too long"));
+                }
+                return Ok(None);
+            };
+            if p > MAX_STREAM_LINE {
+                return Err(proto("stream line too long"));
+            }
+            let mut line: Vec<u8> = self.body.drain(..=p).collect();
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            match self.format {
+                StreamFormat::Ndjson => {
+                    if !line.iter().all(u8::is_ascii_whitespace) {
+                        return Ok(Some(line));
+                    }
+                }
+                StreamFormat::Sse => {
+                    if line.is_empty() {
+                        if self.has_data {
+                            self.has_data = false;
+                            let mut d = std::mem::take(&mut self.data);
+                            d.pop();
+                            return Ok(Some(d));
+                        }
+                        continue;
+                    }
+                    if line[0] == b':' {
+                        continue;
+                    }
+                    let (name, val) = match line.iter().position(|&b| b == b':') {
+                        Some(i) => {
+                            let v = &line[i + 1..];
+                            (&line[..i], v.strip_prefix(b" ").unwrap_or(v))
+                        }
+                        None => (&line[..], &[][..]),
+                    };
+                    if name == b"data" {
+                        if self.data.len() + val.len() + 1 > MAX_WS_MESSAGE {
+                            return Err(proto("event too large"));
+                        }
+                        self.data.extend_from_slice(val);
+                        self.data.push(b'\n');
+                        self.has_data = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// GET the stream; returns the socket, body bytes already read and
+/// whether the body is chunked. Requires `200`; SSE also requires
+/// `text/event-stream` (a wrong endpoint fails closed).
+fn stream_connect(t: &StreamTrigger) -> Result<(TcpStream, Vec<u8>, bool), DeadlineError> {
+    let hs = |m: &str| derr("TRIGGER_HANDSHAKE_FAILED", m.to_string());
+    let mut s = TcpStream::connect_timeout(&t.addr, IO_TIMEOUT)
+        .map_err(|_| derr("TRIGGER_CONNECT_FAILED", "could not connect to trigger"))?;
+    let _ = s.set_nodelay(true);
+    let _ = s.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = s.set_write_timeout(Some(IO_TIMEOUT));
+    let accept = match t.format {
+        StreamFormat::Sse => "text/event-stream",
+        StreamFormat::Ndjson => "application/x-ndjson",
+    };
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nAccept: {accept}\r\nCache-Control: no-cache\r\nAccept-Encoding: identity\r\n\r\n",
+        t.path, t.host_header
+    );
+    s.write_all(req.as_bytes())
+        .map_err(|_| hs("request write failed"))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let end = loop {
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p;
+        }
+        if buf.len() > MAX_HANDSHAKE {
+            return Err(hs("response head too large"));
+        }
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return Err(hs("response head read failed")),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+    let mut lines = head.lines();
+    if !lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .is_some_and(|c| c == "200")
+    {
+        return Err(hs("stream did not answer 200"));
+    }
+    let (mut chunked, mut ctype) = (false, String::new());
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+        match k.as_str() {
+            "transfer-encoding" if v == "chunked" => chunked = true,
+            "transfer-encoding" => return Err(hs("unsupported transfer-encoding")),
+            "content-encoding" if v != "identity" => {
+                return Err(hs("unsupported content-encoding"))
+            }
+            "content-type" => ctype = v,
+            _ => {}
+        }
+    }
+    if t.format == StreamFormat::Sse && !ctype.starts_with("text/event-stream") {
+        return Err(hs("sse trigger needs content-type text/event-stream"));
+    }
+    Ok((s, buf[end + 4..].to_vec(), chunked))
+}
+
+/// Same contract as `ws_wait_and_fire`, over an HTTP stream.
+fn stream_wait_and_fire(
+    plan: &Plan,
+    t: &StreamTrigger,
+    stop: &AtomicBool,
+) -> Result<Value, DeadlineError> {
+    let end_ms = plan.window_end_ms();
+    let (mut s, mut raw, chunked) = stream_connect(t)?;
+    let _ = s.set_read_timeout(Some(POLL));
+    let mut arrival = deadline::mono_us();
+    let mut dechunk = chunked.then(Dechunk::default);
+    let mut dec = LineDecoder::new(t.format);
+    let mut frames = 0u64;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let ended = match &mut dechunk {
+            Some(d) => d.feed(&mut raw, &mut dec.body)?,
+            None => {
+                dec.body.append(&mut raw);
+                false
+            }
+        };
+        while let Some(m) = dec.next_message()? {
+            frames += 1;
+            if frame_matches(&t.clauses, &m) {
+                if stop.load(Ordering::SeqCst) {
+                    return Err(derr("INTERRUPTED", "cancelled; nothing fired"));
+                }
+                let mut r = deadline::fire_now(plan, arrival, stop)?;
+                r["framesSeen"] = json!(frames);
+                return Ok(r);
+            }
+        }
+        if ended {
+            return Err(derr("TRIGGER_STREAM_CLOSED", "trigger stream ended"));
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Err(derr("INTERRUPTED", "deadline arm cancelled; nothing fired"));
+        }
+        if deadline::wall_ms() >= end_ms {
+            return Err(derr(
+                "TRIGGER_WINDOW_ELAPSED",
+                format!("no matching message by T + margin ({frames} seen); nothing fired"),
+            ));
+        }
+        match s.read(&mut chunk) {
+            Ok(0) => return Err(derr("TRIGGER_STREAM_CLOSED", "trigger stream closed")),
+            Ok(n) => {
+                arrival = deadline::mono_us();
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => return Err(derr("TRIGGER_STREAM_CLOSED", "trigger read failed")),
+        }
+    }
+}
+
 // ---------------------------------------------------------------- clock
 
 fn clock_wait_and_run(plan: &Plan, stop: &AtomicBool) -> Result<Value, DeadlineError> {
@@ -611,6 +929,7 @@ impl Registry {
                 let r = match &trigger {
                     Trigger::Clock => clock_wait_and_run(&plan, &stop),
                     Trigger::Ws(t) => ws_wait_and_fire(&plan, t, &stop),
+                    Trigger::Stream(t) => stream_wait_and_fire(&plan, t, &stop),
                 };
                 *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(classify(r));
             })
