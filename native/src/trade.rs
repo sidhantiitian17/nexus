@@ -373,13 +373,22 @@ impl TradeBook {
                     "TRADE_JOURNAL_IO".to_string()
                 }
             })?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err("TRADE_JOURNAL_LOCKED".into());
-            }
-            Err(std::fs::TryLockError::Error(_)) => {
-                return Err("TRADE_JOURNAL_IO".into());
+        // Same bounded wait as strategy.rs: a forked child briefly shares
+        // the flock until exec; a live writer is still refused.
+        let mut tries = 0u32;
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err("TRADE_JOURNAL_LOCKED".into());
+                }
+                Err(std::fs::TryLockError::Error(_)) => {
+                    return Err("TRADE_JOURNAL_IO".into());
+                }
             }
         }
         // Lock ke baad dobara jaanch: perms loose hue hon ya path

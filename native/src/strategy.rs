@@ -683,13 +683,24 @@ impl StrategySession {
                     "STRATEGY_JOURNAL_IO".to_string()
                 }
             })?;
-        match lock_file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err("STRATEGY_JOURNAL_LOCKED".into());
-            }
-            Err(std::fs::TryLockError::Error(_)) => {
-                return Err("STRATEGY_JOURNAL_IO".into());
+        // Bounded wait: a forked child (any spawn in this process) briefly
+        // shares the open file description, and with it the flock, until
+        // exec closes it. Wait up to ~100 ms for that to clear; a live
+        // writer holds longer and is still refused.
+        let mut tries = 0u32;
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err("STRATEGY_JOURNAL_LOCKED".into());
+                }
+                Err(std::fs::TryLockError::Error(_)) => {
+                    return Err("STRATEGY_JOURNAL_IO".into());
+                }
             }
         }
         let locked_md = lock_file.metadata().map_err(|_| "STRATEGY_JOURNAL_IO")?;
@@ -1737,6 +1748,36 @@ mod tests {
             "STRATEGY_NOT_APPROVED",
             "broker badla toh purani approval se order nahi"
         );
+    }
+
+    #[test]
+    fn journal_lock_tolerates_brief_foreign_holder_but_not_a_live_writer() {
+        // A forked child can hold a duplicated fd for a moment before
+        // exec closes it (flock follows the open file description). That
+        // brief hold must not refuse the next session; a live writer still does.
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(&dir);
+        drop(StrategySession::open_journaled(plan(), &path).unwrap());
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        holder.lock().unwrap();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(holder);
+        });
+        assert!(StrategySession::open_journaled(plan(), &path).is_ok());
+        t.join().unwrap();
+        let live = StrategySession::open_journaled(plan(), &path).unwrap();
+        assert_eq!(
+            StrategySession::open_journaled(plan(), &path)
+                .err()
+                .unwrap(),
+            "STRATEGY_JOURNAL_LOCKED"
+        );
+        drop(live);
     }
 
     #[test]
