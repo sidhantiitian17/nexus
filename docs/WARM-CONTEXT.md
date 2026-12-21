@@ -259,3 +259,10 @@ surfaces; contexts share the browser process (not process
 isolation); TLS session cache and engine-process state other than
 the page (e.g. the in-memory replay registry) are not reset by
 design; download files a lease wrote stay where it wrote them.
+
+## WARM-RESET-02 rerun on the integration branch (2026-12-21 11:40 UTC, lead)
+`reports/warm-reset-bench-release.sh native <target>` on `cee6570`, release, nobody, sandbox on, Chrome 159,
+4 vCPU, no other agents running, load 2.06 before / 1.97 after.
+- Pooled checkout→ready p50 **29.9 ms**, p95 47.2 ms (n=30).
+- Reset at release p50 94.3 ms, p95 128.2 ms; reset+navigate p50 124.7 ms.
+- Cold launch→ready p50 267.1 ms, p95 282.4 ms (n=10).

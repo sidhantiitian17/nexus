@@ -145,3 +145,11 @@ seen RED before the cdp.rs hook and GREEN after.
 - Remaining cold floor is Chrome browser-process startup (~0.3 CPU-s) and the
   initial about:blank renderer; cutting those needs a warm pool
   (WARM-CONTEXT.md) or launching without a startup window, not flags.
+
+## Rerun on the integration branch (2026-12-21 11:39 UTC, lead)
+Same frozen protocol and command, release binary sha256 21daa112040b… built from `cee6570`
+(claude/nexus-build-20261221), Chrome for Testing 159, nobody, sandbox on, 4 vCPU, no other agents running,
+1-min load 1.70–1.76 during the cold runs. Raw: `reports/baseline-logs/cpu-cost-integration-cee6570.json`.
+- Cold total CPU-s/task: median **0.57** [0.55–0.73], n=10 (limit 1.0: met on this host).
+- Warm total CPU-s/task: median 0.08, n=30. nexus process: 0.00 median.
+Still one cloud host and one fixture task; not a claim beyond that.
