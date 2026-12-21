@@ -3124,6 +3124,16 @@ impl Engine {
                     })
                     .map_err(|e| EngineError::new(e.code, e.message))
             }
+            "deadline_arm" | "deadline_status" | "deadline_cancel" => {
+                let start = Instant::now();
+                crate::deadline_sched::op(canonical_op, obj)
+                    .map(|data| OpSuccess {
+                        data,
+                        dispatch_ms: elapsed_ms(start),
+                        confirm_ms: 0.0,
+                    })
+                    .map_err(|e| EngineError::new(e.code, e.message))
+            }
             "navigate" => self.op_navigate(obj, timeout_ms),
             "discover" => self.op_discover(obj, timeout_ms),
             "click" => self.op_click(obj, timeout_ms),
@@ -8813,6 +8823,9 @@ fn is_supported_op(op: &str) -> bool {
             | "exit"
             | "deadline_compile"
             | "deadline_run"
+            | "deadline_arm"
+            | "deadline_status"
+            | "deadline_cancel"
     )
 }
 

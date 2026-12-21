@@ -7,6 +7,7 @@ mod cdp;
 mod consent;
 mod cpu_cost;
 mod deadline;
+mod deadline_sched;
 mod decision;
 mod decision_sync;
 mod defence;

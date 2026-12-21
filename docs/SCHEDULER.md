@@ -137,3 +137,41 @@ nexus schedule add price-watch --every 5m --file ./probe.jsonl --watch   # repor
   remaining intervals, so a forward jump later corrected does not
   starve jobs. Forward movement fires due jobs once with
   `missedSlots` counted.
+
+## Armed deadlines (in-process, Bet 9 scheduler hook)
+
+`deadline_run` blocks the engine until T. `deadline_arm` does not: it
+takes a `deadline_compile` digest, starts one background thread and
+returns at once with an `armId`.
+
+```jsonl
+{"id":1,"op":"deadline_compile","plan":{...}}
+{"id":2,"op":"deadline_arm","digest":"<sha256>"}
+{"id":3,"op":"deadline_status","armId":"arm-1-9f3a01bc"}
+{"id":4,"op":"deadline_cancel","armId":"arm-1-9f3a01bc"}
+```
+
+- `deadline_status` returns `state`: `pending`, `fired`, `guard_failed`,
+  `missed` (T + margin passed, or the wire window ended), `cancelled` or
+  `error`, with the same report fields as `deadline_run` once settled.
+- Clock trigger (default): the thread sleeps on the wall clock until 3 s
+  before T, then hands over to the `deadline_run` path (clock probe,
+  live guards, precise fire), so the offset is measured near T.
+- Wire-first trigger (`"trigger":{"kind":"ws","url":"ws://127.0.0.1:P/feed",
+  "match":[{"field":"/type","equals":"signal"},{"field":"/seq","gte":10}]}`):
+  fires on the first text frame (fragmented messages are joined) whose
+  JSON matches every clause (`equals`, `gte`, `lte`), and only after the
+  plan's live-state guards pass. One matching frame is judged once: a
+  failed guard is terminal (`guard_failed`). The window ends at
+  T + margin (`missed`). Loopback `ws://` only, like the plan target.
+- Bounds: at most 16 pending arms per process (`DEADLINE_ARM_LIMIT`),
+  T within 24 h (checked by `deadline_compile`).
+- `deadline_cancel` before the fire has zero effects; it waits up to 3 s
+  for the thread to confirm and reports `cancelled: true` only then.
+  After a fire it reports the fired state with `cancelled: false`.
+- Process exit: pending arms never fire. Arms are not persisted through
+  this scheduler store on purpose: `run-due` is cron-driven on a
+  ≥10 s grid with no resident process to hold a sub-millisecond timer,
+  and re-arming after a crash could fire a plan whose outcome before
+  the crash is unknown (breaking exactly-once). A restart must re-arm
+  explicitly.
