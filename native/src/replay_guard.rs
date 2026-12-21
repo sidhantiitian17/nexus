@@ -113,7 +113,7 @@ pub fn canonical_op(raw: &str) -> String {
 }
 
 /// Classify a canonical op. Table covers every op in
-/// `engine.rs::is_supported_op` (26 ops, `exit` included); anything
+/// `engine.rs::is_supported_op` (33 ops, `exit` included); anything
 /// else is `UnknownOp`.
 pub fn classify_op(canonical: &str) -> EffectClass {
     match canonical {
@@ -121,24 +121,32 @@ pub fn classify_op(canonical: &str) -> EffectClass {
         // live page and builds the action; the debit is `pay`.
         // deadline_compile only validates and caches a plan in memory;
         // consent_preview only decodes and digests the held request.
+        // deadline_status and consent_held only report armed/held state.
         "ping" | "observe" | "discover" | "extract" | "wait" | "assert" | "latency"
-        | "pay_status" | "pay_preview" | "deadline_compile" | "consent_preview" => {
-            EffectClass::ReadOnly
-        }
+        | "pay_status" | "pay_preview" | "deadline_compile" | "consent_preview"
+        | "deadline_status" | "consent_held" => EffectClass::ReadOnly,
         // State-setting. NOTE: navigate is only idempotent for safe GET
         // targets; a side-effecting GET URL is indistinguishable here,
         // which is exactly why the key is still required.
-        "navigate" | "fill" | "pay_reconcile" => EffectClass::IdempotentWrite,
+        // deadline_cancel and consent_deny only REMOVE effects (stop an
+        // armed send; fail one held request): repeating converges to the
+        // same end state and can never put bytes on the wire, so they are
+        // allowed, but keyed so a resubmitted replay is still detected.
+        "navigate" | "fill" | "pay_reconcile" | "deadline_cancel" | "consent_deny" => {
+            EffectClass::IdempotentWrite
+        }
         // deadline_run fires the compiled request at the deadline;
         // consent_send puts the approved bytes on the wire. Both are
-        // effects that must never repeat on a replay.
-        "click" | "press" | "spend" | "pay" | "deadline_run" | "consent_send" => {
-            EffectClass::NonIdempotent
-        }
+        // effects that must never repeat on a replay. deadline_arm schedules
+        // a send; consent_release lets a held request through.
+        "click" | "press" | "spend" | "pay" | "deadline_run" | "consent_send" | "deadline_arm"
+        | "consent_release" => EffectClass::NonIdempotent,
         "api" => EffectClass::UnknownEffect,
         // consent_approve mints an approval and consent_arm opens a GET
         // hold window: a replay script must never grant its own consent.
-        "exit" | "reset" | "replay" | "consent_approve" | "consent_arm" => {
+        // consent_hold switches the browser hold on/off (off denies every
+        // held request): session control, never scripted.
+        "exit" | "reset" | "replay" | "consent_approve" | "consent_arm" | "consent_hold" => {
             EffectClass::ForbiddenInReplay
         }
         _ => EffectClass::UnknownOp,
@@ -780,7 +788,7 @@ mod tests {
 
     #[test]
     fn classify_covers_all_supported_engine_ops() {
-        // engine.rs::is_supported_op table (26 ops incl. exit), each
+        // engine.rs::is_supported_op table (33 ops incl. exit), each
         // classified once.
         let table = [
             ("ping", EffectClass::ReadOnly),
@@ -809,8 +817,15 @@ mod tests {
             ("consent_approve", EffectClass::ForbiddenInReplay),
             ("consent_arm", EffectClass::ForbiddenInReplay),
             ("consent_send", EffectClass::NonIdempotent),
+            ("deadline_arm", EffectClass::NonIdempotent),
+            ("deadline_status", EffectClass::ReadOnly),
+            ("deadline_cancel", EffectClass::IdempotentWrite),
+            ("consent_hold", EffectClass::ForbiddenInReplay),
+            ("consent_held", EffectClass::ReadOnly),
+            ("consent_release", EffectClass::NonIdempotent),
+            ("consent_deny", EffectClass::IdempotentWrite),
         ];
-        assert_eq!(table.len(), 26);
+        assert_eq!(table.len(), 33);
         for (op, class) in table {
             assert_eq!(classify_op(op), class, "op {op}");
         }
@@ -1373,5 +1388,58 @@ mod tests {
             let err = preflight(&cmd, &never_claimed).unwrap_err();
             assert_eq!(codes(&err), ["FORBIDDEN_IN_REPLAY"], "op {op}");
         }
+    }
+
+    // ---------- deadline_arm/status/cancel, consent_hold/held/release/deny (wave 3) ----------
+
+    #[test]
+    fn wave2_status_reads_are_read_only_in_replay() {
+        let cmd = json!({"op":"replay","steps":[
+            {"op":"deadline_status","armId":"a1"},
+            {"op":" Consent_Held ","waitMs":0}]});
+        let plan = preflight(&cmd, &never_claimed).unwrap();
+        assert_eq!(plan.effect_count(), 0);
+    }
+
+    #[test]
+    fn deadline_arm_and_consent_release_are_keyed_non_idempotent_effects() {
+        for op in ["deadline_arm", "consent_release", " CONSENT_RELEASE "] {
+            let cmd = json!({"op":"replay","steps":[{"op":"ping"},{"op":op}]});
+            let err = preflight(&cmd, &never_claimed).unwrap_err();
+            assert_eq!(codes(&err), ["MISSING_IDEMPOTENCY_KEY"], "op {op}");
+            let cmd = json!({"op":"replay","steps":[
+                {"op":op,"idempotencyKey":"wave3-effect-1"}]});
+            let plan = preflight(&cmd, &never_claimed).unwrap();
+            assert_eq!(plan.non_idempotent_count(), 1, "op {op}");
+            let err = preflight(&cmd, &|_| true).unwrap_err();
+            assert_eq!(codes(&err), ["ALREADY_EXECUTED"], "op {op}");
+        }
+    }
+
+    #[test]
+    fn deadline_cancel_and_consent_deny_are_keyed_idempotent_writes() {
+        // They only remove effects (stop an armed send, fail a held
+        // request); repeating converges. Still keyed, so a resubmitted
+        // replay is detected, but never counted as double-applying.
+        for op in ["deadline_cancel", "consent_deny"] {
+            let cmd = json!({"op":"replay","steps":[{"op":op}]});
+            let err = preflight(&cmd, &never_claimed).unwrap_err();
+            assert_eq!(codes(&err), ["MISSING_IDEMPOTENCY_KEY"], "op {op}");
+            let cmd = json!({"op":"replay","steps":[
+                {"op":op,"idempotencyKey":"wave3-remove-1"}]});
+            let plan = preflight(&cmd, &never_claimed).unwrap();
+            assert_eq!(plan.effect_count(), 1, "op {op}");
+            assert_eq!(plan.non_idempotent_count(), 0, "op {op}");
+        }
+    }
+
+    #[test]
+    fn consent_hold_is_forbidden_in_replay() {
+        // Turning the hold on/off is session control (it also denies every
+        // held request when switched off): never scripted.
+        let cmd = json!({"op":"replay","steps":[
+            {"op":"consent_hold","on":false,"idempotencyKey":"wave3-hold-01"}]});
+        let err = preflight(&cmd, &never_claimed).unwrap_err();
+        assert_eq!(codes(&err), ["FORBIDDEN_IN_REPLAY"]);
     }
 }

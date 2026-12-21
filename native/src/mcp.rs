@@ -317,31 +317,15 @@ const TOOLS: &[Tool] = &[
         required: &["request"],
     },
     Tool {
-        name: "consent_approve",
-        op: "consent_approve",
-        description: "Issue a one-shot approval token bound to a request digest.",
-        props: &[
-            ("digest", "string", "Digest from consent_preview"),
-            (
-                "label",
-                "string",
-                "Human-readable label of what is approved",
-            ),
-            ("ttlMs", "integer", "Approval lifetime in milliseconds"),
-            (
-                "rawDigest",
-                "boolean",
-                "Approve an opaque request by raw digest",
-            ),
-        ],
-        required: &["digest", "label", "ttlMs"],
-    },
-    Tool {
         name: "consent_send",
         op: "consent_send",
         description: "Send exactly the approved request bytes, at most once per approval.",
         props: &[
-            ("token", "string", "Approval token from consent_approve"),
+            (
+                "token",
+                "string",
+                "Approval token a human issued outside MCP",
+            ),
             CONSENT_REQUEST,
             TIMEOUT,
         ],
@@ -354,7 +338,110 @@ const TOOLS: &[Tool] = &[
         props: &[("ttlMs", "integer", "Arm window in milliseconds")],
         required: &["ttlMs"],
     },
+    Tool {
+        name: "deadline_arm",
+        op: "deadline_arm",
+        description: "Arm a compiled deadline plan to fire on a clock or WebSocket trigger \
+                      (an effect: it will send the request); returns an armId.",
+        props: &[
+            ("digest", "string", "Digest from deadline_compile"),
+            (
+                "trigger",
+                "object",
+                "Optional trigger (omit for the plan's clock time)",
+            ),
+        ],
+        required: &["digest"],
+    },
+    Tool {
+        name: "deadline_status",
+        op: "deadline_status",
+        description: "Report the state of an armed deadline (read-only).",
+        props: &[ARM_ID],
+        required: &["armId"],
+    },
+    Tool {
+        name: "deadline_cancel",
+        op: "deadline_cancel",
+        description: "Stop an armed deadline; cancelled is true only if nothing fired.",
+        props: &[ARM_ID],
+        required: &["armId"],
+    },
+    Tool {
+        name: "consent_hold",
+        op: "consent_hold",
+        description: "Turn the browser consent hold on (requests are paused for approval) \
+                      or off (every held request is denied).",
+        props: &[
+            ("on", "boolean", "true = hold (default), false = off"),
+            ("holdTtlMs", "integer", "How long a request may stay held"),
+            TIMEOUT,
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "consent_held",
+        op: "consent_held",
+        description: "List requests currently held for consent, optionally waiting for some.",
+        props: &[
+            (
+                "waitMs",
+                "integer",
+                "Wait up to this long for held requests",
+            ),
+            ("min", "integer", "Return once at least this many are held"),
+            TIMEOUT,
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "consent_release",
+        op: "consent_release",
+        description: "Let one held request through with a human-issued approval token \
+                      (an effect, at most once per token).",
+        props: &[
+            HELD_ID,
+            (
+                "token",
+                "string",
+                "Approval token a human issued outside MCP",
+            ),
+            TIMEOUT,
+        ],
+        required: &["heldId", "token"],
+    },
+    Tool {
+        name: "consent_deny",
+        op: "consent_deny",
+        description: "Fail one held request so it never reaches the network.",
+        props: &[HELD_ID, TIMEOUT],
+        required: &["heldId"],
+    },
 ];
+
+const ARM_ID: Prop = ("armId", "string", "Id returned by deadline_arm");
+const HELD_ID: Prop = ("heldId", "integer", "Id from consent_held");
+
+/// Ops an agent must never reach through this face. Owner decision
+/// (BROWSER-GOAL §3.6): consent approval is HUMAN-ONLY, so an agent can
+/// never approve its own consent request. Not listed; a call is refused
+/// with CONSENT_HUMAN_ONLY before any argument check or execution.
+const HUMAN_ONLY: &[&str] = &["consent_approve"];
+
+fn human_only_reply(name: &str) -> Value {
+    crate::make_error_response(
+        None,
+        Some(name),
+        "CONSENT_HUMAN_ONLY",
+        "Consent approval is human-only: an agent cannot approve its own consent request",
+        Some(json!({"nextStep": {
+            "kind": "human_approval",
+            "message": "Ask the human operator to review consent_preview and approve it \
+                        outside the agent channel (not via MCP), then pass the token to \
+                        consent_send or consent_release"
+        }})),
+    )
+}
 
 const AMOUNT_SELECTOR: Prop = ("amountSelector", "string", "CSS selector of the amount");
 const TARGET_SELECTOR: Prop = (
@@ -582,6 +669,9 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
             Some(Value::Object(m)) => m.clone(),
             Some(_) => return bad("arguments must be an object"),
         };
+        if HUMAN_ONLY.contains(&name) {
+            return rpc_result(id, tool_result(&human_only_reply(name)));
+        }
         let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
             let reply =
                 crate::make_error_response(None, None, "UNSUPPORTED_OP", "Unknown tool", None);
@@ -1159,7 +1249,6 @@ mod tests {
         "deadline_compile",
         "deadline_run",
         "consent_preview",
-        "consent_approve",
         "consent_send",
         "consent_arm",
     ];
@@ -1202,10 +1291,6 @@ mod tests {
             ("deadline_compile", json!({"plan":{}})),
             ("deadline_run", json!({"digest":"d"})),
             ("consent_preview", json!({"request":{}})),
-            (
-                "consent_approve",
-                json!({"digest":"d","label":"l","ttlMs":1000}),
-            ),
             ("consent_send", json!({"token":"t","request":{}})),
             ("consent_arm", json!({"ttlMs":1000})),
         ];
@@ -1241,11 +1326,16 @@ mod tests {
             ("consent_arm", json!({})),
             ("consent_send", json!({"token":"t"})),
             ("consent_send", json!({"token":"t","request":"GET /"})),
-            (
-                "consent_approve",
-                json!({"digest":"d","label":"l","ttlMs":1,"rawDigest":1}),
-            ),
             ("deadline_compile", json!({"plan":[1]})),
+            ("deadline_arm", json!({"digest":"d","trigger":"ws"})),
+            ("deadline_arm", json!({})),
+            ("deadline_status", json!({"armId":1})),
+            ("deadline_cancel", json!({})),
+            ("consent_hold", json!({"on":"yes"})),
+            ("consent_held", json!({"waitMs":"5"})),
+            ("consent_release", json!({"heldId":1})),
+            ("consent_release", json!({"heldId":"1","token":"t"})),
+            ("consent_deny", json!({})),
             ("pay_status", json!({})),
             (
                 "pay",
@@ -1367,5 +1457,134 @@ mod tests {
         let p = reply_of(&r);
         assert_eq!(p["result"]["held"], true, "{p}");
         assert!(p["result"]["digest"].is_string(), "{p}");
+    }
+
+    // --- Wave 3: consent approval is human-only; wave-2 ops as tools ---
+
+    const WAVE3_TOOLS: &[&str] = &[
+        "deadline_arm",
+        "deadline_status",
+        "deadline_cancel",
+        "consent_hold",
+        "consent_held",
+        "consent_release",
+        "consent_deny",
+    ];
+
+    #[test]
+    fn mcp_consent_approve_not_listed_and_no_tool_reaches_it() {
+        let (_seen, exec) = fake();
+        let mut s = Server::new(exec);
+        init(&mut s);
+        let r = s.handle_line(&req(1, "tools/list", json!({}))).unwrap();
+        let tools = r["result"]["tools"].as_array().unwrap();
+        assert!(
+            tools.iter().all(|t| t["name"] != "consent_approve"),
+            "consent_approve must not be listed"
+        );
+        assert!(!tool_names().contains(&"consent_approve"));
+        assert!(TOOLS.iter().all(|t| t.op != "consent_approve"));
+        // The human-only tools are still there.
+        for keep in ["consent_preview", "consent_send", "consent_arm"] {
+            assert!(tool_names().contains(&keep), "{keep}");
+        }
+    }
+
+    #[test]
+    fn mcp_consent_approve_call_is_human_only_and_never_executes() {
+        let (seen, exec) = fake();
+        let mut s = Server::new(exec);
+        init(&mut s);
+        for (i, args) in [
+            json!({"digest":"d","label":"l","ttlMs":1000}),
+            json!({}),
+            json!({"digest":"d","label":"l","ttlMs":1,"rawDigest":1}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = s
+                .handle_line(&tool_call(i as i64 + 1, "consent_approve", args))
+                .unwrap();
+            assert_eq!(r["result"]["isError"], true, "{r}");
+            let reply = reply_of(&r);
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["op"], "consent_approve");
+            assert_contract(&reply["error"], "CONSENT_HUMAN_ONLY");
+            assert_eq!(reply["error"]["retryable"], false);
+            let step = &reply["error"]["details"]["nextStep"];
+            assert_eq!(step["kind"], "human_approval", "{reply}");
+            assert!(
+                step["message"].as_str().unwrap().contains("outside"),
+                "{step}"
+            );
+        }
+        assert!(seen.borrow().is_empty(), "approval must never execute");
+    }
+
+    #[test]
+    fn mcp_wave3_tools_listed_and_map_one_to_one_to_jsonl_ops() {
+        let (seen, exec) = fake();
+        let mut s = Server::new(exec);
+        init(&mut s);
+        let r = s.handle_line(&req(1, "tools/list", json!({}))).unwrap();
+        let tools = r["result"]["tools"].as_array().unwrap();
+        for want in WAVE3_TOOLS {
+            let t = tools
+                .iter()
+                .find(|t| t["name"] == *want)
+                .unwrap_or_else(|| panic!("missing tool {want}"));
+            assert_eq!(t["inputSchema"]["additionalProperties"], false);
+            for req in t["inputSchema"]["required"].as_array().unwrap() {
+                let p = &t["inputSchema"]["properties"][req.as_str().unwrap()];
+                assert!(p["type"].is_string(), "{want}.{req} untyped");
+            }
+        }
+        let calls = [
+            (
+                "deadline_arm",
+                json!({"digest":"d","trigger":{"kind":"clock"}}),
+            ),
+            ("deadline_status", json!({"armId":"a1"})),
+            ("deadline_cancel", json!({"armId":"a1"})),
+            ("consent_hold", json!({"on":true,"holdTtlMs":1000})),
+            ("consent_held", json!({"waitMs":10,"min":1})),
+            ("consent_release", json!({"heldId":1,"token":"t"})),
+            ("consent_deny", json!({"heldId":1})),
+        ];
+        assert_eq!(calls.len(), WAVE3_TOOLS.len());
+        for (i, (name, args)) in calls.iter().enumerate() {
+            let r = s
+                .handle_line(&tool_call(10 + i as i64, name, args.clone()))
+                .unwrap();
+            assert_eq!(r["result"]["isError"], false, "{name}: {r}");
+            assert_eq!(seen.borrow()[i]["op"], *name);
+        }
+    }
+
+    #[test]
+    fn mcp_real_engine_deadline_status_refuses_like_jsonl() {
+        let mut engine = crate::engine::Engine::new();
+        let mut recorder = None;
+        let stop = AtomicBool::new(false);
+        for (i, name) in ["deadline_status", "deadline_cancel"]
+            .into_iter()
+            .enumerate()
+        {
+            let args = json!({"armId":"no-such-arm"});
+            let mcp = {
+                let mut s = Server::new(|cmd: &Value| step(&mut engine, &mut recorder, &stop, cmd));
+                init(&mut s);
+                s.handle_line(&tool_call(i as i64 + 1, name, args.clone()))
+                    .unwrap()
+            };
+            assert_eq!(mcp["result"]["isError"], true, "{name}: {mcp}");
+            let reply = reply_of(&mcp);
+            assert_contract(&reply["error"], "DEADLINE_ARM_NOT_FOUND");
+            let mut cmd = args;
+            cmd["op"] = json!(name);
+            let jsonl = crate::execute_command(&mut engine, &cmd, &stop);
+            assert_eq!(jsonl["error"]["code"], reply["error"]["code"], "{name}");
+        }
     }
 }

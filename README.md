@@ -20,8 +20,15 @@ recorded in the same decision step log when that is switched on).
 - Tools (fixed allowlist, 1:1 with JSONL ops): `ping navigate discover click
   fill press extract wait assert observe replay compile invoke spend api reset
   pay_preview pay pay_status pay_reconcile workflow program latency
-  deadline_compile deadline_run consent_preview consent_approve consent_send
-  consent_arm`.
+  deadline_compile deadline_run deadline_arm deadline_status deadline_cancel
+  consent_preview consent_send consent_arm consent_hold consent_held
+  consent_release consent_deny`.
+- Consent approval is **human-only**: `consent_approve` is not an MCP tool, so
+  an agent can never approve its own consent request. Calling it anyway returns
+  `isError: true` with `CONSENT_HUMAN_ONLY` (never executed); its `nextStep`
+  tells the operator to review the `consent_preview` output and approve it
+  outside the agent channel (e.g. over `--jsonl` on a terminal the human
+  controls), then hand the token to `consent_send` / `consent_release`.
   `tools/list` gives each one's JSON Schema, and the server enforces it before
   anything runs: unknown arguments, a wrong JSON type (e.g. `"ttlMs":"5"`) or a
   missing required argument is `-32602` and never executes. No tool can set
