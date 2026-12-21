@@ -17,9 +17,13 @@
 //!   (work-conserving), so dispatch order is a deterministic
 //!   function of the spec, caps and completion outcomes.
 //! - Workers are pre-spawned up to the concurrency bound,
-//!   replenished on checkout, and single-use: after one task a
-//!   worker is exited/killed (process group), reaped and its
-//!   directory wiped. A worker never serves two tasks.
+//!   replenished on checkout, and single-use by default: after one
+//!   task a worker is exited/killed (process group), reaped and its
+//!   directory wiped. With opt-in `--warm-reuse` (WARM-RESET-01) a
+//!   worker that carries no provisioned secrets and ended its task
+//!   without a transport error is kept warm only if its `reset`
+//!   proves a fresh BrowserContext (every earlier context disposed;
+//!   leak canary in engine/warm_reset.rs); anything else recycles it.
 //! - The journal is the sole commit point: `dispatched` is fsynced
 //!   before any step is sent to a worker, `terminal` is fsynced
 //!   before the completion line is emitted. Records are hash
@@ -96,6 +100,10 @@ struct Config {
     bundle: Option<String>,
     /// Agent47: explicit opt-out of the bundle gate (loud warning).
     allow_ungated: bool,
+    /// WARM-RESET-01: opt-in warm worker reuse. After a clean task a
+    /// worker is kept only if its `reset` proves a fresh BrowserContext
+    /// (engine/warm_reset.rs leak canary); otherwise it is recycled.
+    warm_reuse: bool,
 }
 
 impl Default for Config {
@@ -107,6 +115,7 @@ impl Default for Config {
             max_tasks: 1000,
             bundle: None,
             allow_ungated: false,
+            warm_reuse: false,
         }
     }
 }
@@ -189,6 +198,7 @@ fn parse_cli(args: &[String]) -> Result<Cmd, PErr> {
                     "--journal",
                     "--bundle",
                     "--allow-ungated",
+                    "--warm-reuse",
                 ],
                 _ => &["--journal"],
             };
@@ -200,6 +210,11 @@ fn parse_cli(args: &[String]) -> Result<Cmd, PErr> {
             }
             if arg == "--allow-ungated" {
                 cfg.allow_ungated = true;
+                i += 1;
+                continue;
+            }
+            if arg == "--warm-reuse" {
+                cfg.warm_reuse = true;
                 i += 1;
                 continue;
             }
@@ -2123,30 +2138,10 @@ fn push_step_result(outcome: &mut Outcome, entry: Value, redactor: &crate::engin
     outcome.step_results.push(entry);
 }
 
-fn run_task(
-    worker: Worker,
-    task: Task,
-    timeout_ms: u64,
-    dispatch_seq: u64,
-    cancelled: Arc<AtomicBool>,
-    registry: Registry,
-    redactor: Arc<crate::engine::SecretRegistry>,
-) -> Outcome {
-    run_task_with_warm_cap(
-        worker,
-        task,
-        timeout_ms,
-        dispatch_seq,
-        cancelled,
-        registry,
-        redactor,
-        WARM_WAIT_CAP,
-    )
-}
-
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn run_task_with_warm_cap(
-    mut worker: Worker,
+    worker: Worker,
     task: Task,
     timeout_ms: u64,
     dispatch_seq: u64,
@@ -2155,6 +2150,58 @@ fn run_task_with_warm_cap(
     redactor: Arc<crate::engine::SecretRegistry>,
     warm_wait_cap: Duration,
 ) -> Outcome {
+    run_task_core(
+        worker,
+        task,
+        timeout_ms,
+        dispatch_seq,
+        cancelled,
+        registry,
+        redactor,
+        warm_wait_cap,
+        false,
+    )
+    .0
+}
+
+/// WARM-RESET-01: ask the worker for an isolated reset. True only
+/// when the engine proves a fresh BrowserContext (or never launched
+/// a browser); anything else means the worker must be recycled.
+fn warm_reset_isolated(worker: &mut Worker, task_id: &str) -> bool {
+    let req = json!({"id": format!("p:{task_id}:reset"), "op": "reset", "timeoutMs": 15000});
+    match worker_call(
+        worker,
+        &req,
+        "reset",
+        Instant::now() + Duration::from_millis(16_000),
+    ) {
+        Ok(reply) => matches!(
+            reply
+                .get("result")
+                .and_then(|r| r.get("isolation"))
+                .and_then(Value::as_str),
+            Some("fresh_context" | "no_browser")
+        ),
+        Err(_) => false,
+    }
+}
+
+/// Runs one task. With `reuse`, a worker whose task ended without a
+/// transport error and whose reset proves isolation is handed back
+/// (`Some`) instead of being recycled.
+#[allow(clippy::too_many_arguments)]
+fn run_task_core(
+    mut worker: Worker,
+    task: Task,
+    timeout_ms: u64,
+    dispatch_seq: u64,
+    cancelled: Arc<AtomicBool>,
+    registry: Registry,
+    redactor: Arc<crate::engine::SecretRegistry>,
+    warm_wait_cap: Duration,
+    reuse: bool,
+) -> (Outcome, Option<Worker>) {
+    let mut keep_worker = false;
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
     let mut outcome = Outcome {
@@ -2335,15 +2382,20 @@ fn run_task_with_warm_cap(
                 } else {
                     "failed".to_string()
                 };
-            // Known outcome: ask the worker to exit cleanly so
-            // Chrome closes through the engine, then recycle.
-            let req = json!({"id": format!("p:{}:exit", task.id), "op": "exit"});
-            let _ = worker_call(
-                &mut worker,
-                &req,
-                "exit",
-                Instant::now() + Duration::from_millis(2000),
-            );
+            // Known outcome: with warm reuse, keep the worker only if
+            // its reset proves a fresh context; otherwise ask it to
+            // exit cleanly so Chrome closes through the engine, then
+            // recycle.
+            keep_worker = reuse && warm_reset_isolated(&mut worker, &task.id);
+            if !keep_worker {
+                let req = json!({"id": format!("p:{}:exit", task.id), "op": "exit"});
+                let _ = worker_call(
+                    &mut worker,
+                    &req,
+                    "exit",
+                    Instant::now() + Duration::from_millis(2000),
+                );
+            }
         }
         Some(e) => {
             if !any_step_dispatched {
@@ -2389,8 +2441,11 @@ fn run_task_with_warm_cap(
     }
     outcome.output_hash = Some(hash_chain);
     outcome.duration_ms = started.elapsed().as_millis() as u64;
+    if keep_worker {
+        return (outcome, Some(worker));
+    }
     recycle_worker(worker, &registry);
-    outcome
+    (outcome, None)
 }
 
 // ---------------------------------------------------------------- scheduler
@@ -2737,7 +2792,7 @@ fn execute_run(
         }),
     );
 
-    let (outcome_tx, outcome_rx) = mpsc::channel::<Outcome>();
+    let (outcome_tx, outcome_rx) = mpsc::channel::<(Outcome, Option<Worker>)>();
     let mut running = 0usize;
     let mut origin_running: HashMap<String, usize> = HashMap::new();
     let mut next_worker_id: u64 = 0;
@@ -2938,8 +2993,11 @@ fn execute_run(
                     let cancelled_clone = Arc::clone(&cancelled);
                     let registry_clone = Arc::clone(&registry);
                     let redactor_clone = Arc::clone(&redactor);
+                    // WARM-RESET-01: only a worker that carries no
+                    // provisioned secrets may ever be reused.
+                    let reuse = cfg.warm_reuse && want_secrets.is_empty();
                     std::thread::spawn(move || {
-                        let outcome = run_task(
+                        let result = run_task_core(
                             worker,
                             task_clone,
                             timeout_ms,
@@ -2947,8 +3005,10 @@ fn execute_run(
                             cancelled_clone,
                             registry_clone,
                             redactor_clone,
+                            WARM_WAIT_CAP,
+                            reuse,
                         );
-                        let _ = tx.send(outcome);
+                        let _ = tx.send(result);
                     });
                     // Replenish immediately so a replacement warms
                     // while this task runs.
@@ -3003,8 +3063,22 @@ fn execute_run(
         }
 
         match outcome_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(outcome) => {
+            Ok((outcome, kept)) => {
                 running -= 1;
+                if let Some(worker) = kept {
+                    // Isolated-reset worker goes back to the warm pool
+                    // (same pin) while work remains; otherwise retire.
+                    let more = states.contains(&RunState::Pending);
+                    if more
+                        && fatal.is_none()
+                        && !signal_handled
+                        && !cancelled.load(Ordering::Relaxed)
+                    {
+                        pool.idle.push(worker);
+                    } else {
+                        recycle_worker(worker, &registry);
+                    }
+                }
                 let task = &tasks[outcome.seq];
                 if let Some(n) = origin_running.get_mut(&task.origin) {
                     *n = n.saturating_sub(1);
@@ -4134,6 +4208,98 @@ done
         assert!(outcome.warm_ready);
         assert_eq!(outcome.steps_succeeded, 1);
         assert!(outcome.code.is_none());
+    }
+
+    fn reset_script(isolation: &str) -> String {
+        format!(
+            r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"ping"'*)
+      printf '{{"id":"%s","ok":true,"op":"ping","result":{{"prelaunch":"ready"}}}}\n' "$id"
+      ;;
+    *'"op":"reset"'*)
+      printf '{{"id":"%s","ok":true,"op":"reset","result":{{"reset":true,"isolation":"{isolation}"}}}}\n' "$id"
+      ;;
+    *'"op":"exit"'*)
+      printf '{{"id":"%s","ok":true,"op":"exit","result":{{}}}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      printf '{{"id":"%s","ok":true,"op":"navigate","result":{{"url":"http://127.0.0.1:8080/x"}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        )
+    }
+
+    fn run_reusable(worker: Worker, registry: &Registry, reuse: bool) -> (Outcome, Option<Worker>) {
+        run_task_core(
+            worker,
+            mutating_browser_task(),
+            2000,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            Arc::clone(registry),
+            Arc::new(crate::engine::SecretRegistry::new()),
+            Duration::from_millis(500),
+            reuse,
+        )
+    }
+
+    #[test]
+    fn warm_reuse_keeps_worker_after_isolated_reset_and_serves_next_task() {
+        let (worker, root, _p, registry) = fake_worker("reuse-ok", &reset_script("fresh_context"));
+        let (first, kept) = run_reusable(worker, &registry, true);
+        assert_eq!(first.status, "succeeded", "{first:?}");
+        let worker = kept.expect("isolated reset keeps the warm worker");
+        let pid = worker.pid;
+        let (second, kept) = run_reusable(worker, &registry, true);
+        assert_eq!(second.status, "succeeded", "{second:?}");
+        let worker = kept.expect("still reusable");
+        assert_eq!(
+            worker.pid, pid,
+            "same warm worker process served both tasks"
+        );
+        recycle_worker(worker, &registry);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warm_reuse_recycles_unless_reset_proves_fresh_context() {
+        for iso in ["browser_closed", "", "about_blank"] {
+            let (worker, root, _p, registry) = fake_worker("reuse-no", &reset_script(iso));
+            let (outcome, kept) = run_reusable(worker, &registry, true);
+            assert_eq!(outcome.status, "succeeded");
+            assert!(kept.is_none(), "isolation {iso:?} must not be reused");
+            assert!(registry.lock().unwrap().is_empty(), "worker recycled");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn warm_reuse_off_never_keeps_worker() {
+        let (worker, root, _p, registry) = fake_worker("reuse-off", &reset_script("fresh_context"));
+        let (_outcome, kept) = run_reusable(worker, &registry, false);
+        assert!(kept.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warm_reuse_flag_parses_for_run_only() {
+        let cmd = parse_cli(&args(&["run", "t.jsonl", "--journal", "j", "--warm-reuse"])).unwrap();
+        match cmd {
+            Cmd::Run { cfg, .. } => assert!(cfg.warm_reuse),
+            _ => panic!("expected run"),
+        }
+        assert!(parse_cli(&args(&["validate", "t.jsonl", "--warm-reuse"])).is_err());
+        let cmd = parse_cli(&args(&["run", "t.jsonl", "--journal", "j"])).unwrap();
+        match cmd {
+            Cmd::Run { cfg, .. } => assert!(!cfg.warm_reuse, "reuse is opt-in"),
+            _ => panic!("expected run"),
+        }
     }
 
     #[test]

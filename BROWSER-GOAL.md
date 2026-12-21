@@ -153,7 +153,7 @@ Current honest blind state: gated Dream-100 **50 PASS / 20 FAIL / 30 PENDING** o
 | Dream score | ≥162/180, every area ≥9/10 | 126–139/180, release gate FAIL |
 | Warm click/fill/discover/extract p50 | low single-digit ms, verified effect, real pages | ≈0.9/0.65/0.7/0.21 ms on fixtures |
 | Cold navigate p50 | ≤250 ms, phase-attributed | ≈502 ms after font seeding |
-| Warm-pool checkout | tens of ms, provably isolated reset | parked: reset does not clear cookies/storage |
+| Warm-pool checkout | tens of ms, provably isolated reset | reset = fresh BrowserContext, leak canary 0/11 after reset (11/11 controls); pooled checkout→ready p50 40 ms debug build, load ~2 (WARM-CONTEXT.md WARM-RESET-01); `parallel --warm-reuse` opt-in |
 | Parallel speedup | near-linear to 8 workers, bottleneck named | 3.47× at 8 (ungated speed run); gated 40-task ≈48 s |
 | Cost per task | ≤1.0 CPU-second and negligible tokens, measured | 1.37 CPU-s/task — KILL, claim not made |
 | Token reduction (delta vs full) | ≥50% on real tasks or protocol claim withdrawn | 70.85% bytes / 68–88.8% tokens on test sets |
