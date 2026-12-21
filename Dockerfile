@@ -25,7 +25,7 @@ ARG RUST_VERSION
 # optional: the native crate depends on ring, which compiles C/assembly
 # at build time — the slim base has no C compiler and cargo build dies.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl unzip build-essential pkg-config \
+      ca-certificates curl git unzip build-essential pkg-config \
       libnss3 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
       libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
       libgbm1 libasound2 libpango-1.0-0 libcairo2 libx11-6 libxcb1 \
@@ -38,6 +38,7 @@ RUN curl -fsSL -o /tmp/chrome.zip \
     && unzip -q /tmp/chrome.zip -d /opt \
     && rm /tmp/chrome.zip \
     && ln -s /opt/chrome-linux64/chrome /usr/local/bin/google-chrome \
+    && mkdir -p /opt/google/chrome && ln -s /opt/chrome-linux64/chrome /opt/google/chrome/chrome \
     && actual="$(/opt/chrome-linux64/chrome --version)" \
     && echo "Chrome: ${actual}" \
     && [ "$(echo "${actual}" | awk '{print $NF}')" = "${CHROME_VERSION}" ] \

@@ -12990,6 +12990,9 @@ mod click_hit_check_tests {
         let html_path = dir.path().join("fixture.html");
         std::fs::write(&html_path, html).expect("write html");
         let url = format!("file://{}", html_path.display());
+        let env_guard = crate::cdp::CHROME_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut chrome = Chrome::launch(&crate::cdp::LaunchOpts {
             eager: false,
             headed: false,
@@ -12998,6 +13001,8 @@ mod click_hit_check_tests {
             egress_bundle_id: None,
         })
         .expect("fixture Chrome launch failed (sandboxed launch is mandatory)");
+        // Discovery has read the env; the lock only guards the launch.
+        drop(env_guard);
         let browser_pid = chrome.browser_pid().expect("browser pid");
         chrome
             .call("Page.navigate", json!({ "url": url }), 5000)

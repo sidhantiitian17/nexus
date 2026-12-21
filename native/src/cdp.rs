@@ -21,6 +21,35 @@ use tempfile::TempDir;
 /// lie scripts/check-chrome.sh was fixed to stop telling (gate and
 /// engine must agree on which Chrome runs). Explicit + missing =
 /// CHROME_NOT_FOUND, fail-closed.
+/// Test-only: every test that reads or mutates `NEXUS_CHROME_PATH`
+/// (discovery tests and real-Chrome fixtures) serializes on this lock,
+/// and mutating tests restore the previous value on drop. Without
+/// this, a discovery test removing the override raced the fixture
+/// launches and they saw `CHROME_NOT_FOUND` (hosted gate run
+/// 50763342807).
+#[cfg(test)]
+pub(crate) static CHROME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(crate) struct ChromeEnvRestore(Option<std::ffi::OsString>);
+
+#[cfg(test)]
+impl ChromeEnvRestore {
+    pub(crate) fn capture() -> Self {
+        ChromeEnvRestore(std::env::var_os("NEXUS_CHROME_PATH"))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ChromeEnvRestore {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(v) => std::env::set_var("NEXUS_CHROME_PATH", v),
+            None => std::env::remove_var("NEXUS_CHROME_PATH"),
+        }
+    }
+}
+
 pub fn chrome_candidates() -> Vec<String> {
     if let Ok(p) = std::env::var("NEXUS_CHROME_PATH") {
         if !p.trim().is_empty() {
@@ -3180,11 +3209,12 @@ mod chrome_discovery_tests {
 
     // Env mutation is process-global; tests that touch
     // NEXUS_CHROME_PATH serialize on this lock.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    use super::{ChromeEnvRestore, CHROME_ENV_LOCK as ENV_LOCK};
 
     #[test]
     fn chrome_override_file_is_found() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ChromeEnvRestore::capture();
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("chrome");
         std::fs::write(&fake, b"fake").unwrap();
@@ -3206,7 +3236,8 @@ mod chrome_discovery_tests {
         // would disagree about which browser runs. This test is
         // deterministic on any machine because the override is the
         // only candidate.
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ChromeEnvRestore::capture();
         std::env::set_var("NEXUS_CHROME_PATH", "/nonexistent/nexus-test-chrome");
         assert_eq!(
             chrome_candidates(),
@@ -3236,7 +3267,8 @@ mod chrome_discovery_tests {
     #[test]
     fn spawned_child_survives_init_thread_exit() {
         use std::os::unix::fs::PermissionsExt;
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ChromeEnvRestore::capture();
         let tmp = tempfile::tempdir().unwrap();
         let fake = tmp.path().join("chrome");
         std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
