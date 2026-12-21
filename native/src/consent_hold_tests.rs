@@ -167,3 +167,86 @@ fn hold_is_bounded() {
 fn consent_family_is_one_grantable_bundle_action() {
     assert!(crate::bundle::KNOWN_ACTIONS.contains(&"consent"));
 }
+
+/// W4: a held request Chrome cancelled (the page navigated away) is
+/// dropped; release/deny answer CONSENT_REQUEST_CANCELLED, nothing is
+/// sent, and the token stays unused for an identical later request.
+#[test]
+fn cancelled_hold_sends_nothing_and_keeps_token_unused() {
+    let mut auth = ConsentAuthority::new();
+    let mut h = ConsentHold::default();
+    let post = paused("r1", "POST", "http://127.0.0.1:1/s", Some("a=1"));
+    let id = match h.on_paused(Some("s1"), &post, false, 10) {
+        PausedDecision::Held(id) => id,
+        d => panic!("{d:?}"),
+    };
+    assert_eq!(
+        h.request_ref(id),
+        Some(("r1".to_string(), Some("s1".to_string())))
+    );
+    let digest = auth.preview(&h.held()[0].canonical, 10).digest;
+    let ap = auth
+        .issue_approval(&digest, "buy", 60_000, ApprovalMode::Fields, 10)
+        .unwrap();
+    assert_eq!(h.on_cancelled("nope"), None);
+    assert_eq!(h.on_cancelled("r1"), Some(id));
+    assert!(h.held().is_empty());
+    assert_eq!(h.cancelled, 1);
+    assert_eq!(
+        h.release(id, &ap.token, &mut auth, 11).unwrap_err(),
+        "CONSENT_REQUEST_CANCELLED"
+    );
+    assert_eq!(h.deny(id).unwrap_err(), "CONSENT_REQUEST_CANCELLED");
+    assert_eq!(h.request_ref(id), None);
+    // Same bytes again (a fresh submit): the unused token releases it.
+    let again = paused("r9", "POST", "http://127.0.0.1:1/s", Some("a=1"));
+    let id2 = match h.on_paused(None, &again, false, 12) {
+        PausedDecision::Held(id) => id,
+        d => panic!("{d:?}"),
+    };
+    let rel = h.release(id2, &ap.token, &mut auth, 13).unwrap();
+    assert_eq!(rel.reply.params["requestId"], "r9");
+}
+
+#[test]
+fn probe_error_classification() {
+    assert!(is_dead_interception(Some("Invalid InterceptionId.")));
+    assert!(!is_dead_interception(Some(
+        "Can only get response body on HeadersReceived pattern matched requests."
+    )));
+    assert!(!is_dead_interception(None));
+}
+
+#[test]
+fn cancelled_ids_are_bounded() {
+    let mut h = ConsentHold::default();
+    for i in 0..(MAX_HELD * 3) {
+        let rid = format!("r{i}");
+        let p = paused(&rid, "POST", "http://127.0.0.1:1/s", Some("a=1"));
+        assert!(matches!(
+            h.on_paused(None, &p, false, 1),
+            PausedDecision::Held(_)
+        ));
+        assert!(h.on_cancelled(&rid).is_some());
+    }
+    assert!(h.cancelled_ids_len() <= MAX_HELD);
+    assert_eq!(h.cancelled, (MAX_HELD * 3) as u64);
+}
+
+/// W4: hold mode lost with a closed browser is remembered and re-armed
+/// on the next launch; turning it off clears the memory.
+#[test]
+fn hold_memory_across_cold_relaunch() {
+    let mut m = HoldMemory::default();
+    assert_eq!(m.pending_rearm(), None);
+    m.remember(Some(5000));
+    assert_eq!(m.pending_rearm(), Some(5000));
+    m.remember(None);
+    assert_eq!(
+        m.pending_rearm(),
+        Some(5000),
+        "None keeps an earlier memory"
+    );
+    m.forget();
+    assert_eq!(m.pending_rearm(), None);
+}

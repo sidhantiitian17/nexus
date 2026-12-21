@@ -43,17 +43,23 @@
 //! - A warm `reset` (fresh BrowserContext) fails every still-held
 //!   request and re-arms hold mode on the new session when it was on
 //!   (`consentHold: true` in the reset result). If the reset falls back
-//!   to closing the browser, hold mode is lost with it and the result
-//!   says `consentHold: false`: the caller must send `consent_hold`
-//!   again before the next effectful step.
+//!   to closing the browser (or the browser dies), the engine keeps a
+//!   [`HoldMemory`]: the next launch re-arms hold mode before any page
+//!   op runs (`consentHold: false, consentHoldOnRelaunch: true` in the
+//!   reset result), failing closed if it cannot. `consent_hold
+//!   {on:false}` clears the memory.
 //! - A navigating `form.submit()` POST is held like a fetch: Chrome
 //!   keeps the paused navigation pending (it is not cancelled while
 //!   held), release navigates the page to the response, deny fails the
 //!   navigation (error page), and a second release of the same held id
 //!   is refused (`CONSENT_NOT_HELD`), so it is never sent twice.
 //!   A navigation the page starts while one is held may cancel the
-//!   held one inside Chrome; its later release then answers a dead
-//!   request id, so no bytes go out.
+//!   held one inside Chrome. Before a release (and when listing) the
+//!   hold probes each held id; a request Chrome already dropped is
+//!   removed, its release answers `CONSENT_REQUEST_CANCELLED` and the
+//!   token is NOT consumed (no bytes went out). A cancel that lands in
+//!   the instant between the probe and `continueRequest` still sends
+//!   nothing, but the token is then spent.
 //! - Redirect hops arrive as new paused requests; a non-safe redirect
 //!   hop is held again and needs its own approval.
 //!
@@ -88,6 +94,63 @@ pub struct HeldRequest {
     pub resource_type: String,
     pub held_at_ms: u64,
     pub body_available: bool,
+}
+
+/// W4: whether hold mode must come back after a cold (re)launch.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct HoldMemory {
+    ttl: Option<u64>,
+}
+
+impl HoldMemory {
+    /// `Some(ttl)`: hold mode is on with `ttl`. `None` keeps memory.
+    pub fn remember(&mut self, ttl: Option<u64>) {
+        if ttl.is_some() {
+            self.ttl = ttl;
+        }
+    }
+
+    pub fn forget(&mut self) {
+        self.ttl = None;
+    }
+
+    pub fn pending_rearm(&self) -> Option<u64> {
+        self.ttl
+    }
+
+    /// Track a successful `consent_hold` op result.
+    pub fn observe(&mut self, op: &str, data: &Value) {
+        if op != "consent_hold" {
+            return;
+        }
+        if data["hold"] == true {
+            self.remember(Some(
+                data["holdTtlMs"].as_u64().unwrap_or(DEFAULT_HOLD_TTL_MS),
+            ));
+        } else {
+            self.forget();
+        }
+    }
+}
+
+/// Re-arms remembered hold mode on a browser that has none (a cold
+/// relaunch). Err = the caller must fail closed (close the browser).
+pub fn rearm_on_launch(
+    chrome: &mut crate::cdp::Chrome,
+    mem: &HoldMemory,
+    timeout_ms: u64,
+) -> Result<bool, &'static str> {
+    match mem.pending_rearm() {
+        Some(ttl) if chrome.consent_hold().is_none() => {
+            rearm_after_reset(chrome, ttl, timeout_ms).map(|()| true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Chrome's answer to a command on an interception it already dropped.
+pub fn is_dead_interception(msg: Option<&str>) -> bool {
+    msg.is_some_and(|m| m.contains("Invalid InterceptionId"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -125,6 +188,8 @@ pub struct ConsentHold {
     pub denied: u64,
     pub expired: u64,
     pub failed_closed: u64,
+    pub cancelled: u64,
+    cancelled_ids: std::collections::VecDeque<u64>,
 }
 
 impl Default for ConsentHold {
@@ -226,11 +291,49 @@ impl ConsentHold {
             denied: 0,
             expired: 0,
             failed_closed: 0,
+            cancelled: 0,
+            cancelled_ids: std::collections::VecDeque::new(),
         }
     }
 
     pub fn held(&self) -> &[HeldRequest] {
         &self.held
+    }
+
+    /// Chrome request id and session of held request `id`.
+    pub fn request_ref(&self, id: u64) -> Option<(String, Option<String>)> {
+        self.held
+            .iter()
+            .find(|h| h.id == id)
+            .map(|h| (h.request_id.clone(), h.session.clone()))
+    }
+
+    /// Chrome dropped the paused request `request_id` (page navigated
+    /// away, frame gone): forget it, remember its held id as cancelled.
+    pub fn on_cancelled(&mut self, request_id: &str) -> Option<u64> {
+        let pos = self.held.iter().position(|h| h.request_id == request_id)?;
+        let id = self.held.remove(pos).id;
+        self.cancelled += 1;
+        if self.cancelled_ids.len() >= MAX_HELD {
+            self.cancelled_ids.pop_front();
+        }
+        self.cancelled_ids.push_back(id);
+        Some(id)
+    }
+
+    #[cfg(test)]
+    pub fn cancelled_ids_len(&self) -> usize {
+        self.cancelled_ids.len()
+    }
+
+    fn position(&self, id: u64) -> Result<usize, CErr> {
+        if let Some(pos) = self.held.iter().position(|h| h.id == id) {
+            return Ok(pos);
+        }
+        if self.cancelled_ids.contains(&id) {
+            return Err("CONSENT_REQUEST_CANCELLED");
+        }
+        Err("CONSENT_NOT_HELD")
     }
 
     /// Decide one paused request. `armed` = a consent arm window is on.
@@ -305,11 +408,7 @@ impl ConsentHold {
     }
 
     pub fn deny(&mut self, id: u64) -> Result<Reply, CErr> {
-        let pos = self
-            .held
-            .iter()
-            .position(|h| h.id == id)
-            .ok_or("CONSENT_NOT_HELD")?;
+        let pos = self.position(id)?;
         let h = self.held.remove(pos);
         self.denied += 1;
         Ok(Self::fail_reply(&h))
@@ -332,11 +431,7 @@ impl ConsentHold {
         auth: &mut ConsentAuthority,
         now: u64,
     ) -> Result<Released, CErr> {
-        let pos = self
-            .held
-            .iter()
-            .position(|h| h.id == id)
-            .ok_or("CONSENT_NOT_HELD")?;
+        let pos = self.position(id)?;
         if now.saturating_sub(self.held[pos].held_at_ms) >= self.hold_ttl_ms {
             return Err("CONSENT_HOLD_EXPIRED");
         }
@@ -386,6 +481,9 @@ type OpErr = (&'static str, String);
 fn op_err(code: &'static str) -> OpErr {
     let msg = match code {
         "CONSENT_NOT_HELD" => "No held request with that id",
+        "CONSENT_REQUEST_CANCELLED" => {
+            "Chrome cancelled the held request (page navigated away); nothing was sent and the approval is unused"
+        }
         "CONSENT_HOLD_OFF" => "Consent hold mode is not on",
         "CONSENT_HOLD_EXPIRED" => "Held request expired",
         "CONSENT_BODY_UNAVAILABLE" => "Request body not visible to Nexus; deny only",
@@ -411,6 +509,31 @@ fn send_replies(chrome: &mut crate::cdp::Chrome, replies: Vec<Reply>) {
     for r in replies {
         chrome.reply_detached(r.method, r.params, r.session.as_deref());
     }
+}
+
+/// Asks Chrome whether held request `id` is still paused; drops it
+/// when Chrome already cancelled it. A live Request-stage pause
+/// answers `getResponseBody` with a different error, so only the
+/// dead-interception answer counts as cancelled.
+fn probe_cancelled(chrome: &mut crate::cdp::Chrome, id: u64, timeout_ms: u64) -> bool {
+    let Some((rid, session)) = chrome.consent_hold().and_then(|h| h.request_ref(id)) else {
+        return false;
+    };
+    let _ = crate::cdp::take_last_remote_error();
+    let res = chrome.call_in_session(
+        "Fetch.getResponseBody",
+        json!({ "requestId": rid }),
+        session.as_deref(),
+        timeout_ms.min(2000),
+    );
+    let dead =
+        res.is_err() && is_dead_interception(crate::cdp::take_last_remote_error().as_deref());
+    if dead {
+        if let Some(h) = chrome.consent_hold_mut() {
+            h.on_cancelled(&rid);
+        }
+    }
+    dead
 }
 
 /// Warm reset, step 1 (before the BrowserContext swap): take hold mode
@@ -493,7 +616,8 @@ pub fn handle_op(
         } else {
             "consent_hold"
         };
-        return Ok(json!({ "hold": true, "fetchOwner": owner }));
+        let ttl = chrome.consent_hold().map_or(ttl, |h| h.hold_ttl_ms);
+        return Ok(json!({ "hold": true, "fetchOwner": owner, "holdTtlMs": ttl }));
     }
     if chrome.consent_hold().is_none() {
         return Err(op_err("CONSENT_HOLD_OFF"));
@@ -521,6 +645,13 @@ pub fn handle_op(
                 .map(|h| h.expire(now))
                 .unwrap_or_default();
             send_replies(chrome, replies);
+            let ids: Vec<u64> = chrome
+                .consent_hold()
+                .map(|h| h.held().iter().map(|r| r.id).collect())
+                .unwrap_or_default();
+            for id in ids {
+                probe_cancelled(chrome, id, timeout_ms);
+            }
             let hold = chrome.consent_hold().ok_or(op_err("CONSENT_HOLD_OFF"))?;
             let mut list = Vec::new();
             for h in hold.held() {
@@ -555,6 +686,7 @@ pub fn handle_op(
                 "denied": hold.denied,
                 "expired": hold.expired,
                 "failedClosed": hold.failed_closed,
+                "cancelled": hold.cancelled,
             }))
         }
         "consent_release" => {
@@ -563,6 +695,10 @@ pub fn handle_op(
                 "MISSING_PARAM",
                 "Missing string param \"token\"".to_string(),
             ))?;
+            // W4: never spend the token on a request Chrome dropped.
+            if probe_cancelled(chrome, id, timeout_ms) {
+                return Err(op_err("CONSENT_REQUEST_CANCELLED"));
+            }
             let hold = chrome
                 .consent_hold_mut()
                 .ok_or(op_err("CONSENT_HOLD_OFF"))?;

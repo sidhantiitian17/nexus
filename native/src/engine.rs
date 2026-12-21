@@ -2268,6 +2268,8 @@ pub struct Engine {
     /// FETCH-01: Fetch-domain document guard installed on Chrome.
     /// Bundle mode refuses to browse without it (fail-closed).
     fetch_guard_installed: bool,
+    /// W4: consent hold mode to re-arm after a cold (re)launch.
+    consent_hold_memory: crate::consent_hold::HoldMemory,
     /// Host of the current page, tracked from the live main-frame URL.
     /// Page ops authorize against it; no page means fail-closed.
     /// Updated on navigate, after click/press reconciliation, and
@@ -2382,6 +2384,7 @@ impl Engine {
             secrets_vault_fingerprint: None,
             doc_gen: 0,
             fetch_guard_installed: false,
+            consent_hold_memory: Default::default(),
             current_host: None,
             current_url: None,
             current_loader_id: None,
@@ -3156,13 +3159,16 @@ impl Engine {
                 let chrome = self.chrome.as_mut().ok_or_else(|| {
                     EngineError::new("BROWSER_UNAVAILABLE", "Chrome is not running")
                 })?;
-                crate::consent_hold::handle_op(chrome, canonical_op, obj, timeout_ms)
-                    .map(|data| OpSuccess {
-                        data,
-                        dispatch_ms: elapsed_ms(start),
-                        confirm_ms: 0.0,
-                    })
-                    .map_err(|(code, msg)| EngineError::new(code, msg))
+                let res = crate::consent_hold::handle_op(chrome, canonical_op, obj, timeout_ms);
+                if let Ok(data) = &res {
+                    self.consent_hold_memory.observe(canonical_op, data);
+                }
+                res.map(|data| OpSuccess {
+                    data,
+                    dispatch_ms: elapsed_ms(start),
+                    confirm_ms: 0.0,
+                })
+                .map_err(|(code, msg)| EngineError::new(code, msg))
             }
             "consent_preview" | "consent_approve" | "consent_send" | "consent_arm" => {
                 let start = Instant::now();
@@ -4318,10 +4324,12 @@ impl Engine {
             ));
         }
         if self.chrome.is_some() {
-            return self.ensure_fetch_guard(timeout_ms);
+            self.ensure_fetch_guard(timeout_ms)?;
+            return self.ensure_consent_hold(timeout_ms);
         }
         if self.await_prelaunch(timeout_ms)? {
-            return self.ensure_fetch_guard(timeout_ms);
+            self.ensure_fetch_guard(timeout_ms)?;
+            return self.ensure_consent_hold(timeout_ms);
         }
         let start = Instant::now();
         if self.latency.enabled() && self.launch_marks.chrome_launch_start_ns.is_none() {
@@ -4364,7 +4372,8 @@ impl Engine {
         }
         self.cold_start_ms = Some(elapsed_ms(start));
         self.chrome = Some(chrome);
-        self.ensure_fetch_guard(timeout_ms)
+        self.ensure_fetch_guard(timeout_ms)?;
+        self.ensure_consent_hold(timeout_ms)
     }
 
     /// FETCH-01: in bundle mode, pause every Document request
