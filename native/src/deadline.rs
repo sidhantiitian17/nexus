@@ -94,7 +94,7 @@ pub fn estimate_offset(samples: &[Sample]) -> Option<Offset> {
     })
 }
 
-fn mono_us() -> i64 {
+pub(crate) fn mono_us() -> i64 {
     (mono_ns() / 1000) as i64
 }
 
@@ -105,7 +105,7 @@ fn wall_us() -> i64 {
         .unwrap_or(0)
 }
 
-fn wall_ms() -> u64 {
+pub(crate) fn wall_ms() -> u64 {
     (wall_us() / 1000).max(0) as u64
 }
 
@@ -186,7 +186,7 @@ fn no_ctl(s: &str) -> bool {
     !s.chars().any(|c| c.is_control())
 }
 
-fn check_path(p: &str, what: &str) -> Result<String, DeadlineError> {
+pub(crate) fn check_path(p: &str, what: &str) -> Result<String, DeadlineError> {
     if !p.starts_with('/')
         || p.starts_with("//")
         || p.len() > MAX_PATH
@@ -203,7 +203,7 @@ fn check_path(p: &str, what: &str) -> Result<String, DeadlineError> {
 
 /// Loopback only: 127.0.0.0/8, ::1 or the literal name `localhost`
 /// (mapped to 127.0.0.1 without DNS). Anything else is refused.
-fn parse_target(raw: &str) -> Result<(SocketAddr, String), DeadlineError> {
+pub(crate) fn parse_target(raw: &str) -> Result<(SocketAddr, String), DeadlineError> {
     let bad = |m: &str| derr("TARGET_NOT_LOOPBACK", m.to_string());
     let u = url::Url::parse(raw).map_err(|_| derr("INVALID_URL", "target is not a valid URL"))?;
     if u.scheme() != "http" {
@@ -495,7 +495,7 @@ fn remember(plan: Plan) -> usize {
     s.len()
 }
 
-fn lookup(digest: &str) -> Option<Plan> {
+pub(crate) fn lookup(digest: &str) -> Option<Plan> {
     let s = store().lock().unwrap_or_else(|e| e.into_inner());
     s.iter().find(|p| p.digest == digest).cloned()
 }
@@ -758,6 +758,63 @@ pub fn run(plan: &Plan, max_wait_ms: u64, stop: &AtomicBool) -> Result<Value, De
         "guardLeadUs": deadline - guard_start,
         "guardEvalUs": guard_done - guard_start,
         "marginCoversError": plan.margin_ms as i64 * 1000 >= off.error_bound_us,
+        "modelCalls": 0
+    }))
+}
+
+impl Plan {
+    /// T + margin in server epoch ms: the clock deadline, and the end of
+    /// the listening window for a wire-triggered arm.
+    pub(crate) fn window_end_ms(&self) -> u64 {
+        self.target_ms + self.margin_ms
+    }
+}
+
+/// Wire-triggered fire (BROWSER-GOAL §3.9 lever 1): no clock wait. The
+/// live-state guards are still evaluated first; if none pass nothing
+/// fires (`GUARD_FAILED`). `trigger_us` is the trigger frame's arrival on
+/// the `mono_us` timeline; `triggerLatencyUs` is arrival -> write done.
+pub(crate) fn fire_now(
+    plan: &Plan,
+    trigger_us: i64,
+    stop: &AtomicBool,
+) -> Result<Value, DeadlineError> {
+    let interrupted = || derr("INTERRUPTED", "deadline arm cancelled; nothing fired");
+    if stop.load(Ordering::SeqCst) {
+        return Err(interrupted());
+    }
+    let guard_start = mono_us();
+    let Some(chosen) = select_branch(&plan.branches, |g| eval_guard_live(plan, g)) else {
+        return Err(derr(
+            "GUARD_FAILED",
+            format!(
+                "no branch guard passed ({} branches checked); nothing fired",
+                plan.branches.len()
+            ),
+        ));
+    };
+    let guard_done = mono_us();
+    let branch = &plan.branches[chosen];
+    let bytes = build_request(&plan.host_header, &branch.request);
+    let mut stream = connect(plan.addr)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(interrupted());
+    }
+    stream
+        .write_all(&bytes)
+        .map_err(|_| derr("DEADLINE_HTTP", "fire write failed"))?;
+    let wrote = mono_us();
+    let status = read_response(&mut stream).ok().map(|(s, _)| s);
+    Ok(json!({
+        "fired": true,
+        "digest": plan.digest,
+        "path": branch.label,
+        "branchIndex": chosen,
+        "status": status,
+        "trigger": "wire",
+        "guardEvalUs": guard_done - guard_start,
+        "triggerLatencyUs": wrote - trigger_us,
+        "localFireEpochMs": wall_us() as f64 / 1000.0,
         "modelCalls": 0
     }))
 }
