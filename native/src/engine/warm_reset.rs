@@ -89,9 +89,30 @@ impl Engine {
         };
         let mut result = result;
         if hold_ttl.is_some() {
-            result.data["consentHold"] = json!(result.data["isolation"] == "fresh_context");
+            let warm = result.data["isolation"] == "fresh_context";
+            result.data["consentHold"] = json!(warm);
+            // W4: a closed browser re-arms hold mode on its next launch.
+            result.data["consentHoldOnRelaunch"] = json!(!warm);
         }
         Ok(result)
+    }
+
+    /// W4: hold mode that was on comes back on a cold-launched browser
+    /// before any page op runs; failing that, the browser is closed.
+    pub(super) fn ensure_consent_hold(&mut self, timeout_ms: u64) -> Result<(), EngineError> {
+        let Some(chrome) = self.chrome.as_mut() else {
+            return Ok(());
+        };
+        match crate::consent_hold::rearm_on_launch(chrome, &self.consent_hold_memory, timeout_ms) {
+            Ok(_) => Ok(()),
+            Err(code) => {
+                self.close_browser_fail_closed();
+                Err(EngineError::new(
+                    code,
+                    "Could not re-arm consent hold mode on the new browser",
+                ))
+            }
+        }
     }
 
     fn close_browser_fail_closed(&mut self) {

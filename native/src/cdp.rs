@@ -2173,6 +2173,21 @@ impl Chrome {
         self.consent_hold.take()
     }
 
+    /// W4: a command on `session` (main session when None).
+    pub fn call_in_session(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let sid = session
+            .map(str::to_string)
+            .or_else(|| self.session_id.clone())
+            .ok_or_else(|| "CDP_NO_SESSION".to_string())?;
+        self.send_command(method, params, Some(&sid), timeout_ms)
+    }
+
     /// Fire-and-forget answer to a paused request (main session when
     /// `session` is None). False when the write failed.
     pub fn reply_detached(&mut self, method: &str, params: Value, session: Option<&str>) -> bool {
@@ -2761,6 +2776,7 @@ impl Chrome {
                 if msg_id == id {
                     if let Some(err) = msg.get("error") {
                         if !err.is_null() {
+                            note_remote_error(err);
                             return Err("CDP_REMOTE_ERROR".to_string());
                         }
                     }
@@ -2931,6 +2947,24 @@ pub struct NavSignal {
     pub load: bool,
     pub navigated_url: Option<String>,
     pub navigated_loader: Option<String>,
+}
+
+thread_local! {
+    static LAST_REMOTE_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn note_remote_error(err: &Value) {
+    let m = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    LAST_REMOTE_ERROR.with(|e| *e.borrow_mut() = m);
+}
+
+/// W4: message of the last CDP error answer on this thread (taken).
+pub fn take_last_remote_error() -> Option<String> {
+    LAST_REMOTE_ERROR.with(|e| e.borrow_mut().take())
 }
 
 pub fn nav_signal_from_events(events: &[Value], session_id: Option<&str>) -> NavSignal {

@@ -109,6 +109,8 @@ fn serve(stream: std::net::TcpStream, effects: Effects) {
             .unwrap()
             .push((String::from_utf8_lossy(&body).into_owned(), idem));
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_string()
+    } else if line.starts_with("GET /elsewhere ") {
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 9\r\nConnection: close\r\n\r\nelsewhere".to_string()
     } else if line.starts_with("GET / ") {
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
@@ -454,4 +456,130 @@ fn consent_hold_rearmed_after_warm_reset_in_chrome() {
     engine.current_host = None;
     engine.current_url = None;
     hold_survives_reset(engine, "bundle");
+}
+
+/// W4: a held navigating `form.submit()` POST that the page then
+/// abandons (a new `location.href` navigation cancels it inside
+/// Chrome). A later release with a valid token sends nothing, answers
+/// `CONSENT_REQUEST_CANCELLED`, and leaves the token unused: the same
+/// token then releases a fresh, identical submit exactly once.
+#[test]
+fn consent_hold_cancelled_navigation_release_sends_nothing_in_chrome() {
+    if crate::cdp::running_as_root() {
+        eprintln!("skip: Chrome refuses root; run via nobody-test.sh");
+        return;
+    }
+    let (port, effects) = fixture();
+    let mut engine = Engine::new();
+    navigate_fixture(&mut engine, port);
+    ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+    // The page's own timer navigates away after the submit, so Chrome
+    // cancels the held POST navigation.
+    eval(
+        &mut engine,
+        "setTimeout(() => { location.href = '/elsewhere'; }, 400); \
+         document.getElementById('f').submit()",
+    );
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "{list:?}");
+    let held_id = list[0]["heldId"].clone();
+    let digest = list[0]["digest"].clone();
+
+    // The page navigated elsewhere: Chrome cancelled the held POST.
+    let moved = pump_until(&mut engine, 5000, |e| {
+        eval_value(e, "location.pathname") == "/elsewhere"
+    });
+    assert!(moved, "page did not navigate away");
+
+    let ap = ok(
+        &mut engine,
+        json!({"id": "a", "op": "consent_approve", "digest": digest, "label": "Buy book for 10", "ttlMs": 60000}),
+    );
+    let token = ap["token"].as_str().unwrap().to_string();
+    let rel = engine.execute(&json!({"id": "r", "op": "consent_release",
+        "heldId": held_id, "token": token}));
+    assert_eq!(rel["error"]["code"], "CONSENT_REQUEST_CANCELLED", "{rel}");
+    std::thread::sleep(Duration::from_millis(300));
+    held(&mut engine, 0);
+    assert_eq!(
+        effect_count(&effects),
+        0,
+        "cancelled request reached the server"
+    );
+    // Asking again keeps the clear code (never a silent send).
+    let again = engine.execute(&json!({"id": "r2", "op": "consent_release",
+        "heldId": held_id, "token": token}));
+    assert_eq!(
+        again["error"]["code"], "CONSENT_REQUEST_CANCELLED",
+        "{again}"
+    );
+
+    // The token was not consumed: it releases an identical submit once.
+    navigate_fixture(&mut engine, port);
+    eval(&mut engine, "document.getElementById('f').submit()");
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["digest"], digest, "fixture submit not identical");
+    ok(
+        &mut engine,
+        json!({"id": "r3", "op": "consent_release", "heldId": list[0]["heldId"], "token": token}),
+    );
+    assert!(pump_until(&mut engine, 5000, |_| effect_count(&effects) >= 1));
+    std::thread::sleep(Duration::from_millis(300));
+    held(&mut engine, 0);
+    assert_eq!(effect_count(&effects), 1);
+    ok(
+        &mut engine,
+        json!({"id": "o", "op": "consent_hold", "on": false}),
+    );
+}
+
+/// W4: hold mode survives a reset that falls back to closing the
+/// browser (forced here by closing Chrome under the engine, as a
+/// crash would): the next op cold-launches and hold mode is on again
+/// before the page runs, so a POST is held, never sent.
+#[test]
+fn consent_hold_rearmed_after_cold_relaunch_in_chrome() {
+    if crate::cdp::running_as_root() {
+        eprintln!("skip: Chrome refuses root; run via nobody-test.sh");
+        return;
+    }
+    let (port, effects) = fixture();
+    let mut engine = Engine::new();
+    navigate_fixture(&mut engine, port);
+    ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+    eval(&mut engine, "send()");
+    assert_eq!(held(&mut engine, 1).len(), 1);
+    // Chrome goes away under the engine.
+    let _ = engine
+        .chrome
+        .as_mut()
+        .unwrap()
+        .call("Browser.close", json!({}), 3000);
+    std::thread::sleep(Duration::from_millis(300));
+    let r = ok(&mut engine, json!({"id": "z", "op": "reset"}));
+    assert_eq!(r["isolation"], "browser_closed", "{r}");
+    assert_eq!(r["consentHold"], false, "{r}");
+    assert_eq!(r["consentHoldOnRelaunch"], true, "{r}");
+    assert!(engine.chrome.is_none());
+
+    // Cold relaunch: hold mode is back before the page runs.
+    navigate_fixture(&mut engine, port);
+    eval(&mut engine, "send()");
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "POST not held after relaunch: {list:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(effect_count(&effects), 0, "POST leaked after relaunch");
+    ok(
+        &mut engine,
+        json!({"id": "d", "op": "consent_deny", "heldId": list[0]["heldId"]}),
+    );
+    // Off clears the memory: no re-arm on the next relaunch.
+    ok(
+        &mut engine,
+        json!({"id": "o", "op": "consent_hold", "on": false}),
+    );
+    engine.chrome.take().unwrap().close();
+    navigate_fixture(&mut engine, port);
+    assert!(engine.chrome.as_ref().unwrap().consent_hold().is_none());
 }
