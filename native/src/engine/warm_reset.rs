@@ -733,7 +733,7 @@ mod tests {
             assert_eq!(r["result"]["isolation"], "fresh_context");
             if let Some(ph) = r["result"]["phases"].as_object() {
                 for (k, v) in ph {
-                    if k.ends_with("Ms") {
+                    if k.ends_with("Ms") || k.ends_with("Waits") {
                         phases
                             .entry(k.clone())
                             .or_default()

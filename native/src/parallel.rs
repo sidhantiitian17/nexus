@@ -2796,6 +2796,7 @@ fn execute_run(
     let mut running = 0usize;
     let mut origin_running: HashMap<String, usize> = HashMap::new();
     let mut next_worker_id: u64 = 0;
+    let mut warm_reused: u64 = 0;
     let mut emit_ptr = 0usize;
     let mut signal_handled = false;
     let mut fatal: Option<PErr> = None;
@@ -3074,6 +3075,7 @@ fn execute_run(
                         && !signal_handled
                         && !cancelled.load(Ordering::Relaxed)
                     {
+                        warm_reused += 1;
                         pool.idle.push(worker);
                     } else {
                         recycle_worker(worker, &registry);
@@ -3167,6 +3169,10 @@ fn execute_run(
             "gated": gate.is_some(),
             "bundleId": gate.as_ref().map(|g| g.bundle_id.clone()),
             "allowUngated": cfg.allow_ungated,
+            // WARM-RESET-01 evidence: workers spawned this run and
+            // workers returned to the pool after a proven reset.
+            "workersSpawned": next_worker_id,
+            "warmReused": warm_reused,
         }),
     );
     if signal_handled {
