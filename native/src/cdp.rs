@@ -3950,7 +3950,7 @@ mod chrome_discovery_tests {
         );
     }
 
-    fn init_test_chrome() -> (Chrome, RawFd) {
+    pub(super) fn init_test_chrome() -> (Chrome, RawFd) {
         let mut fds = [-1 as RawFd; 2];
         assert_eq!(
             unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) },
@@ -3987,7 +3987,7 @@ mod chrome_discovery_tests {
         (chrome, peer)
     }
 
-    fn peer_read_frame(peer: RawFd, buf: &mut Vec<u8>) -> Value {
+    pub(super) fn peer_read_frame(peer: RawFd, buf: &mut Vec<u8>) -> Value {
         loop {
             if let Some(pos) = buf.iter().position(|&b| b == 0) {
                 let frame: Vec<u8> = buf.drain(..=pos).collect();
@@ -4000,7 +4000,7 @@ mod chrome_discovery_tests {
         }
     }
 
-    fn peer_write(peer: RawFd, frames: &[Value]) {
+    pub(super) fn peer_write(peer: RawFd, frames: &[Value]) {
         fence_write(peer, frames);
     }
 
