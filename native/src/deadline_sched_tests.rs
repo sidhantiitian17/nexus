@@ -516,3 +516,331 @@ fn ws_trigger_latency_p50_over_50_runs() {
     );
     assert!(p50 < 50_000, "p50 {p50}us too slow");
 }
+
+// ---- HTTP-stream triggers (sse / ndjson)
+
+/// Minimal HTTP streaming server: reads the GET head, sends a 200 head
+/// (chunked or close-delimited) and hands the stream plus the request
+/// head to the test, which writes the body itself.
+fn stream_fixture(
+    content_type: &'static str,
+    chunked: bool,
+) -> (u16, mpsc::Receiver<(TcpStream, String)>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for conn in l.incoming() {
+            let Ok(mut c) = conn else { continue };
+            let _ = c.set_nodelay(true);
+            let Some((head, _)) = read_head(&mut c) else {
+                continue;
+            };
+            let te = if chunked {
+                "Transfer-Encoding: chunked\r\n"
+            } else {
+                "Connection: close\r\n"
+            };
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n{te}\r\n");
+            if c.write_all(resp.as_bytes()).is_ok() && tx.send((c, head)).is_err() {
+                return;
+            }
+        }
+    });
+    (port, rx)
+}
+
+fn chunk(b: &str) -> Vec<u8> {
+    let mut out = format!("{:x}\r\n", b.len()).into_bytes();
+    out.extend_from_slice(b.as_bytes());
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
+fn stream_trigger(kind: &str, port: u16) -> Value {
+    json!({
+        "kind": kind,
+        "url": format!("http://127.0.0.1:{port}/feed"),
+        "match": [{"field":"/type","equals":"signal"},{"field":"/seq","gte":10}]
+    })
+}
+
+fn arm_id(reg: &Registry, digest: &str, trigger: Value) -> String {
+    reg.arm(&args(json!({"digest": digest, "trigger": trigger})))
+        .unwrap()["armId"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn stream_trigger_validation_is_loopback_only_and_strict() {
+    let m = json!([{"field":"type","equals":"x"}]);
+    for kind in ["sse", "ndjson"] {
+        let ok = |u: &str| parse_trigger(Some(&json!({"kind":kind,"url":u,"match":m}))).unwrap();
+        assert_eq!(ok("http://127.0.0.1:9/f").kind(), kind);
+        assert_eq!(ok("http://[::1]:9/f?s=1").kind(), kind);
+        let bad = |v: Value| parse_trigger(Some(&v)).unwrap_err().code;
+        for (u, code) in [
+            ("http://10.0.0.5:80/f", "TARGET_NOT_LOOPBACK"),
+            ("http://example.com/f", "TARGET_NOT_LOOPBACK"),
+            ("https://127.0.0.1:9/f", "TARGET_NOT_LOOPBACK"),
+            ("ws://127.0.0.1:9/f", "TARGET_NOT_LOOPBACK"),
+            ("http://u:p@127.0.0.1:9/f", "INVALID_URL"),
+        ] {
+            assert_eq!(bad(json!({"kind":kind,"url":u,"match":m})), code, "{u}");
+        }
+        assert_eq!(bad(json!({"kind":kind,"match":m})), "MISSING_PARAM");
+        assert_eq!(
+            bad(json!({"kind":kind,"url":"http://127.0.0.1:9/f","match":[]})),
+            "MALFORMED_INPUT"
+        );
+    }
+    // ws keeps refusing http:// URLs.
+    assert_eq!(
+        parse_trigger(Some(
+            &json!({"kind":"ws","url":"http://127.0.0.1:9/f","match":m})
+        ))
+        .unwrap_err()
+        .code,
+        "TARGET_NOT_LOOPBACK"
+    );
+}
+
+#[test]
+fn dechunker_handles_split_sizes_extensions_and_rejects_garbage() {
+    let mut d = Dechunk::default();
+    let (mut raw, mut out) = (Vec::new(), Vec::new());
+    for piece in [
+        &b"5;ext=1\r\nhel"[..],
+        b"lo\r\n6\r",
+        b"\n worl",
+        b"d\r\n0\r\n\r\n",
+    ] {
+        raw.extend_from_slice(piece);
+        let done = d.feed(&mut raw, &mut out).unwrap();
+        assert_eq!(done, piece.ends_with(b"0\r\n\r\n"));
+    }
+    assert_eq!(out, b"hello world");
+    let bad = |input: &[u8]| {
+        let mut raw = input.to_vec();
+        Dechunk::default()
+            .feed(&mut raw, &mut Vec::new())
+            .unwrap_err()
+            .code
+    };
+    assert_eq!(bad(b"zz\r\n"), "TRIGGER_PROTOCOL");
+    assert_eq!(bad(b"3\r\nabcXX"), "TRIGGER_PROTOCOL");
+    assert_eq!(bad(b"123456789\r\n"), "TRIGGER_PROTOCOL");
+    assert_eq!(bad(&[b'1'; 200]), "TRIGGER_PROTOCOL");
+}
+
+#[test]
+fn line_decoder_frames_sse_events_and_ndjson_lines() {
+    let mut sse = LineDecoder::new(StreamFormat::Sse);
+    sse.body.extend_from_slice(
+        b": c\r\nevent: x\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\ndata:2\n\ndata: 3\n",
+    );
+    assert_eq!(sse.next_message().unwrap().unwrap(), b"{\"a\":\n1}");
+    assert_eq!(sse.next_message().unwrap().unwrap(), b"2");
+    assert_eq!(sse.next_message().unwrap(), None, "event not finished");
+    sse.body.extend_from_slice(b"\n");
+    assert_eq!(sse.next_message().unwrap().unwrap(), b"3");
+
+    let mut nd = LineDecoder::new(StreamFormat::Ndjson);
+    nd.body.extend_from_slice(b"{\"a\":1}\r\n\n  \n{\"b\"");
+    assert_eq!(nd.next_message().unwrap().unwrap(), b"{\"a\":1}");
+    assert_eq!(nd.next_message().unwrap(), None);
+    nd.body.extend_from_slice(b":2}\n");
+    assert_eq!(nd.next_message().unwrap().unwrap(), b"{\"b\":2}");
+
+    let mut long = LineDecoder::new(StreamFormat::Ndjson);
+    long.body = vec![b'x'; MAX_STREAM_LINE + 1];
+    assert_eq!(long.next_message().unwrap_err().code, "TRIGGER_PROTOCOL");
+}
+
+#[test]
+fn sse_trigger_skips_decoys_and_fires_once_through_the_guard() {
+    let h = http_fixture(json!({"layout":"v1"}));
+    let (port, conns) = stream_fixture("text/event-stream", true);
+    let reg = Registry::new(4);
+    let digest = compile_plan(h.port, 20_000);
+    let a = reg
+        .arm(&args(
+            json!({"digest": digest, "trigger": stream_trigger("sse", port)}),
+        ))
+        .unwrap();
+    assert_eq!(a["trigger"], "sse");
+    let id = a["armId"].as_str().unwrap().to_string();
+    let (mut s, head) = conns.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(head.starts_with("GET /feed HTTP/1.1"), "{head}");
+    assert!(head.contains("Accept: text/event-stream"), "{head}");
+    for b in [
+        ": keepalive\n\n",
+        "data: not json\n\n",
+        "data: {\"type\":\"tick\",\"seq\":50}\n\n",
+        "event: m\ndata: {\"type\":\"signal\",\"seq\":3}\n\n",
+    ] {
+        s.write_all(&chunk(b)).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        reg.status(&args(json!({"armId": id}))).unwrap()["state"],
+        "pending"
+    );
+    assert!(h.fires.lock().unwrap().is_empty(), "decoy fired");
+    // Matching event split across chunks and lines.
+    s.write_all(&chunk("data: {\"type\":\"sig")).unwrap();
+    s.write_all(&chunk("nal\",\"seq\":11}\n")).unwrap();
+    s.write_all(&chunk("\ndata: {\"type\":\"signal\",\"seq\":12}\n\n"))
+        .unwrap();
+    let v = wait_done(&reg, &id, Duration::from_secs(5));
+    assert_eq!(v["state"], "fired", "{v}");
+    assert_eq!(v["trigger"], "sse");
+    assert_eq!(v["framesSeen"], 4);
+    assert!(v["triggerLatencyUs"].as_i64().unwrap() >= 0);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(h.fires.lock().unwrap().len(), 1, "fired more than once");
+}
+
+#[test]
+fn ndjson_trigger_fires_on_match_close_delimited_and_chunked() {
+    for chunked in [false, true] {
+        let h = http_fixture(json!({"layout":"v1"}));
+        let (port, conns) = stream_fixture("application/x-ndjson", chunked);
+        let reg = Registry::new(4);
+        let digest = compile_plan(h.port, 20_000);
+        let id = arm_id(&reg, &digest, stream_trigger("ndjson", port));
+        let (mut s, head) = conns.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(head.contains("Accept: application/x-ndjson"), "{head}");
+        let send = |s: &mut TcpStream, b: &str| {
+            let bytes = if chunked {
+                chunk(b)
+            } else {
+                b.as_bytes().to_vec()
+            };
+            s.write_all(&bytes).unwrap();
+        };
+        send(&mut s, "{\"type\":\"tick\",\"seq\":50}\ngarbage\n");
+        send(
+            &mut s,
+            "{\"type\":\"signal\",\"seq\":2}\n{\"type\":\"signal\",",
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(h.fires.lock().unwrap().is_empty(), "decoy fired");
+        send(&mut s, "\"seq\":12}\n{\"type\":\"signal\",\"seq\":13}\n");
+        let v = wait_done(&reg, &id, Duration::from_secs(5));
+        assert_eq!(v["state"], "fired", "chunked={chunked}: {v}");
+        assert_eq!(v["trigger"], "ndjson");
+        assert_eq!(v["framesSeen"], 4);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(h.fires.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn stream_trigger_missed_closed_and_bad_streams_fire_nothing() {
+    let h = http_fixture(json!({"layout":"v1"}));
+    let reg = Registry::new(4);
+    // Window elapses -> missed.
+    let (port, conns) = stream_fixture("text/event-stream", true);
+    let id = arm_id(
+        &reg,
+        &compile_plan(h.port, 250),
+        stream_trigger("sse", port),
+    );
+    let _s = conns.recv_timeout(Duration::from_secs(5)).unwrap();
+    let v = wait_done(&reg, &id, Duration::from_secs(5));
+    assert_eq!(v["state"], "missed", "{v}");
+    assert_eq!(v["error"]["code"], "TRIGGER_WINDOW_ELAPSED");
+
+    let digest = compile_plan(h.port, 20_000);
+    // Terminal chunk before any match -> stream closed.
+    let id = arm_id(&reg, &digest, stream_trigger("sse", port));
+    let (mut s, _) = conns.recv_timeout(Duration::from_secs(5)).unwrap();
+    s.write_all(b"0\r\n\r\n").unwrap();
+    let v = wait_done(&reg, &id, Duration::from_secs(5));
+    assert_eq!(v["error"]["code"], "TRIGGER_STREAM_CLOSED", "{v}");
+    // SSE endpoint that is not text/event-stream fails closed.
+    let (jport, jconns) = stream_fixture("application/json", true);
+    let id = arm_id(&reg, &digest, stream_trigger("sse", jport));
+    let _s = jconns.recv_timeout(Duration::from_secs(5)).unwrap();
+    let v = wait_done(&reg, &id, Duration::from_secs(5));
+    assert_eq!(v["error"]["code"], "TRIGGER_HANDSHAKE_FAILED", "{v}");
+    // Over-long line is a protocol error, not a match.
+    let (nport, nconns) = stream_fixture("application/x-ndjson", false);
+    let id = arm_id(&reg, &digest, stream_trigger("ndjson", nport));
+    let (mut s, _) = nconns.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _ = s.write_all(&vec![b'{'; MAX_STREAM_LINE + 10]);
+    let v = wait_done(&reg, &id, Duration::from_secs(5));
+    assert_eq!(v["error"]["code"], "TRIGGER_PROTOCOL", "{v}");
+    assert!(h.fires.lock().unwrap().is_empty());
+}
+
+fn pct(v: &mut [i64]) -> (i64, i64) {
+    v.sort_unstable();
+    (v[v.len() / 2], v[v.len() * 95 / 100 - 1])
+}
+
+/// Frame->fire latency for every wire trigger kind, 50 runs each.
+/// Run: `cargo test --release --locked --bin nexus trigger_latency_bench -- --ignored --nocapture`
+#[test]
+#[ignore = "bench; run in release with --ignored --nocapture"]
+fn trigger_latency_bench_ws_sse_ndjson() {
+    let h = http_fixture(json!({"layout":"v1"}));
+    let reg = Registry::new(4);
+    let digest = compile_plan(h.port, 600_000);
+    let (wport, wconns) = ws_fixture();
+    let (sport, sconns) = stream_fixture("text/event-stream", true);
+    let (nport, nconns) = stream_fixture("application/x-ndjson", true);
+    for kind in ["ws", "sse", "ndjson"] {
+        let (mut client_us, mut e2e_us) = (Vec::new(), Vec::new());
+        for i in 0..50 {
+            let (trigger, mut s) = match kind {
+                "ws" => {
+                    let id = arm_id(&reg, &digest, ws_trigger(wport));
+                    (id, wconns.recv_timeout(Duration::from_secs(5)).unwrap())
+                }
+                "sse" => {
+                    let id = arm_id(&reg, &digest, stream_trigger("sse", sport));
+                    (id, sconns.recv_timeout(Duration::from_secs(5)).unwrap().0)
+                }
+                _ => {
+                    let id = arm_id(&reg, &digest, stream_trigger("ndjson", nport));
+                    (id, nconns.recv_timeout(Duration::from_secs(5)).unwrap().0)
+                }
+            };
+            let (decoy, hit) = match kind {
+                "ws" => (
+                    text(r#"{"type":"tick","seq":1}"#),
+                    text(r#"{"type":"signal","seq":42}"#),
+                ),
+                "sse" => (
+                    chunk("data: {\"type\":\"tick\",\"seq\":1}\n\n"),
+                    chunk("data: {\"type\":\"signal\",\"seq\":42}\n\n"),
+                ),
+                _ => (
+                    chunk("{\"type\":\"tick\",\"seq\":1}\n"),
+                    chunk("{\"type\":\"signal\",\"seq\":42}\n"),
+                ),
+            };
+            s.write_all(&decoy).unwrap();
+            let before = h.fires.lock().unwrap().len();
+            let sent = Instant::now();
+            s.write_all(&hit).unwrap();
+            let v = wait_done(&reg, &trigger, Duration::from_secs(5));
+            assert_eq!(v["state"], "fired", "{kind} run {i}: {v}");
+            client_us.push(v["triggerLatencyUs"].as_i64().unwrap());
+            let fires = h.fires.lock().unwrap();
+            assert_eq!(fires.len(), before + 1);
+            e2e_us.push(fires[before].1.duration_since(sent).as_micros() as i64);
+        }
+        let (c50, c95) = pct(&mut client_us);
+        let (e50, e95) = pct(&mut e2e_us);
+        eprintln!(
+            "BENCH trigger={kind} runs=50 frame-arrival->fire-write p50={c50}us p95={c95}us; \
+             server send->fire-arrival p50={e50}us p95={e95}us (incl. live guard GET)"
+        );
+        assert!(c50 < 50_000, "{kind} p50 {c50}us too slow");
+    }
+}

@@ -164,6 +164,16 @@ returns at once with an `armId`.
   plan's live-state guards pass. One matching frame is judged once: a
   failed guard is terminal (`guard_failed`). The window ends at
   T + margin (`missed`). Loopback `ws://` only, like the plan target.
+- HTTP-stream triggers (`"kind":"sse"` or `"kind":"ndjson"`, same
+  `url` + `match` shape, `http://127.0.0.1:P/feed`): a plain HTTP/1.1
+  GET to a loopback stream, chunked or close-delimited. `sse` needs
+  `200` + `text/event-stream` and judges each event (its `data:` lines
+  joined with `\n`; comments and other fields ignored); `ndjson` judges
+  each non-blank line. Same clauses, same guard-before-fire rule, same
+  window and states as `ws`; `framesSeen` counts messages. Lines are
+  capped at 64 KiB (`TRIGGER_PROTOCOL`, never a match); a stream that
+  ends first is `TRIGGER_STREAM_CLOSED`; compressed or non-chunked
+  transfer encodings are refused (`TRIGGER_HANDSHAKE_FAILED`).
 - Bounds: at most 16 pending arms per process (`DEADLINE_ARM_LIMIT`),
   T within 24 h (checked by `deadline_compile`).
 - `deadline_cancel` before the fire has zero effects; it waits up to 3 s
@@ -175,3 +185,27 @@ returns at once with an `armId`.
   and re-arming after a crash could fire a plan whose outcome before
   the crash is unknown (breaking exactly-once). A restart must re-arm
   explicitly.
+
+### Wire-trigger latency (release, loopback, 50 runs each)
+
+```sh
+cd native
+cargo test --release --locked --bin nexus trigger_latency_bench -- --ignored --nocapture
+```
+
+Measured 2026-12-21 on the 4-vCPU dev VM (commit on branch
+`claude/w4-deadline-stream`). "arrival->fire" is the client-side
+`triggerLatencyUs` (socket read of the matching message to the fire
+request written, including the live guard GET); "send->arrival" is the
+fixture server's clock from writing the matching message to receiving
+the fire POST.
+
+| trigger | arrival->fire p50 | p95 | send->arrival p50 | p95 |
+|---|---|---|---|---|
+| ws     | 290 µs | 492 µs | 410 µs | 768 µs |
+| sse    | 281 µs | 448 µs | 410 µs | 628 µs |
+| ndjson | 283 µs | 639 µs | 384 µs | 973 µs |
+
+All three are dominated by the guard round-trip; the framing layer adds
+no measurable difference. Loopback only: real-network numbers will add
+the feed's and target's RTT.
