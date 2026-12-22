@@ -30,7 +30,12 @@
 //! settle; duplicate bahari order ka sawaal hi nahi.
 //! Asli paisa/account/credential yahan kahin nahi hai.
 
+use crate::human_approval::{self, files};
 use crate::trade::{Order, PaperAccount, PaperBook, PaperConfig, PaperReceipt, RiskEnvelope, Side};
+use crate::tradecore::{
+    grant::ApprovalVerifier as _,
+    types::{Canon, Digest, Refusal},
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -478,6 +483,134 @@ struct JournalRecord {
     hash: String,
 }
 
+/// Journal wale plan ki approval ki maang. Signature apne domain,
+/// journal ke poore path aur poore plan par hota hai, isliye wo na
+/// doosre journal par chalta hai, na kisi aur kism ki approval par.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ApprovalRequest {
+    version: u8,
+    journal: String,
+    plan: TradePlan,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignedApproval {
+    plan_id: String,
+    key_id: String,
+    signature: String,
+}
+
+impl ApprovalRequest {
+    pub const KIND: &'static str = "strategy";
+
+    pub fn new(path: &std::path::Path, plan: TradePlan) -> Result<Self, String> {
+        let full = std::fs::canonicalize(path).map_err(|_| "STRATEGY_JOURNAL_IO")?;
+        Ok(Self {
+            version: 1,
+            journal: full.to_str().ok_or("STRATEGY_JOURNAL_IO")?.to_string(),
+            plan,
+        })
+    }
+
+    pub fn plan(&self) -> &TradePlan {
+        &self.plan
+    }
+
+    fn message(&self) -> Vec<u8> {
+        let p = &self.plan;
+        let mut c = Canon::new("nexus.strategy.approval.v1");
+        c.str(&self.journal).str(p.broker.as_str());
+        c.u64(p.amount_minor)
+            .u64(p.max_loss_minor)
+            .u64(p.expires_at);
+        c.u64(p.symbols.len() as u64);
+        for s in &p.symbols {
+            c.str(s);
+        }
+        c.as_bytes().to_vec()
+    }
+
+    pub fn digest(&self) -> Digest {
+        human_approval::sha256(&self.message())
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, Refusal> {
+        let bad = |why: &str| Refusal::new("HUMAN_PENDING_INVALID", why);
+        let r: Self = serde_json::from_slice(bytes).map_err(|_| bad("not a strategy request"))?;
+        let p = &r.plan;
+        // Wahi niyam jo naye plan par lagte hain; aur jo file mein tha wahi
+        // dobara likha jaaye, warna kuch aisa tha jo dikhaya nahi jaata.
+        let rebuilt = TradePlan::new(
+            p.broker,
+            p.amount_minor,
+            p.max_loss_minor,
+            p.symbols.clone(),
+            p.expires_at,
+        );
+        if r.version != 1 || rebuilt.as_ref() != Ok(p) || r.encode() != bytes {
+            return Err(bad("the plan is not in its exact form"));
+        }
+        Ok(r)
+    }
+
+    pub fn human_text(&self) -> String {
+        let p = &self.plan;
+        let rupees = |m: u64| format!("Rs {}.{:02}", m / 100, m % 100);
+        format!(
+            "Maximum loss set in this plan: {}.\nMoney put in: {}.\nPAPER trading, no real money.\n\
+             Shares: {}. Broker: {}.\nEnds at unix time {}.\nJournal: {}\n\n{}\n",
+            rupees(p.max_loss_minor),
+            rupees(p.amount_minor),
+            p.symbols.join(", "),
+            p.broker.as_str(),
+            p.expires_at,
+            self.journal,
+            p.plain_text()
+        )
+    }
+
+    pub fn sign(&self, key: &human_approval::SigningKey) -> SignedApproval {
+        SignedApproval {
+            plan_id: self.plan.plan_id(),
+            key_id: key.key_id().to_string(),
+            signature: human_approval::hex(&key.sign(&self.message())),
+        }
+    }
+
+    fn verify(&self, signed: &SignedApproval) -> Result<(), String> {
+        let verifier =
+            human_approval::load_trusted_verifier().map_err(|_| "STRATEGY_NO_APPROVER")?;
+        let sig = human_approval::unhex(&signed.signature).ok_or("STRATEGY_BAD_SIGNATURE")?;
+        if signed.plan_id != self.plan.plan_id()
+            || !verifier.verify(&signed.key_id, &self.message(), &sig)
+        {
+            return Err("STRATEGY_BAD_SIGNATURE".into());
+        }
+        Ok(())
+    }
+
+    /// Root command jahan padhta hai wahan maang rakho; command batao.
+    fn ask(&self, user: &files::User) -> Result<String, String> {
+        let code = human_approval::short_code(&self.digest());
+        files::write(user, files::PENDING, Self::KIND, &code, &self.encode())
+            .map_err(human_approval::text)?;
+        Ok(format!("sudo -k nexus approve strategy {code}"))
+    }
+
+    fn answer(&self, user: &files::User) -> Option<SignedApproval> {
+        let code = human_approval::short_code(&self.digest());
+        let max = files::MAX_APPROVAL;
+        let bytes = files::read(user, files::SIGNED, Self::KIND, &code, max).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+}
+
 /// Approved plan + paper book + hash-chained trigger journal.
 /// Approval ek hi baar; bina approval ya expiry ke baad trigger
 /// execute nahi hota, lekin journal mein likha zaroor jaata hai.
@@ -783,7 +916,7 @@ impl StrategySession {
             seq += 1;
             prev = hash.to_string();
             valid_bytes += chunk.len();
-            session.replay(&record)?;
+            session.replay(&record, path)?;
         }
         if seq == 0 {
             return Err("STRATEGY_JOURNAL_CORRUPT".into());
@@ -808,7 +941,7 @@ impl StrategySession {
     /// nahi jaata (woh file ki pehchan hai, session ka op
     /// nahi); baaki har record in-memory audit mein wahi
     /// kind/detail ke saath wapas aata hai.
-    fn replay(&mut self, record: &serde_json::Value) -> Result<(), String> {
+    fn replay(&mut self, record: &serde_json::Value, path: &std::path::Path) -> Result<(), String> {
         let corrupt = || "STRATEGY_JOURNAL_CORRUPT".to_string();
         let kind = record["kind"].as_str().ok_or_else(corrupt)?;
         let detail = record["detail"].as_str().ok_or_else(corrupt)?.to_string();
@@ -851,7 +984,12 @@ impl StrategySession {
                 {
                     return Err(corrupt());
                 }
-                self.approved_plan_id = Some(detail.clone());
+                // Journal user ki file hai: koi bhi process usme
+                // "approved" likh sakta hai. Isliye bina sahi
+                // signature wala record approval nahi maana jaata.
+                if self.signature_holds(payload, path) {
+                    self.approved_plan_id = Some(detail.clone());
+                }
             }
             "mark" => {
                 let symbol = payload["symbol"].as_str().ok_or_else(corrupt)?;
@@ -947,7 +1085,46 @@ impl StrategySession {
         self.record(kind, detail)
     }
 
+    /// Sirf in-memory session ke liye: demo, gym aur recorded feed, jo
+    /// isi process mein fixture data par chalte aur mit jaate hain. User ke
+    /// journal par bare plan-id kabhi approval nahi hai — wahan sirf
+    /// insaan ka signature chalta hai (`approve_signed`).
     pub fn approve(&mut self, plan_id: &str, now: u64) -> Result<(), String> {
+        if self.file_journal.is_some() {
+            self.record("approve_rejected", "STRATEGY_HUMAN_ONLY".into())?;
+            return Err("STRATEGY_HUMAN_ONLY".into());
+        }
+        self.approve_with(plan_id, now, None)
+    }
+
+    fn signature_holds(&self, payload: &serde_json::Value, path: &std::path::Path) -> bool {
+        let Ok(signed) = serde_json::from_value::<SignedApproval>(payload["human"].clone()) else {
+            return false;
+        };
+        ApprovalRequest::new(path, self.plan.clone()).is_ok_and(|r| r.verify(&signed).is_ok())
+    }
+
+    /// Insaan ne root command se jo sign kiya, wahi journal approve karta hai.
+    pub fn approve_signed(&mut self, signed: &SignedApproval, now: u64) -> Result<(), String> {
+        let path = match &self.file_journal {
+            Some(j) => j.path.clone(),
+            None => return Err("STRATEGY_HUMAN_ONLY".into()),
+        };
+        if let Err(code) =
+            ApprovalRequest::new(&path, self.plan.clone()).and_then(|r| r.verify(signed))
+        {
+            self.record("approve_rejected", code.clone())?;
+            return Err(code);
+        }
+        self.approve_with(&self.plan.plan_id(), now, Some(signed))
+    }
+
+    fn approve_with(
+        &mut self,
+        plan_id: &str,
+        now: u64,
+        human: Option<&SignedApproval>,
+    ) -> Result<(), String> {
         if self.journal_broken() {
             return Err("STRATEGY_JOURNAL_IO".into());
         }
@@ -967,7 +1144,9 @@ impl StrategySession {
         self.record_payload(
             "approved",
             plan_id.to_string(),
-            serde_json::json!({ "planId": plan_id, "broker": self.plan.broker.as_str() }),
+            serde_json::json!({
+                "planId": plan_id, "broker": self.plan.broker.as_str(), "human": human,
+            }),
         )?;
         Ok(())
     }
@@ -1449,9 +1628,10 @@ pub fn open_existing_journal(path: &std::path::Path) -> Result<StrategySession, 
     StrategySession::open_journaled(plan, path)
 }
 
-/// Ek journal CLI step chalao. Approval hamesha explicit hai:
-/// `approve` step ko sahi `--plan-id` dena padta hai (setup/
-/// status output se padhkar); `queue` khud approval kabhi nahi
+/// Ek journal CLI step chalao. Approval hamesha insaan ki hai:
+/// `approve` step sahi `--plan-id` ke saath pehle maang likhta hai
+/// (STRATEGY_HUMAN_ONLY), aur `sudo -k nexus approve strategy <code>`
+/// ke baad dobara chalane par signature jaanchkar lagata hai; `queue` khud approval kabhi nahi
 /// deta — bina approval STRATEGY_NOT_APPROVED. Queue/settle ka
 /// signal fixture hai (label output mein saaf), asli feed nahi;
 /// samay asal ghadi hai taaki expiry fail-closed rahe.
@@ -1468,7 +1648,30 @@ pub fn run_strategy_journal_step(
         "status" => {}
         "approve" => {
             let plan_id = plan_id_arg.ok_or("STRATEGY_APPROVE_PLAN_ID_REQUIRED")?;
-            session.approve(plan_id, now)?;
+            if plan_id != session.plan().plan_id() {
+                session.record("approve_rejected", "STRATEGY_PLAN_HASH_MISMATCH".into())?;
+                return Err("STRATEGY_PLAN_HASH_MISMATCH".into());
+            }
+            if session.approved() {
+                session.record("approve_rejected", "STRATEGY_ALREADY_APPROVED".into())?;
+                return Err("STRATEGY_ALREADY_APPROVED".into());
+            }
+            // Plan-id koi bhi likh sakta hai. Approval sirf wo file hai jo
+            // insaan ne apne password ke saath root command se sign ki.
+            let request = ApprovalRequest::new(path, session.plan().clone())?;
+            let user = files::User::me().ok_or("STRATEGY_HUMAN_ONLY")?;
+            match request.answer(&user) {
+                Some(signed) => session.approve_signed(&signed, now)?,
+                None => {
+                    match request.ask(&user) {
+                        Ok(command) => {
+                            eprintln!("insaan ko apne terminal mein ye chalana hai: {command}")
+                        }
+                        Err(why) => eprintln!("maang likhi nahi gayi: {why}"),
+                    }
+                    return Err("STRATEGY_HUMAN_ONLY".into());
+                }
+            }
         }
         "queue" => {
             let signal = Signal {
@@ -1578,6 +1781,8 @@ pub fn run_strategy_journal(args: &[String]) -> std::process::ExitCode {
     }
 }
 
+/// DEMO, khud-approval: sirf isi process ki memory aur fixture data
+/// par. Koi journal nahi khulta, isliye user ke plan ko chhoo nahi sakta.
 /// CLI demo: Rs100 plan, plain text, ek approval, model trigger,
 /// deterministic decision, paper execution, latency naap.
 /// Asli paisa/account bilkul nahi.
@@ -1590,6 +1795,7 @@ pub fn run_strategy_demo() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
+    println!("DEMO: fixture data; ye approval demo khud deta hai, kisi asli plan par nahi lagti.");
     println!("{}", plan.plain_text());
     let mut session = match StrategySession::new(plan.clone()) {
         Ok(s) => s,
@@ -1665,6 +1871,14 @@ pub fn run_strategy_demo() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::human_approval::tests::{Fixture, TestPerson};
+
+    /// A person's yes to a journaled session, as the root command signs it.
+    fn human_yes(s: &mut StrategySession, now: u64) -> Result<(), String> {
+        let path = s.file_journal.as_ref().unwrap().path.clone();
+        let r = ApprovalRequest::new(&path, s.plan.clone()).unwrap();
+        s.approve_signed(&r.sign(&TestPerson::key()), now)
+    }
 
     fn plan() -> TradePlan {
         TradePlan::new(BrokerKind::Mock, 10_000, 1_000, vec!["DEMO".into()], 2_000).unwrap()
@@ -1788,7 +2002,7 @@ mod tests {
             TradePlan::new(BrokerKind::Dhan, 10_000, 1_000, vec!["DEMO".into()], 2_000).unwrap();
         {
             let mut s = StrategySession::open_journaled(dhan.clone(), &path).unwrap();
-            s.approve(&dhan.plan_id(), 1_001).unwrap();
+            human_yes(&mut s, 1_001).unwrap();
         }
         // Wahi sab, sirf broker alag — replay fail-closed.
         let upstox = TradePlan::new(
@@ -1808,7 +2022,7 @@ mod tests {
         // Wahi broker — approval replay se wapas, dusri approval nahi.
         let mut s = StrategySession::open_journaled(dhan.clone(), &path).unwrap();
         assert_eq!(
-            s.approve(&dhan.plan_id(), 1_001).unwrap_err(),
+            human_yes(&mut s, 1_001).unwrap_err(),
             "STRATEGY_ALREADY_APPROVED"
         );
         drop(s);
@@ -2265,7 +2479,7 @@ mod tests {
         let path = journal_path(&dir);
         {
             let mut s = StrategySession::open_journaled(plan(), &path).unwrap();
-            s.approve(&plan().plan_id(), 1_001).unwrap();
+            human_yes(&mut s, 1_001).unwrap();
             assert!(
                 s.trigger(trigger_json(), &signal(250), 1_002)
                     .unwrap()
@@ -2277,7 +2491,7 @@ mod tests {
             let mut s = StrategySession::open_journaled(plan(), &path).unwrap();
             assert_eq!(s.pending_count(), 1, "pending restart par bacha");
             assert_eq!(
-                s.approve(&plan().plan_id(), 1_001).unwrap_err(),
+                human_yes(&mut s, 1_001).unwrap_err(),
                 "STRATEGY_ALREADY_APPROVED",
                 "approval restart par bacha, dusri approval nahi"
             );
@@ -2312,7 +2526,7 @@ mod tests {
         );
         let path = journal_path(&dir);
         let mut s = StrategySession::open_journaled(plan(), &path).unwrap();
-        s.approve(&plan().plan_id(), 1_001).unwrap();
+        human_yes(&mut s, 1_001).unwrap();
         assert_eq!(
             StrategySession::open_journaled(plan(), &path)
                 .err()
@@ -2367,7 +2581,7 @@ mod tests {
         let path = journal_path(&dir);
         {
             let mut s = StrategySession::open_journaled(plan(), &path).unwrap();
-            s.approve(&plan().plan_id(), 1_001).unwrap();
+            human_yes(&mut s, 1_001).unwrap();
             assert!(
                 s.trigger(trigger_json(), &signal(250), 1_002)
                     .unwrap()
@@ -2394,7 +2608,7 @@ mod tests {
         let path2 = journal_path(&dir2);
         {
             let mut s = StrategySession::open_journaled(plan(), &path2).unwrap();
-            s.approve(&plan().plan_id(), 1_001).unwrap();
+            human_yes(&mut s, 1_001).unwrap();
         }
         use std::io::Write;
         std::fs::OpenOptions::new()
@@ -2420,7 +2634,7 @@ mod tests {
         let path = journal_path(&dir);
         {
             let mut s = StrategySession::open_journaled(plan(), &path).unwrap();
-            s.approve(&plan().plan_id(), 1_001).unwrap();
+            human_yes(&mut s, 1_001).unwrap();
             let bad = r#"{"workflow":"momentum","symbol":"DEMO","confidenceBps":8000,"signalObservedAt":1000,"qty":9}"#;
             assert!(s.trigger(bad, &signal(250), 1_002).is_err());
             assert!(
@@ -2483,7 +2697,7 @@ mod tests {
         let plan = setup_plan(now);
         {
             let mut s = StrategySession::open_journaled(plan.clone(), &path).unwrap();
-            s.approve(&plan.plan_id(), now).unwrap();
+            human_yes(&mut s, now).unwrap();
         }
         let status = run_strategy_journal_step(&path, "status", None, now).unwrap();
         assert_eq!(status["planId"], plan.plan_id());
@@ -2542,6 +2756,15 @@ mod tests {
             "STRATEGY_PLAN_HASH_MISMATCH"
         );
         assert!(run_strategy_journal_step(&path, "approve", None, now).is_err());
+        // Sahi plan-id bhi sirf maang likhta hai; insaan ke sign ke baad
+        // hi wahi step approval lagata hai.
+        let fx = Fixture::new();
+        assert_eq!(
+            run_strategy_journal_step(&path, "approve", Some(&plan.plan_id()), now).unwrap_err(),
+            "STRATEGY_HUMAN_ONLY"
+        );
+        let request = ApprovalRequest::new(&path, plan.clone()).unwrap();
+        fx.person_approves_strategy(&request.digest()).unwrap();
         let approved =
             run_strategy_journal_step(&path, "approve", Some(&plan.plan_id()), now).unwrap();
         assert_eq!(approved["approved"], true);
@@ -2571,7 +2794,7 @@ mod tests {
         let plan = setup_plan(now);
         {
             let mut s = StrategySession::open_journaled(plan.clone(), &path).unwrap();
-            s.approve(&plan.plan_id(), now).unwrap();
+            human_yes(&mut s, now).unwrap();
         }
         let raw = std::fs::read_to_string(&path).unwrap();
         let tampered = raw.replacen("\"amountMinor\":1000000", "\"amountMinor\":9000000", 1);
@@ -2585,5 +2808,77 @@ mod tests {
             run_strategy_journal_step(&path, "kill", None, now).unwrap_err(),
             "STRATEGY_JOURNAL_CORRUPT"
         );
+    }
+
+    #[test]
+    fn journal_cli_bare_plan_id_is_human_only() {
+        let now = 1_800_000_000u64;
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(&dir);
+        let plan = setup_plan(now);
+        drop(StrategySession::open_journaled(plan.clone(), &path).unwrap());
+        assert_eq!(
+            run_strategy_journal_step(&path, "approve", Some(&plan.plan_id()), now).unwrap_err(),
+            "STRATEGY_HUMAN_ONLY"
+        );
+        let status = run_strategy_journal_step(&path, "status", None, now).unwrap();
+        assert_eq!(status["approved"], false);
+        // The library call is no way around it either.
+        let mut s = open_existing_journal(&path).unwrap();
+        assert_eq!(
+            s.approve(&plan.plan_id(), now).unwrap_err(),
+            "STRATEGY_HUMAN_ONLY"
+        );
+    }
+
+    #[test]
+    fn forged_approval_records_and_foreign_signatures_do_not_approve() {
+        let now = 1_800_000_000u64;
+        let _fx = Fixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = journal_path(&dir);
+        let plan = setup_plan(now);
+        let mut s = StrategySession::open_journaled(plan.clone(), &path).unwrap();
+        let request = ApprovalRequest::new(&path, plan.clone()).unwrap();
+
+        // A key that an agent made itself.
+        let agent = human_approval::SigningKey::throwaway();
+        let err = s.approve_signed(&request.sign(&agent), now).unwrap_err();
+        assert_eq!(err, "STRATEGY_BAD_SIGNATURE");
+        // The person's yes to the same plan in another journal.
+        let elsewhere = dir.path().join("other.strategy.paper.journal");
+        drop(StrategySession::open_journaled(plan.clone(), &elsewhere).unwrap());
+        let other = ApprovalRequest::new(&elsewhere, plan.clone()).unwrap();
+        let err = s
+            .approve_signed(&other.sign(&TestPerson::key()), now)
+            .unwrap_err();
+        assert_eq!(err, "STRATEGY_BAD_SIGNATURE");
+
+        // A process of this user can write a well-formed "approved" record.
+        for human in [
+            serde_json::Value::Null,
+            serde_json::json!(request.sign(&agent)),
+        ] {
+            s.record_payload(
+                "approved",
+                plan.plan_id(),
+                serde_json::json!({"planId": plan.plan_id(), "broker": "mock", "human": human}),
+            )
+            .unwrap();
+        }
+        drop(s);
+        let status = run_strategy_journal_step(&path, "status", None, now).unwrap();
+        assert_eq!(status["approved"], false);
+        for step in ["queue", "settle"] {
+            assert_eq!(
+                run_strategy_journal_step(&path, step, None, now).unwrap_err(),
+                "STRATEGY_NOT_APPROVED"
+            );
+        }
+        // The real yes still works, and holds after a restart.
+        let mut s = open_existing_journal(&path).unwrap();
+        human_yes(&mut s, now).unwrap();
+        drop(s);
+        assert!(open_existing_journal(&path).unwrap().approved());
     }
 }

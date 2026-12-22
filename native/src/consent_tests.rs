@@ -708,12 +708,7 @@ fn engine_ops_preview_approve_send_once() {
         .iter()
         .any(|f| f["name"] == "qty" && f["value"] == "3"));
 
-    let ap = engine.execute(&json!({
-        "id": 2, "op": "consent_approve", "digest": digest,
-        "label": "Order 3 x A1", "ttlMs": 60000
-    }));
-    assert_eq!(ap["ok"], true, "{ap}");
-    let token = ap["result"]["token"].as_str().unwrap().to_string();
+    let token = test_approve(&digest, "Order 3 x A1", 60_000).token;
 
     let bad = engine.execute(&json!({
         "id": 3, "op": "consent_send", "token": token,
@@ -740,4 +735,23 @@ fn engine_ops_preview_approve_send_once() {
 
     let missing = engine.execute(&json!({"id": 6, "op": "consent_preview"}));
     assert_eq!(missing["ok"], false);
+}
+
+// ---------- human-only approval ----------
+
+#[test]
+fn jsonl_consent_approve_is_human_only_and_issues_nothing() {
+    let mut engine = crate::engine::Engine::new();
+    let request = json!({"method": "POST", "url": "http://127.0.0.1:9/human-only",
+        "headers": {"Content-Type": "application/x-www-form-urlencoded"}, "body": "amount=7"});
+    let p = engine.execute(&json!({"id": 1, "op": "consent_preview", "request": request}));
+    let digest = p["result"]["digest"].clone();
+    for raw in [json!(false), json!(true)] {
+        let r = engine.execute(&json!({"id": 2, "op": "consent_approve", "digest": digest,
+            "label": "x", "ttlMs": 60000, "rawDigest": raw}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(r["error"]["code"], "CONSENT_HUMAN_ONLY", "{r}");
+        assert!(!r.to_string().contains("cst"), "a token leaked: {r}");
+        assert!(r.get("result").is_none_or(Value::is_null), "{r}");
+    }
 }

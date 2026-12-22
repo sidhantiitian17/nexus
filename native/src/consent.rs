@@ -27,11 +27,12 @@
 //!   for display, never shown raw.
 //! - Hold policy ([`is_held`]): every non-safe method is held; GET,
 //!   HEAD and OPTIONS are held only while an arm window is active.
-//! - [`ConsentAuthority`]: a per-process random HMAC key. A digest
-//!   must have been previewed before it can be approved; an opaque
-//!   digest is approvable only in explicit [`ApprovalMode::RawDigest`]
-//!   mode. Tokens bind digest + expiry + mode + random nonce + label.
-//!   [`ConsentAuthority::verify_and_consume`] refuses a bad MAC
+//! - [`ConsentAuthority`]: checks approvals and cannot make one. A person
+//!   signs the exact digest with a root-owned key (`human_approval`). A
+//!   digest must have been previewed before it can be asked for; an opaque
+//!   one is approvable only in explicit [`ApprovalMode::RawDigest`] mode.
+//!   Tokens bind process + digest + expiry + mode + random nonce + label.
+//!   [`ConsentAuthority::verify_and_consume`] refuses a bad signature
 //!   (`CONSENT_TOKEN_INVALID`), another request
 //!   (`CONSENT_DIGEST_MISMATCH`), expiry (`CONSENT_EXPIRED`), an opaque
 //!   request under a field-summary token (`CONSENT_OPAQUE_REQUIRES_RAW`)
@@ -47,8 +48,8 @@
 //!
 //! Why not `outbox.rs`: `OutboxDb` enqueues inside a `MandateDb` commit
 //! with a signed mandate and a persistent SQLite file, built for
-//! cross-restart recovery. Consent tokens here are MAC'd with a
-//! per-process key, so no token survives a restart; an in-memory
+//! cross-restart recovery. Consent tokens here name the process that
+//! asked, so no token survives a restart; an in-memory
 //! consumed-key ledger is therefore complete for at-most-once release.
 //! Receiver-side dedupe via the idempotency key covers the lost-response
 //! case. A durable deployment (or `paybridge`, which already has a
@@ -75,11 +76,16 @@
 //!   approved origin. Requests whose body CDP cannot surface
 //!   (`hasPostData` without data) are opaque.
 
-use ring::hmac;
+use crate::human_approval::{
+    self,
+    consent_request::{self, ConsentApprovalFile, ConsentRequest},
+    files,
+};
+use crate::tradecore::grant::ApprovalVerifier as _;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
@@ -108,10 +114,10 @@ pub const MAX_TTL_MS: u64 = 15 * 60 * 1000;
 /// Longest arm window (spec v2: max 10 s).
 pub const MAX_ARM_MS: u64 = 10_000;
 const MAX_BODY: usize = 1 << 20;
-const MAX_LABEL: usize = 200;
+/// How long a person's yes to one held request lasts.
+const ASK_TTL_MS: u64 = 5 * 60 * 1000;
 const MAX_PREVIEWED: usize = 4096;
 const MAX_RESPONSE: usize = 64 * 1024;
-const TOKEN_PREFIX: &str = "cst1";
 
 type CErr = &'static str;
 
@@ -520,7 +526,7 @@ pub enum ApprovalMode {
 }
 
 impl ApprovalMode {
-    fn tag(self) -> &'static str {
+    pub fn tag(self) -> &'static str {
         match self {
             ApprovalMode::Fields => "f",
             ApprovalMode::RawDigest => "r",
@@ -528,10 +534,10 @@ impl ApprovalMode {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct Approval {
     pub token: String,
-    pub expires_at_ms: u64,
     pub idempotency_key: String,
 }
 
@@ -554,15 +560,28 @@ fn idempotency_key(digest: &str, nonce_hex: &str) -> String {
     sha256_hex(format!("nexus-consent-idem/v1|{digest}|{nonce_hex}").as_bytes())
 }
 
+/// Method and address: facts from the request itself, not an agent's words.
+fn ask_label(req: &CanonicalRequest) -> String {
+    let place = req.url.split(['?', '#']).next().unwrap_or("");
+    let label: String = format!("{} {place}", req.method);
+    label.chars().take(200).collect::<String>().trim().into()
+}
+
 pub struct ConsentAuthority {
-    key: hmac::Key,
-    rng: SystemRandom,
+    /// Random name of this process. A signed approval carries it, so it can
+    /// not outlive the `consumed` list below.
+    session: [u8; 32],
     /// digest -> opaque flag, for digests a human has been shown.
     previewed: HashMap<String, bool>,
     previewed_order: VecDeque<String>,
+    /// Digests whose request file is already on disk.
+    asked: HashSet<String>,
     /// idempotency key -> token expiry (pruned once expired).
     consumed: HashMap<String, u64>,
     armed_until_ms: u64,
+    /// Stands in for the person in tests of what happens after the yes.
+    #[cfg(test)]
+    test_signer: Option<human_approval::SigningKey>,
 }
 
 impl Default for ConsentAuthority {
@@ -573,15 +592,17 @@ impl Default for ConsentAuthority {
 
 impl ConsentAuthority {
     pub fn new() -> Self {
-        let rng = SystemRandom::new();
-        let key = hmac::Key::generate(hmac::HMAC_SHA256, &rng).expect("system rng");
+        let mut session = [0u8; 32];
+        SystemRandom::new().fill(&mut session).expect("system rng");
         ConsentAuthority {
-            key,
-            rng,
+            session,
             previewed: HashMap::new(),
             previewed_order: VecDeque::new(),
+            asked: HashSet::new(),
             consumed: HashMap::new(),
             armed_until_ms: 0,
+            #[cfg(test)]
+            test_signer: None,
         }
     }
 
@@ -610,6 +631,7 @@ impl ConsentAuthority {
             while self.previewed_order.len() > MAX_PREVIEWED {
                 if let Some(old) = self.previewed_order.pop_front() {
                     self.previewed.remove(&old);
+                    self.asked.remove(&old);
                 }
             }
         }
@@ -620,19 +642,19 @@ impl ConsentAuthority {
         }
     }
 
-    pub fn issue_approval(
-        &mut self,
+    /// Checks what a person may be asked to approve. This makes no approval:
+    /// only the root command of `human_approval` can sign one.
+    fn askable(
+        &self,
         digest: &str,
         label: &str,
         ttl_ms: u64,
         mode: ApprovalMode,
-        now: u64,
-    ) -> Result<Approval, CErr> {
+    ) -> Result<(), CErr> {
         if !is_digest_hex(digest) {
             return Err("CONSENT_BAD_DIGEST");
         }
-        let label = label.trim();
-        if label.is_empty() || label.chars().count() > MAX_LABEL {
+        if !consent_request::label_ok(label) {
             return Err("CONSENT_BAD_LABEL");
         }
         if ttl_ms == 0 || ttl_ms > MAX_TTL_MS {
@@ -642,34 +664,68 @@ impl ConsentAuthority {
         if opaque && mode != ApprovalMode::RawDigest {
             return Err("CONSENT_OPAQUE_REQUIRES_RAW");
         }
+        Ok(())
+    }
+
+    /// Test stand-in for the person: same checks and same token as the real
+    /// way, signed with a key that exists only in this test.
+    #[cfg(test)]
+    pub fn issue_approval(
+        &mut self,
+        digest: &str,
+        label: &str,
+        ttl_ms: u64,
+        mode: ApprovalMode,
+        now: u64,
+    ) -> Result<Approval, CErr> {
+        self.askable(digest, label, ttl_ms, mode)?;
+        let key = self
+            .test_signer
+            .get_or_insert_with(human_approval::SigningKey::throwaway);
         let mut nonce = [0u8; 16];
-        self.rng.fill(&mut nonce).map_err(|_| "CONSENT_INTERNAL")?;
-        let nonce_hex = hex(&nonce);
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| "CONSENT_INTERNAL")?;
         let expires_at_ms = now + ttl_ms;
-        let body = format!(
-            "{TOKEN_PREFIX}.{digest}.{expires_at_ms}.{}.{nonce_hex}.{}",
-            mode.tag(),
-            hex(label.as_bytes())
-        );
-        let mac = hmac::sign(&self.key, body.as_bytes());
         Ok(Approval {
-            token: format!("{body}.{}", hex(mac.as_ref())),
-            expires_at_ms,
-            idempotency_key: idempotency_key(digest, &nonce_hex),
+            token: consent_request::sign_token(
+                key,
+                &self.session,
+                digest,
+                label,
+                mode,
+                expires_at_ms,
+                &nonce,
+            ),
+            idempotency_key: idempotency_key(digest, &hex(&nonce)),
         })
+    }
+
+    fn signature_ok(&self, key_id: &str, message: &[u8], sig: &[u8]) -> Result<bool, CErr> {
+        #[cfg(test)]
+        if let Some(k) = &self.test_signer {
+            return Ok(k.verifier().verify(key_id, message, sig));
+        }
+        let verifier =
+            human_approval::load_trusted_verifier().map_err(|_| "CONSENT_NO_APPROVER")?;
+        Ok(verifier.verify(key_id, message, sig))
     }
 
     /// Checks a token against a request without consuming it.
     pub fn verify(&self, token: &str, req: &CanonicalRequest, now: u64) -> Result<Verified, CErr> {
         const BAD: CErr = "CONSENT_TOKEN_INVALID";
-        let (body, mac_hex) = token.rsplit_once('.').ok_or(BAD)?;
-        let mac = unhex(mac_hex).ok_or(BAD)?;
-        hmac::verify(&self.key, body.as_bytes(), &mac).map_err(|_| BAD)?;
-        let parts: Vec<&str> = body.split('.').collect();
-        let [prefix, digest, exp, mode, nonce_hex, label_hex] = parts[..] else {
+        let parts: Vec<&str> = token.split('.').collect();
+        let [prefix, digest, exp, mode, nonce_hex, label_hex, key_id, sig] = parts[..] else {
             return Err(BAD);
         };
-        if prefix != TOKEN_PREFIX || !is_digest_hex(digest) {
+        if prefix != consent_request::TOKEN_PREFIX || !is_digest_hex(digest) {
+            return Err(BAD);
+        }
+        // The signature covers the text before the key id, not a re-reading
+        // of it: another spelling would count as another, unused approval.
+        let body = &token[..token.len() - key_id.len() - sig.len() - 2];
+        let sig = human_approval::unhex(sig).ok_or(BAD)?;
+        if !self.signature_ok(key_id, &consent_request::message(&self.session, body), &sig)? {
             return Err(BAD);
         }
         let expires_at_ms: u64 = exp.parse().map_err(|_| BAD)?;
@@ -698,6 +754,63 @@ impl ConsentAuthority {
             expires_at_ms,
             idempotency_key: key,
         })
+    }
+
+    /// Puts a previewed request where the person's root command reads it, and
+    /// says how to approve it. Once that has happened, the answer also holds
+    /// the signed token. Nothing in here can approve anything.
+    pub fn ask_human(&mut self, req: &CanonicalRequest, now: u64) -> Value {
+        let digest = req.digest();
+        let ask = ConsentRequest {
+            session: self.session,
+            label: ask_label(req),
+            ttl_ms: ASK_TTL_MS,
+            request: req.clone(),
+        };
+        let Some(code) = ask.code() else {
+            return Value::Null;
+        };
+        if let Err(e) = self.askable(&digest, &ask.label, ask.ttl_ms, ask.mode()) {
+            return json!({ "error": e });
+        }
+        let Some(user) = files::User::me() else {
+            return json!({ "error": "HUMAN_USER_UNKNOWN" });
+        };
+        const KIND: &str = consent_request::KIND;
+        if !self.asked.contains(&digest) {
+            let saved = ask
+                .encode()
+                .and_then(|b| files::write(&user, files::PENDING, KIND, &code, &b));
+            if let Err(r) = saved {
+                return json!({ "error": r.code });
+            }
+            self.asked.insert(digest);
+        }
+        let token = files::read(&user, files::SIGNED, KIND, &code, files::MAX_APPROVAL)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ConsentApprovalFile>(&b).ok())
+            .map(|f| f.token)
+            .filter(|t| self.verify(t, req, now).is_ok());
+        json!({
+            "code": code,
+            "humanCommand": format!("sudo -k nexus approve consent {code}"),
+            "approved": token.is_some(),
+            "token": token,
+        })
+    }
+
+    /// The request is gone or sent: its files are of no more use, and they
+    /// may hold private values.
+    pub fn done_with(&mut self, digest: &str) {
+        if self.asked.remove(digest) {
+            if let (Some(user), Some(d)) = (files::User::me(), human_approval::unhex32(digest)) {
+                files::forget(
+                    &user,
+                    consent_request::KIND,
+                    &human_approval::short_code(&d),
+                );
+            }
+        }
     }
 
     /// Verifies and marks the approval used. Single use.
@@ -890,7 +1003,12 @@ fn op_err(code: &'static str) -> OpErr {
         "CONSENT_EXPIRED" => "Approval expired",
         "CONSENT_TOKEN_INVALID" => "Approval token is not valid",
         "CONSENT_OPAQUE_REQUIRES_RAW" => "Opaque request needs raw-digest approval",
-        "CONSENT_NOT_PREVIEWED" => "Digest was not previewed",
+        "CONSENT_HUMAN_ONLY" => {
+            "Only a person can approve, with the command that consent_preview or consent_held gives"
+        }
+        "CONSENT_NO_APPROVER" => {
+            "No trusted approver key; a person must run: sudo -k nexus approve init"
+        }
         "CONSENT_TARGET_NOT_LOOPBACK" => "Send target must be http loopback",
         "CONSENT_SEND_UNREACHABLE" => "Receiver unreachable; nothing was sent",
         "CONSENT_SEND_OUTCOME_UNKNOWN" => "Send outcome unknown; not retried",
@@ -986,7 +1104,7 @@ fn fields_json(d: &Decoded) -> Value {
     )
 }
 
-/// Engine dispatch for `consent_preview`, `consent_approve`,
+/// Engine dispatch for `consent_preview`, `consent_approve` (refused),
 /// `consent_send` and `consent_arm`.
 pub fn handle_op(op: &str, obj: &Map<String, Value>, timeout_ms: u64) -> Result<Value, OpErr> {
     let now = now_ms();
@@ -1004,6 +1122,7 @@ pub fn handle_op(op: &str, obj: &Map<String, Value>, timeout_ms: u64) -> Result<
                 "opaqueReason": p.decoded.opaque_reason,
                 "approvable": if p.decoded.opaque { "raw_digest_only" } else { "fields" },
                 "fields": fields_json(&p.decoded),
+                "approval": auth.ask_human(&req, now),
                 "droppedHeaders": dropped,
                 "canonical": {
                     "method": req.method,
@@ -1013,26 +1132,9 @@ pub fn handle_op(op: &str, obj: &Map<String, Value>, timeout_ms: u64) -> Result<
                 },
             }))
         }
-        "consent_approve" => {
-            let digest = req_str(obj, "digest")?;
-            let label = req_str(obj, "label")?;
-            let ttl = req_u64(obj, "ttlMs")?;
-            let raw = obj.get("rawDigest").and_then(Value::as_bool) == Some(true);
-            let mode = if raw {
-                ApprovalMode::RawDigest
-            } else {
-                ApprovalMode::Fields
-            };
-            let ap = lock()?
-                .issue_approval(digest, label, ttl, mode, now)
-                .map_err(op_err)?;
-            Ok(json!({
-                "token": ap.token,
-                "expiresAtMs": ap.expires_at_ms,
-                "idempotencyKey": ap.idempotency_key,
-                "mode": if raw { "raw_digest" } else { "fields" },
-            }))
-        }
+        // Kept as an op only so that callers get a clear answer. No face of
+        // the engine can approve: see `human_approval`.
+        "consent_approve" => Err(op_err("CONSENT_HUMAN_ONLY")),
         "consent_send" => {
             let token = req_str(obj, "token")?.to_string();
             let (req, _) = request_from_json(obj.get("request"))?;
@@ -1047,6 +1149,7 @@ pub fn handle_op(op: &str, obj: &Map<String, Value>, timeout_ms: u64) -> Result<
                 }
             })
             .map_err(op_err)?;
+            lock()?.done_with(&out.digest);
             Ok(json!({
                 "sent": true,
                 "status": out.status,
@@ -1070,3 +1173,11 @@ pub fn handle_op(op: &str, obj: &Map<String, Value>, timeout_ms: u64) -> Result<
 #[cfg(test)]
 #[path = "consent_tests.rs"]
 mod tests;
+
+/// A person's yes for the engine tests, through the shared authority.
+#[cfg(test)]
+pub fn test_approve(digest: &str, label: &str, ttl_ms: u64) -> Approval {
+    with_authority(|a| a.issue_approval(digest, label, ttl_ms, ApprovalMode::Fields, now_ms()))
+        .unwrap()
+        .unwrap()
+}

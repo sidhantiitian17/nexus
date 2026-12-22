@@ -107,6 +107,7 @@ enum Mode {
     Loop,
     Defence,
     Decision,
+    Approve,
     Help,
     Version,
 }
@@ -149,6 +150,7 @@ struct CliOpts {
     loop_args: Vec<String>,
     defence_args: Vec<String>,
     decision_args: Vec<String>,
+    approve_args: Vec<String>,
     bundle_id: Option<String>,
     bundle_origin: Option<String>,
     help_topic: Option<String>,
@@ -345,6 +347,10 @@ Usage:
   nexus bundle spend --id <id> --site <host> --amount-minor <n> --currency <INR> --spend-id <id>
   nexus template demo [--out-dir <dir>]   Template PPT recreation: same design, naya problem, color variation
   nexus template parse <file.pptx>        Asli template parse: geometry/colors/fonts + unsupported list
+  sudo -k nexus approve init              Make the approver key (once per machine; root and your password)
+  sudo -k nexus approve run <plan.json>   Approve a whole bounded run before it starts
+  sudo -k nexus approve consent|strategy <code>   Approve one held request, or one strategy journal
+  sudo -k nexus trade approve <code>      Approve a trading run
   nexus trade demo              Deterministic trade core, local fixture (koi asli broker/paisa nahi)
   nexus trade paper demo|open|submit|reconcile|status|kill   Paper trading: nakli paisa, journaled, asli venue tak raasta hi nahi
   nexus trade strategy demo|journal <path> status|approve --plan-id <id>|queue|settle|kill   Deterministic strategy: ek explicit approval, model sirf workflow trigger, paper execution, journaled session restart-proof
@@ -544,6 +550,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut loop_args: Vec<String> = Vec::new();
     let mut defence_args: Vec<String> = Vec::new();
     let mut decision_args: Vec<String> = Vec::new();
+    let mut approve_args: Vec<String> = Vec::new();
     let mut bundle_id: Option<String> = None;
     let mut bundle_origin: Option<String> = None;
     let mut worker_grant: Option<String> = None;
@@ -618,6 +625,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "secret" if mode.is_none() => {
                 mode = Some(Mode::Secret);
                 secret_args = args[i + 1..].to_vec();
+                break;
+            }
+            "approve" if mode.is_none() => {
+                mode = Some(Mode::Approve);
+                approve_args = args[i + 1..].to_vec();
                 break;
             }
             "trade" if mode.is_none() => {
@@ -1171,6 +1183,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         loop_args,
         defence_args,
         decision_args,
+        approve_args,
         bundle_id,
         bundle_origin,
         worker_grant,
@@ -3880,6 +3893,7 @@ fn validate_trade_args(args: &[String]) -> Result<(), String> {
     let first = args.first().map(String::as_str);
     let second = args.get(1).map(String::as_str);
     match (first, second) {
+        (Some("approve"), _) => validate_strict_args(&args[1..], &[], 1),
         (Some("paper"), Some("demo")) => validate_strict_args(&args[2..], &[], 0),
         (Some("paper"), Some("open" | "status" | "kill")) => {
             require_exact(&args[2..], &[], &[], 2, &[])
@@ -3986,6 +4000,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
         Mode::Loop => Some(("loop", &opts.loop_args)),
         Mode::Defence => Some(("defence", &opts.defence_args)),
         Mode::Decision => Some(("decision", &opts.decision_args)),
+        Mode::Approve => Some(("approve", &opts.approve_args)),
         _ => None,
     }
 }
@@ -5583,6 +5598,11 @@ fn main() -> ExitCode {
         Mode::Trade => {
             if opts.trade_args.first().map(String::as_str) == Some("setup") {
                 trade_setup::run_setup_mode(&opts.trade_args[1..])
+            } else if opts.trade_args.first().map(String::as_str) == Some("approve") {
+                human_approval::command::run_trade_approve(
+                    &opts.trade_args[1..],
+                    human_approval::plan_json::decode,
+                )
             } else if opts.trade_args.first().map(String::as_str) == Some("gym") {
                 gym::run_gym_mode(&opts.trade_args[1..])
             } else if opts.trade_args.first().map(String::as_str) == Some("feed") {
@@ -5614,6 +5634,7 @@ fn main() -> ExitCode {
         Mode::Loop => frontier::run_loop_mode(&opts.loop_args),
         Mode::Defence => defence::run_defence_mode(&opts.defence_args),
         Mode::Decision => decision::run_decision_mode(&opts.decision_args),
+        Mode::Approve => human_approval::command::run_approve_mode(&opts.approve_args),
         Mode::Replay | Mode::Jsonl | Mode::Interactive => {
             let term_flag = Arc::new(AtomicBool::new(false));
             let _ = flag::register(SIGINT, Arc::clone(&term_flag));

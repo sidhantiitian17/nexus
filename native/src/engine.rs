@@ -3153,7 +3153,8 @@ impl Engine {
             "pay_reconcile" => self.op_pay_reconcile(obj, timeout_ms),
             // BET1-CONSENT-01: wire-bound consent (consent.rs).
             // BET1-CONSENT-02: browser consent hold (consent_hold.rs).
-            "consent_hold" | "consent_held" | "consent_release" | "consent_deny" => {
+            "consent_hold" | "consent_held" | "consent_release" | "consent_deny"
+            | "consent_run" => {
                 let start = Instant::now();
                 self.ensure_ready(timeout_ms)?;
                 let chrome = self.chrome.as_mut().ok_or_else(|| {
@@ -8848,6 +8849,7 @@ fn is_supported_op(op: &str) -> bool {
             | "consent_held"
             | "consent_release"
             | "consent_deny"
+            | "consent_run"
             | "reset"
             | "latency"
             | "exit"
