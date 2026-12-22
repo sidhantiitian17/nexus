@@ -984,11 +984,14 @@ pub fn min_capital_for(
     Ok(capital)
 }
 
-/// NOT RUN: Kani is not installed here, so these are written, not proven.
+/// Results and how to run them: docs/KANI.md, KANI-03. They cover the function
+/// `buy_allowed` alone, not the code that works out the amounts given to it.
 #[cfg(kani)]
 mod proofs {
     use super::buy_allowed;
 
+    /// Too wide to finish here, see KANI-03.
+    ///
     /// If a buy is allowed, spending anything up to what was promised leaves at
     /// least the floor, and no input can overflow or panic.
     #[kani::proof]
@@ -1003,6 +1006,18 @@ mod proofs {
         }
     }
 
+    /// The same for every amount that fits in 64 bits, far more paise than
+    /// there are.
+    #[kani::proof]
+    fn allowed_buy_keeps_the_floor_64_bit() {
+        let v: [i64; 8] = kani::any();
+        let [cash, floor, open, this, exits, a, b, c] = v.map(i128::from);
+        if buy_allowed(cash, floor, open, this, exits) {
+            kani::assume(0 <= a && a <= open && 0 <= b && b <= this && 0 <= c && c <= exits);
+            assert!(cash - a - b - c >= floor);
+        }
+    }
+
     /// The rule is exact as well as safe: what fits is allowed.
     #[kani::proof]
     fn refuses_only_what_does_not_fit() {
@@ -1011,5 +1026,20 @@ mod proofs {
         kani::assume(open >= 0 && this >= 0 && exits >= 0);
         let fits = cash - open - this - exits >= floor;
         assert_eq!(buy_allowed(cash, floor, open, this, exits), fits);
+    }
+
+    /// Control: the same claim about a rule that forgets the cost of getting
+    /// out. Kani must find the case that breaks the floor, or the proofs above
+    /// would prove nothing.
+    #[kani::proof]
+    #[kani::should_panic]
+    fn a_rule_without_exit_costs_breaks_the_floor() {
+        let (cash, floor): (i128, i128) = (kani::any(), kani::any());
+        let (open, this, exits): (i128, i128, i128) = (kani::any(), kani::any(), kani::any());
+        kani::assume(exits >= 0 && cash >= 0 && floor >= 0);
+        if buy_allowed(cash, floor, open, this, 0) {
+            let left = cash - open - this;
+            assert!(left.checked_sub(exits).is_some_and(|l| l >= floor));
+        }
     }
 }

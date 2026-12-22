@@ -144,3 +144,27 @@ verification ~53 s), native 454 passed + 2 ignored, supervisor
 6/6, clippy clean, bundle unit tests 11/11. A normal hosted
 Docker pass still does not verify Kani proofs — that needs an
 explicit Kani job or stays local evidence with these controls.
+
+## KANI-03: the maximum-loss floor (2026-12-22)
+
+`native/src/tradecore/floor.rs`, kani-verifier 0.68.0, 4 CPUs, 15 GiB:
+
+```sh
+cd native && cargo kani --bin nexus --harness tradecore::floor::proofs
+```
+
+| Harness | Claim | Result |
+|---|---|---|
+| `allowed_buy_keeps_the_floor_64_bit` | if `buy_allowed` says yes, spending anything up to the promised amounts leaves at least the floor, for all amounts of 64 bits | proven, 53 s |
+| `refuses_only_what_does_not_fit` | it says no only to what does not fit, for all amounts of 64 bits | proven, 1.4 s |
+| `a_rule_without_exit_costs_breaks_the_floor` | control: with the exit costs left out, Kani must find a broken floor | found, 0.2 s |
+| `allowed_buy_keeps_the_floor` | the first claim at full 128 bits | **not proven**: stopped after 13 minutes with cadical and with kissat, no answer either way |
+
+Second control: with the line that subtracts the exit costs removed from
+`buy_allowed` itself, `allowed_buy_keeps_the_floor_64_bit` failed in 1 s on its
+assertion. The line was put back.
+
+This covers `buy_allowed` and nothing else. It does not cover the code that works
+out cash, charges and exit costs and passes them in, the order of events, or a
+charge that the table does not know. Those have ordinary tests. The hosted gate
+does not run Kani.
