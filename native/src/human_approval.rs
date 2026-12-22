@@ -13,7 +13,6 @@
 //! - `runs`: opens an approved run and keeps its audit file
 //!
 //! docs/HUMAN-APPROVAL.md says what this does not protect against.
-#![allow(dead_code)]
 
 use crate::tradecore::{
     grant::{self, ApprovalVerifier},
