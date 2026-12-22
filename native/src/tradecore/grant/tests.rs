@@ -9,7 +9,7 @@ const HOST: &str = "https://paper.example.test";
 /// to build. The caller supplies SHA-256.
 fn toy_hash(b: &[u8]) -> Digest {
     let mut out = [0u8; 32];
-    for (lane, chunk) in (1u64..).zip(out.chunks_exact_mut(8)) {
+    for (lane, chunk) in (1u64..).zip(out.as_chunks_mut::<8>().0) {
         let mut h = 0xcbf2_9ce4_8422_2325u64 ^ lane.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         for x in b {
             h = (h ^ u64::from(*x)).wrapping_mul(0x0100_0000_01b3);

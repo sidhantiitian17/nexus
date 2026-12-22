@@ -4,6 +4,8 @@
 //! JSON, files, hashing and networking live in the callers.
 //! Paper trading only: nothing here can reach a venue.
 
+#![allow(dead_code)]
+
 pub mod alloc;
 pub mod calc;
 pub mod exec;

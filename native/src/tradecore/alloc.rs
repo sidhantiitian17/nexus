@@ -248,7 +248,10 @@ fn candidate_fault(c: &Candidate, inst: &Instrument) -> Option<&'static str> {
         Some("target must be above the limit")
     } else if target > inst.upper_circuit_paise {
         Some("target is above the upper circuit")
-    } else if c.limit_paise % tick != 0 || c.stop_paise % tick != 0 || target % tick != 0 {
+    } else if !c.limit_paise.is_multiple_of(tick)
+        || !c.stop_paise.is_multiple_of(tick)
+        || target % tick != 0
+    {
         Some("price is off the grid")
     } else if u128::from(c.confidence_bps) > BPS {
         Some("confidence is above 10000 bps")
@@ -1031,9 +1034,13 @@ mod tests {
         (i.tick_paise, i.lower_circuit_paise, i.upper_circuit_paise) = (5, 900, 1_100);
         let c = cand("AA", "x", 10, 1_000, 950);
         assert_eq!(
-            plan(run(&[c.clone()], &[i.clone()], &open_policy(1_000_000)))
-                .legs
-                .len(),
+            plan(run(
+                std::slice::from_ref(&c),
+                std::slice::from_ref(&i),
+                &open_policy(1_000_000)
+            ))
+            .legs
+            .len(),
             1
         );
         for bad in [
@@ -1124,12 +1131,16 @@ mod tests {
             },
         ] {
             assert_eq!(
-                codes(&run(&[c.clone()], &[broken], &open_policy(9_999))),
+                codes(&run(
+                    std::slice::from_ref(&c),
+                    &[broken],
+                    &open_policy(9_999)
+                )),
                 ["BAD_CANDIDATE"]
             );
         }
         assert_eq!(
-            codes(&run(&[c.clone()], &[], &open_policy(9_999))),
+            codes(&run(std::slice::from_ref(&c), &[], &open_policy(9_999))),
             ["NO_INSTRUMENT"]
         );
 
@@ -1189,7 +1200,14 @@ mod tests {
         };
         for fee in [0, 1, u64::MAX] {
             for q in [&p, &open_policy(MAX_DEPLOYABLE)] {
-                allocate(&[c.clone()], &[], &[i.clone()], q, &|_, _| Ok(fee)).unwrap();
+                allocate(
+                    std::slice::from_ref(&c),
+                    &[],
+                    std::slice::from_ref(&i),
+                    q,
+                    &|_, _| Ok(fee),
+                )
+                .unwrap();
             }
         }
         c.target_paise = Some(u64::MAX);

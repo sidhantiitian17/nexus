@@ -12,6 +12,8 @@ tempfile = "3"
 url = "2"
 ring = "0.17.14"
 rusqlite = { version = "0.32", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [lints.rust]
 # Kani proofs live behind cfg(kani); declare it so normal builds stay warning-free.

@@ -22,6 +22,7 @@ mod gym;
 mod gym_curriculum;
 mod gym_driver;
 mod gym_sim;
+mod human_approval;
 mod ide;
 mod ir;
 mod latency;
@@ -58,7 +59,10 @@ mod termux;
 #[allow(dead_code)] // TIME-01 virtual-clock spike, not wired into live paths
 mod time_engine;
 mod trade;
+mod trade_run;
 mod trade_setup;
+mod tradecore;
+mod upstox_live;
 mod worker;
 mod workflow;
 

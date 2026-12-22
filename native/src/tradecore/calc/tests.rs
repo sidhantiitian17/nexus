@@ -450,7 +450,7 @@ fn snapshot_refuses_bad_data_and_ignores_order() {
     let f = |n: &str, v| (n.to_string(), v, Unit::Paise);
     let new = |fields, series| Snapshot::new(1, fields, series);
     let code = |r: Result<Snapshot, _>| -> &'static str {
-        let e: crate::types::Refusal = r.unwrap_err();
+        let e: super::super::types::Refusal = r.unwrap_err();
         e.code
     };
     let bad = snapshot::SNAPSHOT_INVALID;
@@ -513,6 +513,7 @@ fn every_op_gives_the_hand_worked_value() {
         eval(&node("n", op, &[], unit, r), args, &inst()).map_err(|e| e.0)
     };
     let p = Unit::Paise;
+    #[allow(clippy::type_complexity)]
     let cases: [(Op, &[&[i128]], Option<Rounding>, i128); 17] = [
         (Op::Add, &[&[7], &[5]], None, 12),
         (Op::Sub, &[&[7], &[9]], None, -2),

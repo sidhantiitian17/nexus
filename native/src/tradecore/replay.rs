@@ -730,10 +730,10 @@ impl PaperMatcher {
         if !self.session.contains(trigger_ts_ms) {
             return refuse("ORDER_SESSION", "outside the session");
         }
-        if intent.qty == 0 || intent.qty % inst.lot != 0 {
+        if intent.qty == 0 || !intent.qty.is_multiple_of(inst.lot) {
             return refuse("ORDER_QTY", "want whole lots, at least one");
         }
-        if intent.limit_paise % inst.tick_paise != 0 {
+        if !intent.limit_paise.is_multiple_of(inst.tick_paise) {
             return refuse("ORDER_TICK", "limit is off the price grid");
         }
         if !(inst.lower_circuit_paise..=inst.upper_circuit_paise).contains(&intent.limit_paise) {
