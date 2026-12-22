@@ -409,8 +409,10 @@ pub fn build_setup(input: &SetupInput, now: u64) -> Result<SetupOutcome, SetupEr
         session.approve(&plan.plan_id(), now).map_err(|code| {
             SetupError::new(
                 &code,
-                "approval nahi lagi (shayad pehle se approved hai — dusri \
-                 approval kabhi nahi). Setup approved nahi maana jayega.",
+                "approval nahi lagi. Journal wala plan sirf insaan apne \
+                 terminal mein approve kar sakta hai: pehle `trade strategy \
+                 journal <path> approve --plan-id <id>` chalao, wo command \
+                 batayega. Dusri approval kabhi nahi.",
             )
         })?;
         approved = true;
@@ -1025,10 +1027,18 @@ mod tests {
         let path = dir.join("setup.strategy.paper.journal");
         let _ = std::fs::remove_file(&path);
         let mut inp = input();
-        inp.approve = true;
         inp.journal_path = Some(path.clone());
+        // Journal wala plan setup khud approve nahi kar sakta: wo flag
+        // koi bhi agent de sakta hai.
+        inp.approve = true;
+        assert_eq!(
+            build_setup(&inp, 1_000).err().unwrap().code,
+            "STRATEGY_HUMAN_ONLY"
+        );
+        inp.approve = false;
         let out = build_setup(&inp, 1_000).unwrap();
         assert!(out.report.journaled);
+        assert!(!out.report.approved);
         drop(out);
         // Wahi plan dobara khule toh approval + paper cash replay se wapas.
         // Reopen wahi broker maangta hai jo setup mein bandha tha (Dhan).
