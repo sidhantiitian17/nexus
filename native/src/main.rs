@@ -59,6 +59,7 @@ mod termux;
 #[allow(dead_code)] // TIME-01 virtual-clock spike, not wired into live paths
 mod time_engine;
 mod trade;
+mod trade_goal;
 mod trade_run;
 mod trade_setup;
 mod tradecore;
@@ -3011,6 +3012,8 @@ fn execute_command(engine: &mut engine::Engine, cmd: &Value, term_flag: &AtomicB
             let r = workflow::run(engine, cmd, term_flag);
             return artifact::emit(engine, cmd, r, term_flag);
         }
+        // The paper engine is a process of its own; this only carries messages.
+        Some(op) if op.starts_with("trade_") => return trade_run::client::execute(cmd),
         Some("api") => {
             let r = engine.execute(cmd);
             return artifact::emit(engine, cmd, r, term_flag);
@@ -3880,6 +3883,7 @@ fn validate_trade_args(args: &[String]) -> Result<(), String> {
     let first = args.first().map(String::as_str);
     let second = args.get(1).map(String::as_str);
     match (first, second) {
+        (Some("live" | "ctl" | "goal"), _) => trade_run::validate_args(args),
         (Some("paper"), Some("demo")) => validate_strict_args(&args[2..], &[], 0),
         (Some("paper"), Some("open" | "status" | "kill")) => {
             require_exact(&args[2..], &[], &[], 2, &[])
@@ -5583,6 +5587,11 @@ fn main() -> ExitCode {
         Mode::Trade => {
             if opts.trade_args.first().map(String::as_str) == Some("setup") {
                 trade_setup::run_setup_mode(&opts.trade_args[1..])
+            } else if matches!(
+                opts.trade_args.first().map(String::as_str),
+                Some("live" | "ctl" | "goal")
+            ) {
+                trade_run::run_cli(&opts.trade_args)
             } else if opts.trade_args.first().map(String::as_str) == Some("gym") {
                 gym::run_gym_mode(&opts.trade_args[1..])
             } else if opts.trade_args.first().map(String::as_str) == Some("feed") {

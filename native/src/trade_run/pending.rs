@@ -169,6 +169,14 @@ pub fn encode(plan: &RunPlan, human_text: &str) -> String {
 /// Rebuilds the exact plan and the text to show. Refuses anything that
 /// `encode` would not have written byte for byte.
 pub fn decode(raw: &str) -> Result<(RunPlan, String), String> {
+    let (plan, trade_text) = decode_parts(raw)?;
+    let text = full_text(&plan, &trade_text)?;
+    Ok((plan, text))
+}
+
+/// Like [`decode`], but only the trade text, for a screen that prints the
+/// plan's own limits itself. The words are checked against `plan_binding`.
+pub fn decode_parts(raw: &str) -> Result<(RunPlan, String), String> {
     let bad = |why: &str| format!("TRADE_PLAN_FILE_INVALID: {why}");
     if raw.len() > MAX_BYTES {
         return Err(bad("too large"));
@@ -239,7 +247,8 @@ pub fn decode(raw: &str) -> Result<(RunPlan, String), String> {
     if encode(&plan, &file.human_text) != raw {
         return Err(bad("not in canonical form"));
     }
-    Ok((plan, file.human_text))
+    let trade_text = trade_text.to_string();
+    Ok((plan, trade_text))
 }
 
 #[cfg(test)]
