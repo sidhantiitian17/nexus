@@ -2,7 +2,7 @@
 // manifest JSON (expiry = now + 86400). Usage:
 //   node staged/make-bundle.mjs > manifest.json
 //   nexus bundle declare --file manifest.json   # prints bundle id
-//   nexus bundle approve --id <id>
+//   sudo -k nexus approve bundle <code>       # the person; declare prints it
 //
 // Budget cap defaults to 50000 minor (Rs 500); override with
 // STAGED_BUDGET_MINOR for experiments (oracle --budget-cap must match).

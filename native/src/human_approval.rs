@@ -9,6 +9,7 @@
 //! - `files`: requests and approvals in the user's own directory
 //! - `host`: is sudo really protected, can this binary be trusted
 //! - `command`: the root commands that show the text and sign
+//! - `bundle_request`: a browser permission and the signature on it
 //! - `plan_json`: strict JSON for a `RunPlan`
 //! - `runs`: opens an approved run and keeps its audit file
 //!
@@ -21,6 +22,7 @@ use crate::tradecore::{
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 
+pub mod bundle_request;
 pub mod command;
 pub mod consent_request;
 pub mod files;

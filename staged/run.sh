@@ -4,8 +4,14 @@
 # JSONL mode and loopback bridge mode against the fixture server, and
 # prints a summary. Exit nonzero if any verdict check failed.
 #
-# VM exec is root; Nexus browser runs execute as nobody via setpriv.
+# Run it as a normal user with a home directory: the permission waits there for
+# the person's signature (docs/HUMAN-APPROVAL.md), once for each of the two
+# stores. On a test machine NEXUS_TEST_APPROVER_KEY signs instead.
 set -euo pipefail
+if [ "$(id -u)" = "0" ]; then
+  echo "staged/run.sh: run this as a normal user, not as root" >&2
+  exit 1
+fi
 cd "$(dirname "$0")/.."
 REPO="$PWD"
 BIN="$REPO/native/target/release/nexus"
@@ -108,8 +114,21 @@ provision() { # $1=wrapper $2=label $3=with-pay-key
   if [ "${#bid}" != "16" ]; then
     echo "provision[$2]: bundle id is not 16-hex (sha256 prefix): $bid"; cat "$RUNDIR/declare-$2.json"; exit 1
   fi
-  "$1" bundle approve --id "$bid" >"$RUNDIR/approve-$2.json" \
-    || { echo "provision[$2]: bundle approve failed"; cat "$RUNDIR/approve-$2.json"; exit 1; }
+  local ask
+  ask="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1]))?.approval?.humanCommand??"")' "$RUNDIR/declare-$2.json")"
+  [ -n "$ask" ] || { echo "provision[$2]: the request was not saved" >&2; exit 1; }
+  if [ -n "${NEXUS_TEST_APPROVER_KEY:-}" ]; then
+    node scripts/test-approver.mjs sign "${ask##* }"
+  else
+    echo "provision[$2]: approve this in another terminal within 10 minutes: $ask" >&2
+    for _ in $(seq 1 300); do
+      "$1" bundle approve --id "$bid" >/dev/null 2>&1 && break
+      sleep 2
+    done
+  fi
+  "$1" bundle status --id "$bid" >"$RUNDIR/approve-$2.json" \
+    && [ "$(json_get approved <"$RUNDIR/approve-$2.json")" = "true" ] \
+    || { echo "provision[$2]: bundle is not approved"; cat "$RUNDIR/approve-$2.json"; exit 1; }
   if [ "$3" = "1" ]; then
     "$1" pay init-key >/dev/null || { echo "provision[$2]: pay init-key failed"; exit 1; }
   fi

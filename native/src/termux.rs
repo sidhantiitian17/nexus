@@ -134,7 +134,7 @@ const BUNDLE_HELP: &str = "\
 nexus bundle - permission pehle, ek approval, phir beech mein sawaal nahi
 
   nexus bundle declare --file <manifest.json>   Chunks mein permission declare
-  nexus bundle approve --id <id>                Ek approval, padh ke do
+  nexus bundle approve --id <id>                Tumhare sudo wale sign ko lagata hai
   nexus bundle status --id <id>                 Cap / spent / remaining
   nexus bundle check --id <id> --action <op> --site <host>
 

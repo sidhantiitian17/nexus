@@ -994,6 +994,7 @@ fn resolve_gate(tasks: &[Task], cfg: &Config) -> Result<Option<WorkerGate>, PErr
         });
     };
     let path = crate::bundle::bundles_path();
+    crate::human_approval::bundle_request::take_if_signed(&path, id);
     let bundles = crate::bundle::load_bundles(&path).map_err(|code| PErr {
         code: "BUNDLE_CORRUPT",
         msg: format!("permission bundle store unreadable ({code}); refusing to spawn workers"),
@@ -4081,7 +4082,7 @@ mod tests {
             }],
         };
         let mut b = crate::bundle::Bundle::declare(manifest, now).unwrap();
-        b.approve(now).unwrap();
+        b.approve_for(&store, now).unwrap();
         let id = b.id.clone();
         crate::bundle::append_bundle(&store, &b).unwrap();
 

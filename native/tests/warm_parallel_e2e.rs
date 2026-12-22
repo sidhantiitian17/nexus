@@ -99,6 +99,10 @@ fn warm_reuse_gated_parallel_no_cross_task_leak_no_foreign_hit() {
         eprintln!("skip: nexus parallel and Chrome refuse root; the non-root gate runs this");
         return;
     }
+    if std::env::var_os("NEXUS_TEST_APPROVER_KEY").is_none() {
+        eprintln!("skip: no test approver on this machine; the gate container has one");
+        return;
+    }
     let tasks_n: usize = std::env::var("NX_E2E_TASKS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -136,8 +140,17 @@ fn warm_reuse_gated_parallel_no_cross_task_leak_no_foreign_hit() {
     );
     let decl: Value = serde_json::from_slice(&out.stdout).expect("declare json");
     let id = decl["id"].as_str().expect("bundle id").to_string();
-    let out = nexus(&home, &["bundle", "approve", "--id", &id]);
-    assert!(out.status.success(), "approve: {out:?}");
+    // The program cannot approve this; the stand-in for the person signs.
+    let ask = decl["approval"]["humanCommand"].as_str().expect("command");
+    let signed = Command::new("node")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../scripts/test-approver.mjs"
+        ))
+        .args(["sign", ask.rsplit(' ').next().unwrap()])
+        .output()
+        .expect("node");
+    assert!(signed.status.success(), "sign: {signed:?}");
 
     let origin = format!("http://127.0.0.1:{port}");
     let mut spec = String::new();

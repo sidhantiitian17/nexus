@@ -111,7 +111,7 @@ fn rupees(paise: u64) -> String {
 }
 
 /// UTC calendar time plus the exact value that is bound.
-fn utc(ms: u64) -> String {
+pub fn utc(ms: u64) -> String {
     let (days, rest) = (ms / 86_400_000, ms % 86_400_000);
     let z = days + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);

@@ -59,7 +59,7 @@ STAGED_USER=staged-user STAGED_PASS="$STAGED_CANARY" \
 # 3. Provision bundle + secrets (separate terminal).
 node staged/make-bundle.mjs > /tmp/staged-manifest.json
 nexus bundle declare --file /tmp/staged-manifest.json   # note the bundle id
-nexus bundle approve --id <id>
+sudo -k nexus approve bundle <code>      # you, with the command that declare printed
 printf %s "$STAGED_CANARY" | nexus secret put --id staged-login --host 127.0.0.1
 printf %s "dummy-wrong-secret" | nexus secret put --id staged-wrong --host example.invalid
 

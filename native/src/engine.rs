@@ -3225,13 +3225,23 @@ impl Engine {
 
     fn load_gate_bundle(&self) -> Result<crate::bundle::Bundle, EngineError> {
         let id = self.bundle_id.as_deref().unwrap_or_default();
-        let bundles = crate::bundle::load_bundles(&self.bundle_path).map_err(|code| {
-            EngineError::new(static_error_code(&code), "Bundle store unreadable")
-        })?;
-        bundles
-            .into_iter()
-            .find(|b| b.id == id)
-            .ok_or_else(|| EngineError::new("BUNDLE_NOT_FOUND", "Bundle id not found"))
+        let load = || {
+            let bundles = crate::bundle::load_bundles(&self.bundle_path).map_err(|code| {
+                EngineError::new(static_error_code(&code), "Bundle store unreadable")
+            })?;
+            bundles
+                .into_iter()
+                .find(|b| b.id == id)
+                .ok_or_else(|| EngineError::new("BUNDLE_NOT_FOUND", "Bundle id not found"))
+        };
+        let bundle = load()?;
+        // The person may have signed since the last look.
+        if bundle.approved_unix.is_none()
+            && crate::human_approval::bundle_request::take_signed(&self.bundle_path, id).is_ok()
+        {
+            return load();
+        }
+        Ok(bundle)
     }
 
     fn bundle_status(&self) -> Value {
@@ -11451,7 +11461,7 @@ mod bundle_gate_tests {
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
         if approved {
-            bundle.approve(now).unwrap();
+            bundle.approve_for(&path, now).unwrap();
         }
         let id = bundle.id.clone();
         append_bundle(&path, &bundle).unwrap();
@@ -11662,7 +11672,7 @@ mod bundle_gate_tests {
             }],
         };
         let mut other = Bundle::declare(manifest, now).unwrap();
-        other.approve(now).unwrap();
+        other.approve_for(&path2, now).unwrap();
         let other_id = other.id.clone();
         append_bundle(&path2, &other).unwrap();
         let mut engine_other = Engine::new();
@@ -11763,7 +11773,7 @@ mod bundle_gate_tests {
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
-        bundle.approve(now).unwrap();
+        bundle.approve_for(&path, now).unwrap();
         let id = bundle.id.clone();
         append_bundle(&path, &bundle).unwrap();
         let mut engine = Engine::new();
@@ -11898,7 +11908,9 @@ mod bundle_gate_tests {
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
-        bundle.approve(now).unwrap();
+        bundle
+            .approve_for(&dir.path().join("bundles.jsonl"), now)
+            .unwrap();
         let bundle_id = bundle.id.clone();
         let bundle_path = dir.path().join("bundles.jsonl");
         append_bundle(&bundle_path, &bundle).unwrap();
@@ -12079,7 +12091,7 @@ mod bundle_gate_tests {
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
-        bundle.approve(now).unwrap();
+        bundle.approve_for(&path, now).unwrap();
         let id = bundle.id.clone();
         append_bundle(&path, &bundle).unwrap();
         let pin = Some(("http".to_string(), "127.0.0.1".to_string(), 19471u16));
@@ -12142,7 +12154,7 @@ mod bundle_gate_tests {
             ],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
-        bundle.approve(now).unwrap();
+        bundle.approve_for(&path, now).unwrap();
         let id = bundle.id.clone();
         append_bundle(&path, &bundle).unwrap();
         let mut engine = Engine::new();
@@ -14860,7 +14872,7 @@ mod canary_matrix_tests {
             }],
         };
         let mut b = crate::bundle::Bundle::declare(legacy, now).unwrap();
-        b.approve(now).unwrap();
+        b.approve_for(&store, now).unwrap();
         let bid = b.id.clone();
         crate::bundle::append_bundle(&store, &b).unwrap();
         engine2.bundle_id = Some(bid);

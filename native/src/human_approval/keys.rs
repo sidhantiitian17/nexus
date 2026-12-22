@@ -136,9 +136,19 @@ impl SigningKey {
     }
 
     #[cfg(test)]
-    pub fn throwaway() -> Self {
+    pub fn throwaway_der() -> Vec<u8> {
         let der = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-        Self::from_pkcs8(der.as_ref()).unwrap()
+        der.as_ref().to_vec()
+    }
+
+    #[cfg(test)]
+    pub fn from_der(der: &[u8]) -> Self {
+        Self::from_pkcs8(der).unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn throwaway() -> Self {
+        Self::from_der(&Self::throwaway_der())
     }
 
     #[cfg(test)]

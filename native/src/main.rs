@@ -343,7 +343,7 @@ Usage:
   nexus ledger dispute --agent <id> --target <seq> --text <reason> [--citation <url> --hash <sha256>]
   nexus ledger digest [--budget-bytes <n>]   Frontier digest: disputed-first, ready gate
   nexus bundle declare --file <manifest.json>   Permission bundle: chunks mein declare, approval text print (optional observeFields: {fields, maxObserves, maxBytes} on exact origins)
-  nexus bundle approve --id <id>                Ek approval; uske baad beech mein permission nahi
+  nexus bundle approve --id <id>                Tumhare sudo wale sign ko lagata hai; khud approve nahi karta
   nexus bundle check --id <id> --action <op> --site <host>
   nexus bundle spend --id <id> --site <host> --amount-minor <n> --currency <INR> --spend-id <id>
   nexus template demo [--out-dir <dir>]   Template PPT recreation: same design, naya problem, color variation
@@ -3489,6 +3489,7 @@ fn validate_bridge_bundle(
             "Bridge requires an approved permission bundle (--bundle <id>)",
         ));
     };
+    human_approval::bundle_request::take_if_signed(path, id);
     let bundles = bundle::load_bundles(path)
         .map_err(|_| ("BUNDLE_CORRUPT", "Bundle store is unreadable or corrupt"))?;
     let Some(bundle) = bundles.into_iter().find(|b| b.id == id) else {
@@ -4907,6 +4908,12 @@ fn run_bundle_mode(args: &[String]) -> ExitCode {
             .position(|b| b.id == id)
             .ok_or_else(|| "BUNDLE_NOT_FOUND".to_string())
     };
+    // The person's signature may have come since the last call.
+    if let (Some("check" | "spend" | "status"), Some(id)) =
+        (args.first().map(String::as_str), opt("--id"))
+    {
+        human_approval::bundle_request::take_if_signed(&path, &id);
+    }
     match args.first().map(String::as_str) {
         Some("declare") => {
             let file = match opt("--file") {
@@ -4937,10 +4944,17 @@ fn run_bundle_mode(args: &[String]) -> ExitCode {
                     "id": declared.id, "approvals": 0,
                     "totalBudgetMinor": declared.manifest.total_budget_minor(),
                     "approvalText": approval_text});
-                Ok((value, Some(declared)))
+                Ok(((value, declared.clone()), Some(declared)))
             });
             match result {
-                Ok(value) => {
+                Ok((mut value, declared)) => {
+                    value["approval"] =
+                        match human_approval::bundle_request::request(&path, &declared) {
+                            Ok(command) => json!({"approved": false, "humanCommand": command}),
+                            Err(why) => {
+                                json!({"approved": false, "humanCommand": null, "why": why})
+                            }
+                        };
                     write_json_line(&mut out, &value);
                     ExitCode::SUCCESS
                 }
@@ -4952,20 +4966,33 @@ fn run_bundle_mode(args: &[String]) -> ExitCode {
                 Some(v) => v,
                 None => return fail(&mut out, "BUNDLE_INVALID", "bundle approve needs --id"),
             };
-            let result = bundle::with_locked_bundles(&path, |bundles| {
-                let idx = find(bundles, &id)?;
-                bundles[idx].approve(now)?;
-                let b = bundles[idx].clone();
-                Ok((
-                    json!({"ok": true, "op": "bundle-approve", "id": b.id,
-                           "approvals": b.approvals}),
-                    Some(b),
-                ))
-            });
-            match result {
-                Ok(value) => {
-                    write_json_line(&mut out, &value);
+            // Takes in the person's signature. It cannot make one.
+            match human_approval::bundle_request::take_signed(&path, &id) {
+                Ok(b) => {
+                    write_json_line(
+                        &mut out,
+                        &json!({"ok": true, "op": "bundle-approve", "id": b.id,
+                                "approvals": b.approvals}),
+                    );
                     ExitCode::SUCCESS
+                }
+                Err(code) if code == "BUNDLE_HUMAN_ONLY" => {
+                    let asked = bundle::load_bundles(&path).and_then(|all| {
+                        let b = all.iter().find(|b| b.id == id).ok_or("BUNDLE_NOT_FOUND")?;
+                        human_approval::bundle_request::request(&path, b)
+                    });
+                    match asked {
+                        Ok(command) => fail(
+                            &mut out,
+                            &code,
+                            &format!("Only a person can approve, in their own terminal: {command}"),
+                        ),
+                        Err(why) => fail(
+                            &mut out,
+                            &code,
+                            &format!("Only a person can approve; the request was not saved: {why}"),
+                        ),
+                    }
                 }
                 Err(code) => fail(&mut out, &code, "Bundle approval rejected"),
             }
@@ -5071,6 +5098,7 @@ fn run_bundle_mode(args: &[String]) -> ExitCode {
                                     "task": b.manifest.task,
                                     "approvals": b.approvals,
                                     "approved": b.approved_unix.is_some(),
+                                    "approvalRefused": b.approval_refused,
                                     "expiresUnix": b.manifest.expires_unix,
                                     "currency": b.manifest.currency,
                                     "capMinor": b.manifest.total_budget_minor(),
@@ -7018,13 +7046,13 @@ mod tests {
             declared_at,
         )
         .unwrap();
-        expiring.approve(declared_at).unwrap();
+        expiring.approve_for(&store, declared_at).unwrap();
         let expiring_id = expiring.id.clone();
         bundle::append_bundle(&store, &expiring).unwrap();
 
         let mut valid =
             bundle::Bundle::declare(mk_manifest("valid", real_now + 3600), declared_at).unwrap();
-        valid.approve(declared_at).unwrap();
+        valid.approve_for(&store, declared_at).unwrap();
         let valid_id = valid.id.clone();
         bundle::append_bundle(&store, &valid).unwrap();
 

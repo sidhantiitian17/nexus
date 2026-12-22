@@ -7,6 +7,27 @@
 #[path = "../src/bundle.rs"]
 #[allow(dead_code)] // bench uses a subset of the bundle API
 mod bundle;
+/// This bench keeps its bundles in memory; one read from a store would need
+/// the person's signature, which only the real program can check.
+mod human_approval {
+    pub mod bundle_request {
+        pub fn check(_: &crate::bundle::Bundle, _: &std::path::Path) -> Result<(), &'static str> {
+            if cfg!(test) {
+                Ok(())
+            } else {
+                Err("BUNDLE_APPROVAL_UNSIGNED")
+            }
+        }
+        #[cfg(test)]
+        pub fn sign_for_test(
+            _: &mut crate::bundle::Bundle,
+            _: &std::path::Path,
+            _: u64,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+}
 
 use bundle::{Bundle, Chunk, Manifest};
 use std::time::Instant;

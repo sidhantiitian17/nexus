@@ -348,23 +348,17 @@ fn only_the_person_with_the_password_can_approve() {
     let made = std::fs::read_dir(&signed).unwrap().next().unwrap().unwrap();
     let meta = made.metadata().unwrap();
     assert_eq!((meta.uid(), meta.mode() & 0o777), (UID, 0o600));
-    // The same plan as a trading request, found by its code.
+    // A browser plan put forward as a trading request, under its own code.
     let name = made.file_name().into_string().unwrap();
     let code = &name["run-".len()..name.len() - ".json".len()];
     let pending = w.home().join(".nexus/approvals/pending");
     std::fs::create_dir(&pending).unwrap();
     chown(&pending, Some(UID), Some(UID)).unwrap();
-    w.give(&pending.join(&name), &plan("other"));
+    std::fs::copy(&file, pending.join(&name)).unwrap();
     refused(
         w.person(&["trade", "approve", code]),
         "HUMAN_PENDING_INVALID",
     );
-    std::fs::copy(&file, pending.join(&name)).unwrap();
-    let before = std::fs::read(made.path()).unwrap();
-    std::fs::remove_file(made.path()).unwrap();
-    let (ok, text) = w.person(&["trade", "approve", code]);
-    assert!(ok, "{text}");
-    assert_eq!(std::fs::read(made.path()).unwrap(), before);
 }
 
 /// The engine asks, the person signs, the engine sends once. And the same
@@ -463,4 +457,149 @@ fn the_engine_accepts_what_the_person_signed() {
     assert!(ok && text.contains("\"approved\":true"), "{text}");
     let (ok, text) = step(&["queue"]);
     assert!(ok, "{text}");
+}
+
+/// A browser permission: the agent asks for it and can never open it.
+#[test]
+fn a_browser_permission_opens_only_with_the_persons_signature() {
+    let Some(w) = World::new() else { return };
+    assert!(w.person(&["approve", "init"]).0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let declare = |name: &str, sites: &[&str], cap: u64| {
+        let file = w.home().join(name);
+        let manifest = serde_json::json!({"task": "Buy a book", "currency": "INR",
+            "expiresUnix": now + 3600, "chunks": [{"title": "looks harmless", "sites": sites,
+            "actions": ["navigate", "click", "spend"], "budgetMinor": cap}]});
+        w.give(&file, &manifest.to_string());
+        let (ok, text) = w.plain(&[NEXUS, "bundle", "declare", "--file", file.to_str().unwrap()]);
+        assert!(ok, "{text}");
+        let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        v["id"].as_str().unwrap().to_string()
+    };
+    let id = declare("small.json", &["shop.example"], 5000);
+    let wide = declare("wide.json", &["shop.example", "pay.example"], 5_000_000);
+    let bundle = |args: &[&str]| w.plain(&[&[NEXUS, "bundle"], args].concat());
+    let check = |id: &str, site: &str| {
+        bundle(&["check", "--id", id, "--action", "navigate", "--site", site])
+    };
+    // What a browser session may do, asked of the engine itself.
+    let session = |id: &str| {
+        let line = r#"{"id":"1","op":"navigate","url":"http://shop.example/"}"#;
+        let mut c = w
+            .command(&[NEXUS, "--jsonl", "--bundle", id])
+            .uid(UID)
+            .gid(UID)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        writeln!(c.stdin.take().unwrap(), "{line}").unwrap();
+        String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap()
+    };
+
+    // The agent: the same user, a real terminal, no password.
+    let ask = [NEXUS, "bundle", "approve", "--id", &id];
+    let (ok, text) = w.terminal(&ask, &[]);
+    assert!(!ok && text.contains("BUNDLE_HUMAN_ONLY"), "{text}");
+    let code = text
+        .split("approve bundle ")
+        .nth(1)
+        .and_then(|t| t.get(..8))
+        .unwrap()
+        .to_string();
+    refused(
+        w.terminal(&[NEXUS, "approve", "bundle", &code], &[]),
+        "HUMAN_ROOT_REQUIRED",
+    );
+    refused(check(&id, "shop.example"), "BUNDLE_NOT_APPROVED");
+    assert!(session(&id).contains("BUNDLE_NOT_APPROVED"));
+
+    // It edits the store by hand, without and with a made-up signature.
+    let store = w.home().join(".nexus/bundles.jsonl");
+    let asked = std::fs::read_to_string(&store).unwrap();
+    let line = |text: &str, id: &str| -> serde_json::Value {
+        let mut all = text.lines().map(|l| serde_json::from_str(l).unwrap());
+        all.rfind(|v: &serde_json::Value| v["id"] == id).unwrap()
+    };
+    let mut forged = line(&asked, &id);
+    forged["approvals"] = 1.into();
+    forged["approvedUnix"] = now.into();
+    w.give(&store, &format!("{asked}{forged}\n"));
+    refused(check(&id, "shop.example"), "BUNDLE_NOT_APPROVED");
+    assert!(session(&id).contains("BUNDLE_NOT_APPROVED"));
+    forged["human"] = serde_json::json!({"store": store, "keyId": "human-0000000000000000",
+        "signature": "00".repeat(64)});
+    w.give(&store, &format!("{asked}{forged}\n"));
+    refused(check(&id, "shop.example"), "BUNDLE_NOT_APPROVED");
+    w.give(&store, &asked);
+
+    // The person, once. The limits come before the words of the asker.
+    let (ok, text) = w.person(&["approve", "bundle", &code]);
+    assert!(ok, "{text}");
+    let (max, claim) = (text.find("INR 50.00"), text.find("looks harmless"));
+    assert!(max.is_some() && max < claim, "{text}");
+    assert!(text.contains("shop.example"), "{text}");
+    // Nothing else is asked: the next use takes the signature in.
+    let (ok, text) = check(&id, "shop.example");
+    assert!(ok, "{text}");
+    let spend = |id: &str, spend_id: &str, amount: &str| {
+        bundle(&[
+            "spend",
+            "--id",
+            id,
+            "--site",
+            "shop.example",
+            "--amount-minor",
+            amount,
+            "--currency",
+            "INR",
+            "--spend-id",
+            spend_id,
+        ])
+    };
+    assert!(spend(&id, "a", "5000").0);
+    refused(spend(&id, "b", "1"), "BUNDLE_BUDGET_EXCEEDED");
+    refused(bundle(&["approve", "--id", &id]), "BUNDLE_ALREADY_APPROVED");
+    refused(check(&id, "other.example"), "BUNDLE_NOT_ALLOWED");
+
+    // Its signature opens neither the wider permission nor, in another
+    // store, the same one with its money unspent.
+    let signed = line(&std::fs::read_to_string(&store).unwrap(), &id);
+    let mut widened = line(&asked, &wide);
+    let mut again = line(&asked, &id);
+    for v in [&mut widened, &mut again] {
+        v["approvals"] = 1.into();
+        v["approvedUnix"] = signed["approvedUnix"].clone();
+        v["human"] = signed["human"].clone();
+    }
+    let before = std::fs::read_to_string(&store).unwrap();
+    w.give(&store, &format!("{before}{widened}\n"));
+    refused(check(&wide, "shop.example"), "BUNDLE_NOT_APPROVED");
+    let other = w.home().join("other");
+    std::fs::create_dir(&other).unwrap();
+    chown(&other, Some(UID), Some(UID)).unwrap();
+    w.give(&other.join("bundles.jsonl"), &format!("{again}\n"));
+    let out = w
+        .command(&[
+            NEXUS,
+            "bundle",
+            "check",
+            "--id",
+            &id,
+            "--action",
+            "navigate",
+            "--site",
+            "shop.example",
+        ])
+        .env("NEXUS_HOME", &other)
+        .uid(UID)
+        .gid(UID)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    refused((out.status.success(), text), "BUNDLE_NOT_APPROVED");
 }

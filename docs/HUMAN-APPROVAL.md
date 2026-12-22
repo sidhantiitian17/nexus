@@ -21,6 +21,7 @@ It never overwrites a key and never prints the private one.
 | `sudo -k nexus trade approve <code>` | a trading run that waits under that code |
 | `sudo -k nexus approve consent <code>` | one held request, once, for five minutes |
 | `sudo -k nexus approve strategy <code>` | one strategy journal and its plan |
+| `sudo -k nexus approve bundle <code>` | one browser permission ([BUNDLE.md](BUNDLE.md)), before the task starts |
 
 The command shows the limits first, then the unchecked words of the program that asks. It signs only
 if you type the code. Read what this command prints, not what an agent told you about it.
@@ -42,7 +43,8 @@ warnings. They do not stop the approval.
 All in `~/.nexus/approvals`, where the home directory comes from the password database and not from
 `HOME` or `NEXUS_HOME`:
 
-- `pending/<kind>-<code>.json`: what is asked. `kind` is `run`, `consent` or `strategy`; `code` is the
+- `pending/<kind>-<code>.json`: what is asked. `kind` is `run`, `consent`,
+  `strategy` or `bundle`; `code` is the
   first 8 hex characters of the digest.
 - `signed/<kind>-<code>.json`: the answer. For a run: `{"planDigest","runId","keyId","signature"}`.
 - `runs/used-runs`, `runs/<run id>.grant`: run ids that were opened, and what each run released.
@@ -78,6 +80,13 @@ A path can also be `{"under": {"prefix": "/a/", "maxSegments": 1}}`, and a bound
 Field names say where the value travels: `query.x`, `form.x`, `json.a.b`, and `header.x` for a header
 that the page added itself. JSON inside a list cannot be named, so such a request is held.
 
+A browser permission is declared with `nexus bundle declare`, which leaves the request in `pending`
+and prints the command for the person. The signature covers the full hash of the manifest, the store
+file and the time of the yes. The next use of the permission takes the signature in, and nothing is
+asked again until the task ends. Every process that reads the store checks the signature, so a line
+that only says "approved" counts for nothing (`approvalRefused` in `bundle status` says why). An
+approval that was given before this check existed has no signature: approve that permission again.
+
 ## What this does not protect against
 
 - **A stolen password.** A process of the same user can put a false `sudo` in the path or an alias in
@@ -85,8 +94,11 @@ that the page added itself. JSON inside a list cannot be named, so such a reques
   approval, is the agent's. Type `/usr/bin/sudo`, in a terminal that the agent did not open. The real
   cure is to run the agent as another user.
 - **Changed files of the user.** The same process can delete `used-runs` together with the audit files,
-  edit a journal, or put an old copy back. An old, unexpired approval could then open again. Signatures
+  edit a journal, or put an old copy back. The same goes
+  for the bundle store: an old copy forgets what was spent since, up to the approved limit again. An old, unexpired approval could then open again. Signatures
   cannot be forged this way, so nothing larger than an approved plan can be opened.
+- **A session without a permission.** `nexus --jsonl` without `--bundle` has no such limits. The bridge
+  and `parallel` refuse to start without one, the plain engine does not.
 - **Another program.** The engine holds only what goes through it. An agent with a shell can send a
   request with any other tool.
 - **Misleading words.** Anything outside this command, and the "NOT CHECKED" part inside it, may lie.

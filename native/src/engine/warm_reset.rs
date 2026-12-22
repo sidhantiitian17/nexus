@@ -635,7 +635,7 @@ mod tests {
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
-        bundle.approve(now).unwrap();
+        bundle.approve_for(&path, now).unwrap();
         append_bundle(&path, &bundle).unwrap();
         let mut engine = Engine::new();
         engine.bundle_id = Some(bundle.id.clone());

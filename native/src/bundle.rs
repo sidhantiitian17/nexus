@@ -143,6 +143,16 @@ pub struct Manifest {
     pub chunks: Vec<Chunk>,
 }
 
+/// The person's signature on one bundle in one store. Made only by
+/// `sudo -k nexus approve bundle`; see `human_approval::bundle_request`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HumanApproval {
+    pub store: String,
+    pub key_id: String,
+    pub signature: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Bundle {
@@ -152,6 +162,11 @@ pub struct Bundle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_unix: Option<u64>,
     pub approvals: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human: Option<HumanApproval>,
+    /// Set while loading: why the approval in the file does not count.
+    #[serde(skip)]
+    pub approval_refused: Option<&'static str>,
     pub spent_minor: u64,
     pub chunk_spent_minor: Vec<u64>,
     pub spend_ids: Vec<String>,
@@ -619,17 +634,23 @@ impl Manifest {
     /// Stable id: SHA-256 of the canonical manifest JSON. What the user
     /// approves is exactly this hash — a changed manifest is a new bundle.
     pub fn id(&self) -> String {
-        let canonical = serde_json::to_string(self).unwrap_or_default();
-        let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
-        digest
-            .as_ref()
+        self.digest()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>()[..16]
             .to_string()
     }
 
-    fn fmt_amount(&self, minor: u64) -> String {
+    /// The whole hash. `id` is a short name for it, never proof.
+    pub fn digest(&self) -> [u8; 32] {
+        let canonical = serde_json::to_string(self).unwrap_or_default();
+        let digest = ring::digest::digest(&ring::digest::SHA256, canonical.as_bytes());
+        let mut out = [0; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+
+    pub fn fmt_amount(&self, minor: u64) -> String {
         let cur = self.currency.as_deref().unwrap_or("");
         format!("{cur} {}.{:02}", minor / 100, minor % 100)
     }
@@ -687,6 +708,8 @@ impl Bundle {
             declared_unix: now,
             approved_unix: None,
             approvals: 0,
+            human: None,
+            approval_refused: None,
             spent_minor: 0,
             chunk_spent_minor: vec![0; chunks],
             spend_ids: Vec::new(),
@@ -709,6 +732,9 @@ impl Bundle {
 
     /// The single approval. Approving twice is an error, so
     /// approvals-per-task is structurally 1, not a convention.
+    ///
+    /// This changes the value in memory only. In a store it counts for
+    /// nothing without the person's signature: `load_bundles` checks.
     pub fn approve(&mut self, now: u64) -> Result<(), String> {
         if self.approved_unix.is_some() {
             return Err("BUNDLE_ALREADY_APPROVED".to_string());
@@ -719,6 +745,13 @@ impl Bundle {
         self.approved_unix = Some(now);
         self.approvals += 1;
         Ok(())
+    }
+
+    /// Approved and signed for `store`, as after the root command.
+    #[cfg(test)]
+    pub fn approve_for(&mut self, store: &Path, now: u64) -> Result<(), String> {
+        self.approve(now)?;
+        crate::human_approval::bundle_request::sign_for_test(self, store, now)
     }
 
     fn matching_chunk(&self, action: &str, host: &str) -> Option<usize> {
@@ -1137,7 +1170,8 @@ pub fn bundles_path() -> PathBuf {
 /// and decrements its chunk and the total by that exact amount.
 fn legal_transition(prev: &Bundle, next: &Bundle) -> bool {
     if next.approvals < prev.approvals
-        || (prev.approved_unix.is_some() && next.approved_unix != prev.approved_unix)
+        || (prev.approved_unix.is_some()
+            && (next.approved_unix != prev.approved_unix || next.human != prev.human))
         || next.declared_unix != prev.declared_unix
     {
         return false;
@@ -1242,7 +1276,7 @@ pub fn load_bundles(path: &Path) -> Result<Vec<Bundle>, String> {
         if line.trim().is_empty() {
             continue;
         }
-        let bundle: Bundle =
+        let mut bundle: Bundle =
             serde_json::from_str(line).map_err(|_| "BUNDLE_CORRUPT".to_string())?;
         // A hand-edited snapshot must not smuggle a bigger cap or a
         // pre-approved state past validation of its own manifest.
@@ -1307,7 +1341,25 @@ pub fn load_bundles(path: &Path) -> Result<Vec<Bundle>, String> {
         {
             return Err("BUNDLE_CORRUPT".to_string());
         }
-        if let Some(existing) = out.iter_mut().find(|b| b.id == bundle.id) {
+        let existing = out.iter_mut().find(|b| b.id == bundle.id);
+        // Only the person's signature approves. Anything else that says
+        // "approved" (an old store, a hand-edited line) is read as not
+        // approved, so that the other bundles stay usable. Once an approval
+        // was checked, later lines must repeat it unchanged.
+        let checked = existing.as_ref().is_some_and(|e| {
+            e.human.is_some() && e.human == bundle.human && e.approved_unix == bundle.approved_unix
+        });
+        if bundle.approved_unix.is_none() {
+            bundle.human = None;
+        } else if !checked {
+            if let Err(why) = crate::human_approval::bundle_request::check(&bundle, path) {
+                bundle.approvals = 0;
+                bundle.approved_unix = None;
+                bundle.human = None;
+                bundle.approval_refused = Some(why);
+            }
+        }
+        if let Some(existing) = existing {
             // ADV-20261220 (A07): history binds later snapshots. The
             // only legal transitions are declare -> approve -> spend
             // (monotone growth) and release of exactly one recorded
@@ -1653,7 +1705,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bundles.jsonl");
         let mut b = Bundle::declare(manifest(), 1_000_000).unwrap();
-        b.approve(1_000_001).unwrap();
+        b.approve_for(&path, 1_000_001).unwrap();
         b.spend("s1", "pay.irctc.co.in", 10_000, "INR", 1_000_002)
             .unwrap();
         append_bundle(&path, &b).unwrap();
@@ -1676,7 +1728,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bundles.jsonl");
         let mut b = Bundle::declare(manifest(), 1_000_000).unwrap();
-        b.approve(1_000_001).unwrap();
+        b.approve_for(&path, 1_000_001).unwrap();
         append_bundle(&path, &b).unwrap();
         b.spend("s1", "pay.irctc.co.in", 10_000, "INR", 1_000_002)
             .unwrap();
@@ -1715,7 +1767,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("bundles.jsonl");
         let mut b = Bundle::declare(manifest(), 1_000_000).unwrap();
-        b.approve(1_000_001).unwrap();
+        b.approve_for(&path, 1_000_001).unwrap();
         b.spend("s1", "pay.irctc.co.in", 10_000, "INR", 1_000_002)
             .unwrap();
         // Records MAX + 10001 wraps an unchecked u64 sum to 10000.
@@ -1747,7 +1799,7 @@ mod tests {
         let path = dir.path().join("bundles.jsonl");
         let mut b = Bundle::declare(pay_manifest(), 1_000_000).unwrap();
         append_bundle(&path, &b).unwrap();
-        b.approve(1_000_001).unwrap();
+        b.approve_for(&path, 1_000_001).unwrap();
         append_bundle(&path, &b).unwrap();
         b.spend_as(SpendRequest {
             action: "pay",
@@ -2168,7 +2220,7 @@ mod tests {
         let path = dir.path().join("bundles.jsonl");
         let m = observe_grant_manifest(vec!["http://127.0.0.1:19471"], vec![ObserveField::Text]);
         let mut b = Bundle::declare(m, now).unwrap();
-        b.approve(now + 1).unwrap();
+        b.approve_for(&path, now + 1).unwrap();
         append_bundle(&path, &b).unwrap();
 
         // First observe: 60 bytes -> 1 observe left, 40 bytes left.
@@ -2283,6 +2335,8 @@ mod proofs {
             declared_unix: 0,
             approved_unix: Some(0),
             approvals: 1,
+            human: None,
+            approval_refused: None,
             spent_minor: 0,
             chunk_spent_minor: vec![0; n],
             spend_ids: Vec::new(),

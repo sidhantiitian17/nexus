@@ -1,3 +1,5 @@
+# Ran on 2026-12-21, when `bundle approve` still approved by itself. Now only a
+# person's signature does (docs/HUMAN-APPROVAL.md), so this stops at "approve A".
 import json, subprocess, os, shutil, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 

@@ -74,6 +74,10 @@ RUN npm ci --ignore-scripts \
 # that user: cargo test needs to write registry/cache locks there.
 RUN useradd --create-home gate \
     && chown -R gate:gate /nexus "${CARGO_HOME}" "${RUSTUP_HOME}"
+# Tests that need an approved permission get a stand-in for the person. Its
+# key exists only in this image; no real machine trusts it.
+RUN NEXUS_DISPOSABLE_MACHINE=1 node scripts/test-approver.mjs init /home/gate/test-approver.pem gate
+ENV NEXUS_TEST_APPROVER_KEY=/home/gate/test-approver.pem
 USER gate
 ENV HOME=/home/gate
 

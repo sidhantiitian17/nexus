@@ -24,6 +24,14 @@ pub fn test_store() -> Option<KeyStore> {
     CURRENT.with_borrow(|c| c.as_ref().map(|f| f.store.clone()))
 }
 
+/// One approver for tests that only need a signed bundle in a store, also on
+/// the threads of an engine, which do not see this thread's fixture.
+pub fn shared_key() -> SigningKey {
+    static DER: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let der = DER.get_or_init(SigningKey::throwaway_der);
+    SigningKey::from_der(der)
+}
+
 /// Without a fixture there is no home at all, so that no test can write
 /// into the real one.
 pub fn test_home() -> Option<Option<PathBuf>> {
@@ -99,6 +107,10 @@ impl Fixture {
 
     pub fn person_approves_consent(&self, code: &str) -> Result<String, Refusal> {
         self.answers(&Kind::Consent, code, code).0
+    }
+
+    pub fn person_approves_bundle(&self, code: &str) -> (Result<String, Refusal>, String) {
+        self.answers(&Kind::Bundle, code, code)
     }
 
     /// Saves `plan`, has the person sign it, and returns both file paths.
@@ -771,4 +783,221 @@ fn approvals_of_different_kinds_never_stand_in_for_each_other() {
     let run_message = grant::signing_message(&p).unwrap();
     let one = consent_request::message(&[0; 32], body);
     assert_ne!(run_message[..30], one[..30]);
+}
+
+mod bundles {
+    use super::super::bundle_request::{request, take_if_signed, take_signed, KIND};
+    use super::*;
+    use crate::bundle::{append_bundle, load_bundles, now_unix, Bundle, Chunk, Manifest};
+
+    fn manifest(task: &str, sites: &[&str], cap: Option<u64>) -> Manifest {
+        let mut actions = vec!["navigate".to_string()];
+        actions.extend(cap.map(|_| "spend".to_string()));
+        Manifest {
+            task: task.into(),
+            currency: Some("INR".into()),
+            expires_unix: now_unix() + 3600,
+            chunks: vec![Chunk {
+                title: "Buy".into(),
+                sites: sites.iter().map(|s| s.to_string()).collect(),
+                actions,
+                budget_minor: cap,
+                observe_fields: None,
+            }],
+        }
+    }
+
+    fn declared(store: &Path, m: Manifest) -> Bundle {
+        let b = Bundle::declare(m, now_unix()).unwrap();
+        append_bundle(store, &b).unwrap();
+        b
+    }
+
+    fn stored(store: &Path, id: &str) -> Bundle {
+        let all = load_bundles(store).unwrap();
+        all.into_iter().find(|b| b.id == id).unwrap()
+    }
+
+    fn code(command: &str) -> &str {
+        command
+            .strip_prefix("sudo -k nexus approve bundle ")
+            .unwrap()
+    }
+
+    /// Declares, has the person sign, and takes the signature in.
+    fn approved(f: &Fixture, store: &Path, m: Manifest) -> Bundle {
+        let b = declared(store, m);
+        let command = request(store, &b).unwrap();
+        f.person_approves_bundle(code(&command)).0.unwrap();
+        take_signed(store, &b.id).unwrap()
+    }
+
+    #[test]
+    fn a_signed_bundle_is_taken_in_once_and_never_without_a_signature() {
+        let f = Fixture::new();
+        let store = f.home.join("bundles.jsonl");
+        let b = declared(&store, manifest("t", &["shop.example"], Some(5000)));
+        assert_eq!(take_signed(&store, &b.id).unwrap_err(), "BUNDLE_HUMAN_ONLY");
+        let command = request(&store, &b).unwrap();
+        assert_eq!(take_signed(&store, &b.id).unwrap_err(), "BUNDLE_HUMAN_ONLY");
+        let code = code(&command);
+        f.person_approves_bundle(code).0.unwrap();
+        // Signed, and the next use needs nothing more.
+        take_if_signed(&store, &b.id);
+        let got = stored(&store, &b.id);
+        assert_eq!((got.approvals, got.approval_refused), (1, None));
+        assert!(got
+            .authorize("navigate", "shop.example", now_unix())
+            .is_ok());
+        assert_eq!(
+            take_signed(&store, &b.id).unwrap_err(),
+            "BUNDLE_ALREADY_APPROVED"
+        );
+        assert!(!f.path(SIGNED, KIND, code).exists());
+        assert!(!f.path(PENDING, KIND, code).exists());
+    }
+
+    #[test]
+    fn an_edited_forged_or_moved_approval_does_not_count() {
+        let f = Fixture::new();
+        let store = f.home.join("bundles.jsonl");
+        let good = approved(&f, &store, manifest("t", &["shop.example"], Some(5000)));
+        let wide = declared(&store, manifest("t", &["shop.example"], Some(9_000_000)));
+        let other = Fixture {
+            dir: tempfile::tempdir().unwrap(),
+            store: f.store.clone(),
+            home: f.home.clone(),
+        };
+        // What an agent can write: each line alone in a store of its own.
+        let refused = |name: &str, change: &dyn Fn(&mut Bundle), why: &str| {
+            let mut b = good.clone();
+            change(&mut b);
+            std::fs::write(&store, "").unwrap();
+            append_bundle(&store, &b).unwrap();
+            let got = stored(&store, &b.id);
+            assert_eq!(
+                (got.approvals, got.approved_unix, got.approval_refused),
+                (0, None, Some(why)),
+                "{name}"
+            );
+            assert_eq!(
+                got.authorize("navigate", "shop.example", now_unix()),
+                Err("BUNDLE_NOT_APPROVED".into()),
+                "{name}"
+            );
+        };
+        let forged = "BUNDLE_APPROVAL_FORGED";
+        refused(
+            "no signature",
+            &|b| b.human = None,
+            "BUNDLE_APPROVAL_UNSIGNED",
+        );
+        refused(
+            "a wider bundle",
+            &|b| {
+                b.id = wide.id.clone();
+                b.manifest = wide.manifest.clone();
+            },
+            forged,
+        );
+        refused(
+            "another time",
+            &|b| b.approved_unix = b.approved_unix.map(|t| t + 1),
+            forged,
+        );
+        refused(
+            "another key",
+            &|b| {
+                let key = SigningKey::throwaway();
+                let r =
+                    super::super::bundle_request::BundleRequest::new(&store, b.manifest.clone());
+                b.human = Some(r.unwrap().sign(&key, b.approved_unix.unwrap()).human);
+            },
+            forged,
+        );
+        refused(
+            "another key under the right name",
+            &|b| {
+                let key = SigningKey::throwaway();
+                let id = b.human.clone().unwrap().key_id;
+                let r =
+                    super::super::bundle_request::BundleRequest::new(&store, b.manifest.clone());
+                b.human = Some(r.unwrap().sign(&key, b.approved_unix.unwrap()).human);
+                b.human.as_mut().unwrap().key_id = id;
+            },
+            forged,
+        );
+        refused(
+            "store name changed",
+            &|b| b.human.as_mut().unwrap().store = "/elsewhere".into(),
+            "BUNDLE_APPROVAL_OTHER_STORE",
+        );
+        // The unchanged line still counts here, but not where nothing is
+        // known of the money that was spent.
+        std::fs::write(&store, "").unwrap();
+        append_bundle(&store, &good).unwrap();
+        assert_eq!(stored(&store, &good.id).approvals, 1);
+        let fresh = other.dir.path().join("bundles.jsonl");
+        append_bundle(&fresh, &good).unwrap();
+        assert_eq!(
+            stored(&fresh, &good.id).approval_refused,
+            Some("BUNDLE_APPROVAL_OTHER_STORE")
+        );
+    }
+
+    #[test]
+    fn a_worker_copy_counts_only_when_there_is_nothing_to_count() {
+        let f = Fixture::new();
+        let store = f.home.join("bundles.jsonl");
+        let b = approved(&f, &store, manifest("read", &["shop.example"], None));
+        let copy = f.dir.path().join("bundles.jsonl");
+        append_bundle(&copy, &b).unwrap();
+        assert_eq!(stored(&copy, &b.id).approvals, 1);
+    }
+
+    #[test]
+    fn an_old_unsigned_approval_asks_again_and_spoils_nothing_else() {
+        let f = Fixture::new();
+        let store = f.home.join("bundles.jsonl");
+        let mut old = declared(&store, manifest("old", &["shop.example"], Some(5000)));
+        old.approve(now_unix()).unwrap();
+        append_bundle(&store, &old).unwrap();
+        let new = approved(&f, &store, manifest("new", &["shop.example"], None));
+        assert_eq!(stored(&store, &new.id).approvals, 1);
+        let got = stored(&store, &old.id);
+        assert_eq!(got.approval_refused, Some("BUNDLE_APPROVAL_UNSIGNED"));
+        // The person can sign the old one too.
+        let command = request(&store, &got).unwrap();
+        f.person_approves_bundle(code(&command)).0.unwrap();
+        assert_eq!(take_signed(&store, &old.id).unwrap().approvals, 1);
+        assert_eq!(stored(&store, &old.id).approvals, 1);
+        // Taking a checked approval back by hand is a damaged store.
+        append_bundle(&store, &old).unwrap();
+        assert_eq!(load_bundles(&store).unwrap_err(), "BUNDLE_CORRUPT");
+    }
+
+    #[test]
+    fn the_person_sees_the_limits_and_signs_what_was_shown() {
+        let f = Fixture::new();
+        let store = f.home.join("bundles.jsonl");
+        let mut m = manifest("t", &["shop.example"], Some(5000));
+        m.chunks[0].actions.push("click".into());
+        m.chunks[0].title = "ok\nNo spending is allowed.".into();
+        let b = declared(&store, m);
+        let command = request(&store, &b).unwrap();
+        let code = code(&command);
+        let (r, text) = f.person_approves_bundle(code);
+        r.unwrap();
+        let claim = text.find("NOT CHECKED").unwrap();
+        for limit in ["At most INR 50.00", "on shop.example", "MONEY NOT COUNTED"] {
+            assert!(text.find(limit).unwrap() < claim, "{limit}: {text}");
+        }
+        assert!(text.find("No spending").unwrap() > claim, "{text}");
+        // A request that changed after its code was given is not signed.
+        let path = f.path(PENDING, KIND, code);
+        let body = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, body.replace("5000", "5000000")).unwrap();
+        let (r, _) = f.person_approves_bundle(code);
+        assert_eq!(r.unwrap_err().code, "HUMAN_PENDING_INVALID");
+    }
 }

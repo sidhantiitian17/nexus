@@ -15,8 +15,9 @@ kar sakte.
 ## CLI
 
 ```bash
-nexus bundle declare --file manifest.json   # approval text + bundle id
-nexus bundle approve --id <id>              # ek approval; dusra error
+nexus bundle declare --file manifest.json   # bundle id + tumhare liye command
+sudo -k nexus approve bundle <code>         # sirf tum, apne terminal aur password se
+nexus bundle approve --id <id>              # sign ko store mein lagata hai; khud approve nahi karta
 nexus bundle check --id <id> --action fill --site www.example.com
 nexus bundle spend --id <id> --site pay.example.com \
   --amount-minor 149999 --currency INR --spend-id s1
@@ -34,13 +35,18 @@ Manifest:
    "actions":["click","spend"],"budgetMinor":150000}]}
 ```
 
+Approval sirf insaan ka hai (2026-12-22). Agent `declare` kar sakta hai, approve nahi: `bundle approve`
+bina sign ke `BUNDLE_HUMAN_ONLY` deta hai. Sign root ki key se banta hai aur poore manifest ke hash, store
+file aur samay par hota hai; store padhne wala har process use jaanchta hai. Sign ke baad alag se kuch
+chalana zaroori nahi, agla use khud use lagata hai. Details aur hadd: [HUMAN-APPROVAL.md](HUMAN-APPROVAL.md).
+
 Rules jo infrastructure enforce karta hai:
 
 - `spend` action bina `budgetMinor` cap ke declare hi nahi ho sakta.
 - Site pattern exact host ya `*.domain` (bare `*` invalid; wildcard bare
   domain ya lookalike suffix match nahi karta).
 - Action sirf known Nexus ops; unknown action grant nahi ho sakta.
-- Bundle id = manifest ka SHA-256 hash — jo approve kiya, wahi chalega;
+- Bundle id = manifest ke SHA-256 ka pehla 64 bit, sirf naam; sign poore hash par — jo approve kiya, wahi chalega;
   manifest badla toh naya bundle, nayi approval.
 - Approvals-per-task structurally 1 hai: dusri approval error hai.
 - Expiry hadd: `expiresUnix` ab se 30 din se aage hai toh declare
@@ -353,8 +359,5 @@ fmt/clippy clean, native **658 pass** (lib 78 + main 540 + supervisor 40,
   bahar nahi ja sakta.
 - SPA mein click target khud remove ho jaye (bina navigation) toh
   reconcile 250ms tak navigation-start ka wait kar sakta hai.
-- Approval abhi CLI command hai; user ke saamne approval text dikha kar
-  haan lena terminal UI ka kaam hai, yahan sirf text + ek-approval
-  structure hai.
 - Currency minor unit 100-per-major assume karta hai (INR/USD/EUR);
   zero-decimal currencies (JPY) ke liye formatting alag chahiye hogi.

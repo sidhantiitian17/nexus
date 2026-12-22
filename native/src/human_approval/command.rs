@@ -1,6 +1,7 @@
 //! `nexus approve ...` and `nexus trade approve <code>`, run by a person as
 //! `sudo -k nexus ...`.
 
+use super::bundle_request::{self, BundleRequest};
 use super::consent_request::{self, ConsentRequest};
 use super::files::{self, User};
 use super::host::{self, Invoker};
@@ -14,7 +15,7 @@ use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: sudo -k nexus approve init|run <file>|consent <code>|strategy <code>\n       sudo -k nexus trade approve <code>";
+const USAGE: &str = "usage: sudo -k nexus approve init|run <file>|consent <code>|strategy <code>|bundle <code>\n       sudo -k nexus trade approve <code>";
 /// More than this no one reads, and the important lines scroll away.
 const MAX_LINES: usize = 300;
 const MAX_TEXT: usize = 32 << 10;
@@ -122,6 +123,7 @@ pub(super) enum Kind<'a> {
     RunFile(plan_json::DecodePending, &'a Path),
     Consent,
     Strategy,
+    Bundle,
 }
 
 /// Reads one request, asks, signs and hands the approval over. The checks of
@@ -199,6 +201,19 @@ pub(super) fn approve_one(
             confirm(&ask, &who.warnings, input, out)?;
             hand_over(user, ApprovalRequest::KIND, &code, &r.sign(key))
         }
+        Kind::Bundle => {
+            let bytes = pending(bundle_request::KIND)?;
+            let r = BundleRequest::decode(&bytes, now_ms() / 1000)?;
+            let code = same_code(typed, &r.digest())?;
+            let ask = Ask {
+                limits: r.human_text(),
+                claim: r.claim(),
+                code: code.clone(),
+            };
+            confirm(&ask, &who.warnings, input, out)?;
+            let signed = r.sign(key, now_ms() / 1000);
+            hand_over(user, bundle_request::KIND, &code, &signed)
+        }
     }
 }
 
@@ -273,6 +288,7 @@ pub fn run_approve_mode(args: &[String]) -> ExitCode {
         }
         ["consent", code] => with_person(&Kind::Consent, code),
         ["strategy", code] => with_person(&Kind::Strategy, code),
+        ["bundle", code] => with_person(&Kind::Bundle, code),
         _ => usage(),
     }
 }
