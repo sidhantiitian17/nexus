@@ -754,6 +754,8 @@ fn spawn_engine(dir: &Path, person: &Person, speed: &str) -> std::process::Child
     let args = ["--source", source, "--state-dir", dir, "--speed", speed];
     std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "trade_run::tests::child_engine", "--ignored"])
+        // Not the account's home, so approvals stay inside the state dir.
+        .env("HOME", dir)
         .env("W5_ARGS", args.join("\u{1f}"))
         .env("W5_KEY", hex(person.0.public_key().as_ref()))
         .stdout(std::process::Stdio::null())
@@ -1032,4 +1034,47 @@ fn a_csv_day_is_replayed_on_the_practice_date() {
     let mut p = Paced::from_csv(text, &[], DAY, Speed::Max, t.exchange_ts_ms).unwrap();
     assert_eq!(p.history().len(), 1);
     assert_eq!(p.poll(0).unwrap().unwrap().price_minor, 4_810);
+}
+
+/// The two halves meet: the engine writes where the root command reads, that
+/// command sees the maximum loss first, and the signed file starts the run.
+#[test]
+fn the_root_approve_command_and_the_engine_use_the_same_place() {
+    use crate::human_approval::files::{self, User};
+    let (dir, person) = (tempfile::tempdir().unwrap(), Person::new());
+    let s = scenario(ScenarioKind::CalmTrend, 11, DAY, 4_800);
+    let open = s.session.open_ms();
+    let mut e = start(&dir.path().join("t"), &person, &s);
+    // SAFETY: no preconditions.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let user = User {
+        uid,
+        gid,
+        name: "test".into(),
+        home,
+    };
+    e.approvals = Some(user.clone());
+    play(&mut e, &s.ticks, 0, open + 5 * MIN);
+    plan(&mut e, 1);
+    let code = e.pending.as_ref().unwrap().0.code();
+    let raw = files::read(&user, files::PENDING, "run", &code, files::MAX_PENDING).unwrap();
+    let shown = super::decode_for_approval(&raw).unwrap();
+    assert!(
+        shown
+            .facts
+            .iter()
+            .take(3)
+            .any(|l| l.contains("Max loss Rs 80")),
+        "{:?}",
+        shown.facts
+    );
+    let file = person.sign(std::str::from_utf8(&raw).unwrap());
+    let bytes = serde_json::to_vec(&file).unwrap();
+    files::write(&user, files::SIGNED, "run", &code, &bytes).unwrap();
+    e.poll_approval();
+    assert!(e.active.is_some(), "{:?}", e.refused);
+    assert!(files::read(&user, files::SIGNED, "run", &code, files::MAX_APPROVAL).is_err());
+    assert!(e.approve_command().is_none());
 }

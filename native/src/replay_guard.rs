@@ -113,7 +113,7 @@ pub fn canonical_op(raw: &str) -> String {
 }
 
 /// Classify a canonical op. Table covers every op in
-/// `engine.rs::is_supported_op` (33 ops, `exit` included); anything
+/// `engine.rs::is_supported_op` (34 ops, `exit` included); anything
 /// else is `UnknownOp`.
 pub fn classify_op(canonical: &str) -> EffectClass {
     match canonical {
@@ -793,7 +793,7 @@ mod tests {
 
     #[test]
     fn classify_covers_all_supported_engine_ops() {
-        // engine.rs::is_supported_op table (33 ops incl. exit), each
+        // engine.rs::is_supported_op table (34 ops incl. exit), each
         // classified once.
         let table = [
             ("ping", EffectClass::ReadOnly),
@@ -831,7 +831,7 @@ mod tests {
             ("consent_release", EffectClass::NonIdempotent),
             ("consent_deny", EffectClass::IdempotentWrite),
         ];
-        assert_eq!(table.len(), 33);
+        assert_eq!(table.len(), 34);
         for (op, class) in table {
             assert_eq!(classify_op(op), class, "op {op}");
         }

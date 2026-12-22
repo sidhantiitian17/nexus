@@ -214,8 +214,17 @@ fn live(args: &[String], loader: VerifierLoader) -> Result<(), String> {
     let dir = state_dir(flag(args, "--state-dir"))?;
     prepare(&dir)?;
     let mut e = Engine::open(&dir, terms, typed, loader).map_err(explain)?;
-    e.approvals = Some(crate::human_approval::files::User::me().ok_or("HUMAN_USER_UNKNOWN")?);
+    // The root command finds the home in the passwd database. With another HOME
+    // (tests, odd setups) the two would never meet, so say it and stay local.
+    let user = crate::human_approval::files::User::me();
+    e.approvals =
+        user.filter(|u| std::env::var_os("HOME").is_some_and(|h| Path::new(&h) == u.home));
     print!("{}", e.max_loss_lines());
+    if e.approvals.is_none() {
+        println!(
+            "HOME is account ka ghar nahi hai, isliye approve command plan nahi dhoondh payega."
+        );
+    }
     let mut input = open_source(&source, &e, &symbols, speed)?;
     let history = input.history();
     e.attach(source_text.into(), input.instruments(), &history)?;
