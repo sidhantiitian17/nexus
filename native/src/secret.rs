@@ -106,8 +106,9 @@ fn load_entry(dir: &Path, id: &str) -> Result<SecretEntry, String> {
         Err(_) => return Err("SECRET_STORE_CORRUPT".to_string()),
     }
     let raw = std::fs::read_to_string(&path).map_err(|_| "SECRET_STORE_CORRUPT".to_string())?;
-    let entry: SecretEntry =
-        serde_json::from_str(&raw).map_err(|_| "SECRET_STORE_CORRUPT".to_string())?;
+    let parsed = serde_json::from_str(&raw);
+    wipe(&mut raw.into_bytes());
+    let entry: SecretEntry = parsed.map_err(|_| "SECRET_STORE_CORRUPT".to_string())?;
     if entry.meta.id != id || entry.value.is_empty() {
         return Err("SECRET_STORE_CORRUPT".to_string());
     }
@@ -299,6 +300,180 @@ pub fn remove_secret(dir: &Path, id: &str) -> Result<(), String> {
         Err(_) => return Err("SECRET_STORE_CORRUPT".to_string()),
     }
     std::fs::remove_file(&path).map_err(|_| "SECRET_STORE_CORRUPT".to_string())
+}
+
+/// Overwrites the bytes, then empties the buffer. Best effort: copies the
+/// allocator, a library or swap made earlier are out of reach.
+pub fn wipe(buf: &mut Vec<u8>) {
+    for b in buf.iter_mut() {
+        // Volatile, or the compiler may drop a write nobody reads.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    buf.clear();
+}
+
+// ------------------------------------------------- reading a typed value
+
+const MAX_TYPED: usize = 64 * 1024;
+const CANCELLED: &str = "SECRET_INPUT_CANCELLED";
+const UNREADABLE: &str = "SECRET_INPUT_UNREADABLE";
+
+/// Reads one secret from stdin, never argv. At a terminal the typing is
+/// hidden; piped input is read whole and loses one trailing newline.
+#[allow(dead_code)] // `nexus secret put` calls this
+pub fn read_secret_value() -> Result<String, String> {
+    use std::io::{IsTerminal, Read, Write};
+    use std::os::fd::AsRawFd;
+    let stdin = std::io::stdin();
+    let mut value = if stdin.is_terminal() {
+        let _ = std::io::stderr().write_all(
+            "Secret yahan paste karo aur Enter dabao. Screen par kuch nahi dikhega, ye theek hai. Band karne ke liye Ctrl-C.\n"
+                .as_bytes(),
+        );
+        read_hidden(stdin.as_raw_fd())?
+    } else {
+        let mut raw = Vec::new();
+        if stdin.lock().read_to_end(&mut raw).is_err() {
+            wipe(&mut raw);
+            return Err(UNREADABLE.to_string());
+        }
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+            if raw.last() == Some(&b'\r') {
+                raw.pop();
+            }
+        }
+        raw
+    };
+    if value.is_empty() {
+        return Err("SECRET_VALUE_EMPTY".to_string());
+    }
+    String::from_utf8(std::mem::take(&mut value)).map_err(|e| {
+        wipe(&mut e.into_bytes());
+        UNREADABLE.to_string()
+    })
+}
+
+const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+static HIDE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// What the signal handler puts back. Written only under HIDE_LOCK, before
+/// the handler is installed.
+static mut SAVED: std::mem::MaybeUninit<libc::termios> = std::mem::MaybeUninit::uninit();
+static SAVED_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Puts the terminal back, then lets the signal end the process as usual.
+/// Uses async-signal-safe calls only.
+extern "C" fn restore_and_die(sig: libc::c_int) {
+    let fd = SAVED_FD.load(std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        if fd >= 0 {
+            libc::tcsetattr(fd, libc::TCSAFLUSH, (&raw const SAVED).cast());
+        }
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+    }
+}
+
+/// Echo is off for as long as this lives.
+struct Hidden {
+    fd: libc::c_int,
+    before: libc::termios,
+    actions: Vec<(libc::c_int, libc::sigaction)>,
+    _one: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Hidden {
+    fn new(fd: libc::c_int) -> Result<Self, String> {
+        let one = HIDE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut before: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(fd, &mut before) != 0 {
+                return Err(UNREADABLE.to_string());
+            }
+            (&raw mut SAVED).cast::<libc::termios>().write(before);
+            SAVED_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
+            let mut hidden = Self {
+                fd,
+                before,
+                actions: Vec::new(),
+                _one: one,
+            };
+            let mut act: libc::sigaction = std::mem::zeroed();
+            act.sa_sigaction = restore_and_die as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            for sig in SIGNALS {
+                let mut old: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, &act, &mut old) == 0 {
+                    hidden.actions.push((sig, old));
+                }
+            }
+            let mut quiet = before;
+            // Ctrl-C arrives as a byte we handle. Line mode is off too: it
+            // cuts long pastes at 4096 bytes.
+            quiet.c_lflag &=
+                !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
+            quiet.c_cc[libc::VMIN] = 1;
+            quiet.c_cc[libc::VTIME] = 0;
+            let set = libc::tcsetattr(fd, libc::TCSAFLUSH, &quiet) == 0;
+            let mut now: libc::termios = std::mem::zeroed();
+            // tcsetattr succeeds if any part took, so look at the result.
+            if !set
+                || libc::tcgetattr(fd, &mut now) != 0
+                || now.c_lflag & (libc::ECHO | libc::ICANON) != 0
+            {
+                return Err(UNREADABLE.to_string());
+            }
+            Ok(hidden)
+        }
+    }
+}
+
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        unsafe {
+            // Flush, so the rest of a long paste does not reach the shell.
+            libc::tcsetattr(self.fd, libc::TCSAFLUSH, &self.before);
+            SAVED_FD.store(-1, std::sync::atomic::Ordering::SeqCst);
+            for (sig, old) in &self.actions {
+                libc::sigaction(*sig, old, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+fn read_hidden(fd: libc::c_int) -> Result<Vec<u8>, String> {
+    let _hidden = Hidden::new(fd)?;
+    // Sized once, so growing it never leaves a copy behind.
+    let mut value = Vec::with_capacity(MAX_TYPED);
+    let fail = |mut value: Vec<u8>, code: &str| {
+        wipe(&mut value);
+        Err(code.to_string())
+    };
+    loop {
+        let mut b = 0u8;
+        let n = unsafe { libc::read(fd, (&raw mut b).cast(), 1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return fail(value, UNREADABLE);
+        }
+        match b {
+            _ if n == 0 => return Ok(value),
+            b'\r' | b'\n' => return Ok(value),
+            0x03 => return fail(value, CANCELLED),
+            0x04 if value.is_empty() => return fail(value, CANCELLED),
+            0x04 => return Ok(value),
+            0x08 | 0x7f => {
+                value.pop();
+            }
+            0x15 => wipe(&mut value),
+            // An arrow key or the like would silently spoil the value.
+            0..=0x1f => return fail(value, UNREADABLE),
+            _ if value.len() >= MAX_TYPED => return fail(value, UNREADABLE),
+            _ => value.push(b),
+        }
+    }
 }
 
 /// Append an audit record. Id, host, outcome — never the value.
@@ -522,5 +697,189 @@ mod tests {
             get_for_fill(d.path(), "bank-login", "bank.example.com").unwrap_err(),
             "SECRET_NOT_FOUND"
         );
+    }
+
+    // ------------------------------------------------ typing at a terminal
+
+    const TYPED: &str = "CANARY-typed-51e2";
+
+    /// Not a test by itself: the program that runs inside the fake terminal.
+    #[test]
+    fn tty_child() {
+        if std::env::var("NEXUS_TEST_TTY_CHILD").is_ok() {
+            println!("GOT {:?} END", read_secret_value());
+        }
+    }
+
+    struct Tty {
+        master: std::fs::File,
+        slave: std::fs::File,
+        before: libc::termios,
+        child: std::process::Child,
+        screen: Vec<u8>,
+    }
+
+    fn settings(f: &std::fs::File) -> libc::termios {
+        use std::os::fd::AsRawFd;
+        unsafe {
+            let mut t: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(f.as_raw_fd(), &mut t), 0);
+            t
+        }
+    }
+
+    impl Tty {
+        /// Starts the child and waits until it asks for the secret.
+        fn start() -> Self {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            let (mut m, mut s) = (0, 0);
+            let null = std::ptr::null_mut();
+            let (master, slave) = unsafe {
+                assert_eq!(libc::openpty(&mut m, &mut s, null, null as _, null as _), 0);
+                (std::fs::File::from_raw_fd(m), std::fs::File::from_raw_fd(s))
+            };
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let before = settings(&slave);
+            assert_ne!(
+                before.c_lflag & libc::ECHO,
+                0,
+                "the terminal starts with echo"
+            );
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "secret::tests::tty_child", "--nocapture"])
+                .env("NEXUS_TEST_TTY_CHILD", "1")
+                .stdin(slave.try_clone().unwrap())
+                .stderr(slave.try_clone().unwrap())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut tty = Self {
+                master,
+                slave,
+                before,
+                child,
+                screen: Vec::new(),
+            };
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !tty.look().contains("Ctrl-C")
+                || settings(&tty.slave).c_lflag & (libc::ECHO | libc::ICANON) != 0
+            {
+                assert!(std::time::Instant::now() < end, "no hidden prompt");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            tty
+        }
+        fn look(&mut self) -> String {
+            use std::io::Read;
+            let _ = self.master.read_to_end(&mut self.screen);
+            String::from_utf8_lossy(&self.screen).into_owned()
+        }
+        fn type_in(&mut self, keys: &[u8]) {
+            use std::io::Write;
+            self.master.write_all(keys).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        /// Child's stdout and exit status, after checking the terminal is
+        /// exactly as before and showed nothing that was typed.
+        fn finish(mut self) -> (String, std::process::ExitStatus) {
+            use std::io::Read;
+            let mut out = String::new();
+            let mut pipe = self.child.stdout.take().unwrap();
+            pipe.read_to_string(&mut out).unwrap();
+            let status = self.child.wait().unwrap();
+            let screen = self.look();
+            assert!(
+                !screen.contains("CANARY") && !screen.contains("51e2"),
+                "{screen}"
+            );
+            let after = settings(&self.slave);
+            assert_eq!(after.c_lflag, self.before.c_lflag);
+            assert_eq!(after.c_iflag, self.before.c_iflag);
+            assert_eq!(after.c_cc, self.before.c_cc);
+            (out, status)
+        }
+    }
+
+    #[test]
+    fn typed_secret_is_read_but_not_shown() {
+        let mut tty = Tty::start();
+        // Backspace works, and the extra pasted line is thrown away.
+        tty.type_in(format!("{TYPED}x\x7f\rrm -rf nothing\r").as_bytes());
+        let (out, _) = tty.finish();
+        assert!(out.contains(&format!("GOT Ok({TYPED:?}) END")), "{out}");
+        // Longer than the 4096 bytes a terminal line can hold.
+        let long = "x".repeat(6000);
+        let mut tty = Tty::start();
+        for part in long.as_bytes().chunks(1000) {
+            tty.type_in(part);
+        }
+        tty.type_in(b"\r");
+        assert!(tty.finish().0.contains(&format!("GOT Ok({long:?}) END")));
+        let mut tty = Tty::start();
+        tty.type_in(b"\r");
+        assert!(tty.finish().0.contains("SECRET_VALUE_EMPTY"));
+    }
+
+    #[test]
+    fn ctrl_c_restores_the_terminal() {
+        let mut tty = Tty::start();
+        tty.type_in(format!("{TYPED}\x03").as_bytes());
+        let (out, _) = tty.finish();
+        assert!(
+            out.contains("SECRET_INPUT_CANCELLED") && !out.contains("CANARY"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_signal_from_outside_restores_the_terminal() {
+        use std::os::unix::process::ExitStatusExt;
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            let mut tty = Tty::start();
+            tty.type_in(TYPED.as_bytes());
+            unsafe { libc::kill(tty.child.id() as i32, sig) };
+            let (out, status) = tty.finish();
+            assert_eq!(status.signal(), Some(sig));
+            assert!(!out.contains("CANARY"));
+        }
+    }
+
+    #[test]
+    fn piped_secret_loses_one_newline_only() {
+        use std::io::Write;
+        for (sent, want) in [
+            ("abc\n", "GOT Ok(\"abc\") END"),
+            ("abc\r\n", "GOT Ok(\"abc\") END"),
+            ("abc\n\n", "GOT Ok(\"abc\\n\") END"),
+            ("abc", "GOT Ok(\"abc\") END"),
+            ("\n", "GOT Err(\"SECRET_VALUE_EMPTY\") END"),
+        ] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "secret::tests::tty_child", "--nocapture"])
+                .env("NEXUS_TEST_TTY_CHILD", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(sent.as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            let out = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(out.contains(want), "{sent:?}: {out}");
+        }
+    }
+
+    #[test]
+    fn wipe_overwrites_and_empties() {
+        let mut v = b"CANARY".to_vec();
+        let at = v.as_ptr();
+        wipe(&mut v);
+        assert!(v.is_empty() && v.capacity() >= 6);
+        // The buffer is still ours, so its old bytes may be looked at.
+        assert_eq!(unsafe { std::slice::from_raw_parts(at, 6) }, [0; 6]);
     }
 }
