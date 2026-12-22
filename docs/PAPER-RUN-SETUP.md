@@ -2,6 +2,9 @@
 
 Paper money only. Nothing here can place a real order.
 
+Every command has the full path `/usr/local/bin/nexus`. If you have an older `nexus` somewhere else, a bare
+`nexus` may start that one.
+
 ## Once
 1. Install the program as root, so no other program can swap it:
    `sudo install -o root -g root -m 0755 nexus /usr/local/bin/nexus`
@@ -10,18 +13,21 @@ Paper money only. Nothing here can place a real order.
    `sudo -k /usr/local/bin/nexus approve init`
 3. Connect Claude Code to the live run:
    `claude mcp add nexus -- /usr/local/bin/nexus --mcp`
+   If it says that `nexus` already exists, run `claude mcp remove nexus` first, then the line again.
+   `claude mcp get nexus` must show `/usr/local/bin/nexus`.
 4. Live prices only: make a read-only Analytics Token in Upstox, then store it. What you type stays hidden:
-   `nexus secret put --id upstox-analytics --host api.upstox.com`
+   `/usr/local/bin/nexus secret put --id upstox-analytics --host api.upstox.com`
 
 Never paste the token into a chat or an agent.
 
 ## Every trading day
-1. After 9:15 check the prices: `nexus trade live-check --symbols IDEA,YESBANK`
+1. After 9:15 check the prices: `/usr/local/bin/nexus trade live-check --symbols IDEA,YESBANK`
 2. Start the engine and leave its window open: `nexus-paper-run live`
 3. Tell Claude Code: `trade_goal padho aur kaam shuru karo`
-4. Read the plan. If you agree, run the approve command shown with it and type the short code.
+4. Read the plan. If you agree, run the approve command shown with it, with the full path:
+   `sudo -k /usr/local/bin/nexus trade approve <code>`. Then type the short code.
 
-Look: `nexus trade ctl status`. Stop: `nexus trade ctl kill`.
+Look: `/usr/local/bin/nexus trade ctl status`. Stop: `/usr/local/bin/nexus trade ctl kill`.
 
 ## Practice without Upstox
 `nexus-paper-run practice` uses made-up prices and prints the matching `claude mcp add` line.

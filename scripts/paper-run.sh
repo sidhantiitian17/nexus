@@ -8,7 +8,10 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-bin="${NEXUS_BIN:-$(command -v nexus || true)}"
+# The one root installed comes first: an older `nexus` elsewhere on PATH would
+# start old code.
+bin="${NEXUS_BIN:-/usr/local/bin/nexus}"
+[ -n "${NEXUS_BIN:-}" ] || [ -x "$bin" ] || bin="$(command -v nexus || true)"
 [ -n "$bin" ] || bin="$root/native/target/release/nexus"
 if [ ! -x "$bin" ]; then
   echo "nexus nahi mila. Pehle install karo (docs/INSTALL.md)." >&2
