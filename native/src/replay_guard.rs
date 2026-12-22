@@ -146,7 +146,12 @@ pub fn classify_op(canonical: &str) -> EffectClass {
         // hold window: a replay script must never grant its own consent.
         // consent_hold switches the browser hold on/off (off denies every
         // held request): session control, never scripted.
-        "exit" | "reset" | "replay" | "consent_approve" | "consent_arm" | "consent_hold" => {
+        "exit" | "reset" | "replay" | "consent_approve" | "consent_arm" | "consent_hold"
+        | "consent_run" => EffectClass::ForbiddenInReplay,
+        // The paper engine has its own journal and its own once-only rules;
+        // a browser replay must never drive it.
+        "trade_goal" | "trade_market" | "trade_snapshot" | "trade_check" | "trade_propose"
+        | "trade_status" | "trade_report" | "trade_kill" | "trade_approve" => {
             EffectClass::ForbiddenInReplay
         }
         _ => EffectClass::UnknownOp,
@@ -821,6 +826,7 @@ mod tests {
             ("deadline_status", EffectClass::ReadOnly),
             ("deadline_cancel", EffectClass::IdempotentWrite),
             ("consent_hold", EffectClass::ForbiddenInReplay),
+            ("consent_run", EffectClass::ForbiddenInReplay),
             ("consent_held", EffectClass::ReadOnly),
             ("consent_release", EffectClass::NonIdempotent),
             ("consent_deny", EffectClass::IdempotentWrite),
@@ -828,6 +834,9 @@ mod tests {
         assert_eq!(table.len(), 33);
         for (op, class) in table {
             assert_eq!(classify_op(op), class, "op {op}");
+        }
+        for op in ["trade_goal", "trade_propose", "trade_kill", "trade_approve"] {
+            assert_eq!(classify_op(op), EffectClass::ForbiddenInReplay, "op {op}");
         }
         assert_eq!(classify_op("bogus-op-xyz"), EffectClass::UnknownOp);
         assert_eq!(classify_op(""), EffectClass::UnknownOp);

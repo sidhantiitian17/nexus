@@ -380,6 +380,18 @@ const TOOLS: &[Tool] = &[
         required: &[],
     },
     Tool {
+        name: "consent_run",
+        op: "consent_run",
+        description: "Open a whole run that the person has already approved with the root \
+                      command. Requests inside the plan pass at once; anything else stays held.",
+        props: &[
+            ("planFile", "string", "The approved plan file"),
+            ("approvalFile", "string", "The signed approval file"),
+            TIMEOUT,
+        ],
+        required: &["planFile", "approvalFile"],
+    },
+    Tool {
         name: "consent_held",
         op: "consent_held",
         description: "List requests currently held for consent, optionally waiting for some.",
@@ -417,6 +429,84 @@ const TOOLS: &[Tool] = &[
         props: &[HELD_ID, TIMEOUT],
         required: &["heldId"],
     },
+    Tool {
+        name: "trade_goal",
+        op: "trade_goal",
+        description: "PAPER trading: read this first. The goal, the rules, the steps and a worked example.",
+        props: &[],
+        required: &[],
+    },
+    Tool {
+        name: "trade_market",
+        op: "trade_market",
+        description: "PAPER trading: live state, stocks this money can buy (and why others are out), \
+                      last prices, 1-minute bars.",
+        props: &[
+            ("symbols", "array", "Only these symbols; all if left out"),
+            ("bars", "integer", "1-minute bars per stock, at most 120 (default 15)"),
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "trade_snapshot",
+        op: "trade_snapshot",
+        description: "PAPER trading: freeze prices and account fields. Returns the digest and the \
+                      field names a calculation may use.",
+        props: &[(
+            "symbols",
+            "array",
+            "Symbols to freeze; all affordable ones if left out",
+        )],
+        required: &[],
+    },
+    Tool {
+        name: "trade_check",
+        op: "trade_check",
+        description: "PAPER trading: Nexus recomputes your calculation graph. Returns a certificate \
+                      or every mistake with a hint. Tries per stock are limited.",
+        props: &[
+            ("ir", "object", "CalcIr: symbol, snapshot, inputs, params, nodes, claims (see trade_goal)"),
+            ("prose", "string", "Your reasoning; every number in it must be computed in ir"),
+        ],
+        required: &["ir", "prose"],
+    },
+    Tool {
+        name: "trade_propose",
+        op: "trade_propose",
+        description: "PAPER trading: build one plan from certificates, or no trade. Returns the text \
+                      and the command with which the PERSON can approve. Nothing is bought by this.",
+        props: &[
+            (
+                "candidates",
+                "array",
+                "Objects: certificate, analyst, sector, confidenceBps, expectedMoveBps, targetPaise?",
+            ),
+            ("vetoes", "array", "Objects: symbol, analyst"),
+            ("validMinutes", "integer", "How long buying may go on, 1 to 360 (default 60)"),
+        ],
+        required: &["candidates"],
+    },
+    Tool {
+        name: "trade_status",
+        op: "trade_status",
+        description: "PAPER trading: plan, positions, cash, floor and why the program waits.",
+        props: &[],
+        required: &[],
+    },
+    Tool {
+        name: "trade_kill",
+        op: "trade_kill",
+        description: "PAPER trading: stop all buying for today and sell what is held.",
+        props: &[],
+        required: &[],
+    },
+    Tool {
+        name: "trade_report",
+        op: "trade_report",
+        description: "PAPER trading: results per day and overall, after charges, with drawdown.",
+        props: &[],
+        required: &[],
+    },
 ];
 
 const ARM_ID: Prop = ("armId", "string", "Id returned by deadline_arm");
@@ -426,9 +516,12 @@ const HELD_ID: Prop = ("heldId", "integer", "Id from consent_held");
 /// (BROWSER-GOAL §3.6): consent approval is HUMAN-ONLY, so an agent can
 /// never approve its own consent request. Not listed; a call is refused
 /// with CONSENT_HUMAN_ONLY before any argument check or execution.
-const HUMAN_ONLY: &[&str] = &["consent_approve"];
+const HUMAN_ONLY: &[&str] = &["consent_approve", "trade_approve"];
 
 fn human_only_reply(name: &str) -> Value {
+    if name == "trade_approve" {
+        return crate::trade_run::client::execute(&json!({"op": name}));
+    }
     crate::make_error_response(
         None,
         Some(name),
@@ -537,6 +630,15 @@ fn rpc_error(id: Value, code: i64, nexus_code: &str, message: &str) -> Value {
     })
 }
 
+/// The trading goal comes along because the trade tools are always listed.
+fn instructions() -> String {
+    format!(
+        "Nexus browser runtime. Tools map 1:1 to JSONL ops; grants are fixed at launch.\n\n\
+         For the trade_* tools:\n{}",
+        crate::trade_goal::GOAL
+    )
+}
+
 pub struct Server<F> {
     exec: F,
     initialized: bool,
@@ -631,7 +733,7 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
                         "protocolVersion": PROTOCOL_VERSION,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "nexus", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": "Nexus browser runtime. Tools map 1:1 to JSONL ops; grants are fixed at launch."
+                        "instructions": instructions()
                     }),
                 ))
             }

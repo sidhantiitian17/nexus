@@ -251,6 +251,31 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "verify_state_before_retry",
             "This spend already exists; reconcile the ledger, do not spend again.",
         ),
+        "SECRET_INPUT_CANCELLED" => spec(
+            false,
+            "provision_secret",
+            "Typing was cancelled; run the same command again.",
+        ),
+        "SECRET_INPUT_UNREADABLE" => spec(
+            false,
+            "provision_secret",
+            "The value could not be read; run the command in a normal terminal.",
+        ),
+        "UPSTOX_STALE" | "UPSTOX_RATE_LIMITED" | "UPSTOX_NET" | "UPSTOX_HTTP" | "UPSTOX_TIMEOUT" | "UPSTOX_CLOSED" | "UPSTOX_STALLED" => spec(
+            true,
+            "wait_for_live_prices",
+            "Live prices are away; the engine reconnects by itself. Do not trade on old prices.",
+        ),
+        "UPSTOX_TOKEN_REFUSED" | "UPSTOX_TOKEN_SHAPE" => spec(
+            false,
+            "ask_person_for_new_token",
+            "The person must store a fresh read-only token on their own machine. Never ask for its value.",
+        ),
+        "UPSTOX_REDIRECT_REFUSED" | "UPSTOX_SOCKET_REFUSED" | "UPSTOX_SOCKET_DENIED" | "UPSTOX_FORMAT_MISMATCH" | "UPSTOX_TLS_REFUSED" | "UPSTOX_PROTOCOL" | "UPSTOX_STOPPED" | "UPSTOX_SYMBOL" | "UPSTOX_INSTRUMENT_DATA" | "UPSTOX_REPLY_BAD" | "UPSTOX_FRAME_BAD" | "UPSTOX_PRICE" | "UPSTOX_TIME" | "UPSTOX_QTY" | "UPSTOX_ENDPOINT_REFUSED" | "UPSTOX_RANDOM" | "UPSTOX_THREAD" | "UPSTOX_CHECK_FAILED" => spec(
+            false,
+            "use_replay_source",
+            "Live prices cannot be trusted now; run trade live-check, or use the replay source.",
+        ),
         "SECRET_NOT_FOUND" => spec(
             false,
             "provision_secret",
@@ -336,6 +361,57 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             false,
             "use_secret_ref",
             "Printable press into sensitive focus is refused; fill secrets only via secretRef.",
+        ),
+        // ---- Paper run engine (docs/TRADE-RUN.md). ----
+        "TRADE_HUMAN_ONLY" => spec(
+            false,
+            "human_approval",
+            "Show the person the plan and the approve command; only they can run it, in their own terminal.",
+        ),
+        "HUMAN_KEY_NOT_SET_UP" => spec(
+            false,
+            "human_setup",
+            "The person must first set up their approval key in their own terminal; an agent cannot.",
+        ),
+        "TRADE_ENGINE_NOT_RUNNING" => spec(
+            false,
+            "human_start_engine",
+            "Ask the person to start the paper engine in their own terminal: scripts/paper-run.sh",
+        ),
+        "TRADE_ENGINE_NO_REPLY" | "TRADE_ENGINE_FAILED" | "TRADE_JOURNAL_IO" | "TRADE_JOURNAL_CORRUPT" => spec(
+            false,
+            "ask_human_to_check_engine",
+            "The engine stopped or cannot save its record. Tell the person; do not go around it.",
+        ),
+        "PLAN_CALC_UNVERIFIED" => spec(
+            false,
+            "check_calculation",
+            "Pass trade_check for every candidate and use the certificate ids it returns.",
+        ),
+        "TRADE_REDO_LIMIT" => spec(
+            false,
+            "drop_symbol",
+            "Leave this stock out of the plan; another stock or no trade is fine.",
+        ),
+        "TRADE_NO_SNAPSHOT" | "SNAPSHOT_STALE" | "TRADE_SNAPSHOT_MIXED" => spec(
+            false,
+            "take_new_snapshot",
+            "Call trade_snapshot, redo the numbers on it and check them again.",
+        ),
+        "TRADE_PLAN_ACTIVE" => spec(
+            false,
+            "watch_status",
+            "A plan is running or shares are held. Watch trade_status until it is finished.",
+        ),
+        "TRADE_KILLED" | "TRADE_RESCUE" | "TRADE_ENDED" | "TRADE_SESSION_OVER" => spec(
+            false,
+            "stop_for_today",
+            "No new plan can start now. Read trade_report; do not look for a way around it.",
+        ),
+        "TRADE_SYMBOL_UNKNOWN" | "TRADE_NOTHING_TO_FREEZE" => spec(
+            false,
+            "read_market",
+            "Call trade_market and use the stocks it lists.",
         ),
         // ---- Wave 1-3 modules (consent, deadline, MCP, warm reset). ----
         // Caller input: a corrected request is a new request.

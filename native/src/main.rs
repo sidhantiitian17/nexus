@@ -59,6 +59,7 @@ mod termux;
 #[allow(dead_code)] // TIME-01 virtual-clock spike, not wired into live paths
 mod time_engine;
 mod trade;
+mod trade_goal;
 mod trade_run;
 mod trade_setup;
 mod tradecore;
@@ -3024,6 +3025,8 @@ fn execute_command(engine: &mut engine::Engine, cmd: &Value, term_flag: &AtomicB
             let r = workflow::run(engine, cmd, term_flag);
             return artifact::emit(engine, cmd, r, term_flag);
         }
+        // The paper engine is a process of its own; this only carries messages.
+        Some(op) if op.starts_with("trade_") => return trade_run::client::execute(cmd),
         Some("api") => {
             let r = engine.execute(cmd);
             return artifact::emit(engine, cmd, r, term_flag);
@@ -3894,6 +3897,8 @@ fn validate_trade_args(args: &[String]) -> Result<(), String> {
     let second = args.get(1).map(String::as_str);
     match (first, second) {
         (Some("approve"), _) => validate_strict_args(&args[1..], &[], 1),
+        (Some("live-check"), _) => validate_strict_args(&args[1..], &["--symbols", "--seconds"], 0),
+        (Some("live" | "ctl" | "goal"), _) => trade_run::validate_args(args),
         (Some("paper"), Some("demo")) => validate_strict_args(&args[2..], &[], 0),
         (Some("paper"), Some("open" | "status" | "kill")) => {
             require_exact(&args[2..], &[], &[], 2, &[])
@@ -4801,18 +4806,11 @@ fn run_secret_mode(args: &[String]) -> ExitCode {
                 );
             };
             let field = opt("--field").unwrap_or_default();
-            let mut raw = String::new();
-            if io::Read::read_to_string(&mut io::stdin().lock(), &mut raw).is_err() {
-                return fail(
-                    &mut out,
-                    "MALFORMED_INPUT",
-                    "secret value unreadable on stdin",
-                );
-            }
-            // One trailing newline is framing, not part of the value.
-            let value = raw.strip_suffix('\n').unwrap_or(&raw);
-            let value = value.strip_suffix('\r').unwrap_or(value);
-            match secret::put_secret(&dir, &id, &host, &field, value) {
+            let value = match secret::read_secret_value() {
+                Ok(v) => v,
+                Err(code) => return fail(&mut out, &code, "secret put refused"),
+            };
+            match secret::put_secret(&dir, &id, &host, &field, &value) {
                 Ok(meta) => {
                     write_json_line(
                         &mut out,
@@ -5601,8 +5599,15 @@ fn main() -> ExitCode {
             } else if opts.trade_args.first().map(String::as_str) == Some("approve") {
                 human_approval::command::run_trade_approve(
                     &opts.trade_args[1..],
-                    human_approval::plan_json::decode,
+                    trade_run::decode_for_approval,
                 )
+            } else if matches!(
+                opts.trade_args.first().map(String::as_str),
+                Some("live" | "ctl" | "goal")
+            ) {
+                trade_run::run_cli(&opts.trade_args)
+            } else if opts.trade_args.first().map(String::as_str) == Some("live-check") {
+                upstox_live::run_self_check_cli(&opts.trade_args[1..])
             } else if opts.trade_args.first().map(String::as_str) == Some("gym") {
                 gym::run_gym_mode(&opts.trade_args[1..])
             } else if opts.trade_args.first().map(String::as_str) == Some("feed") {
