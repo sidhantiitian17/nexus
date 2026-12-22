@@ -6,8 +6,9 @@
 //! [`ConsentHold::on_paused`]: every non-safe method (and GET/HEAD/
 //! OPTIONS while a `consent_arm` window is active) is held, still
 //! paused inside Chrome, as a [`CanonicalRequest`] with its digest.
-//! Nothing reaches the server until a human-approved token from the
-//! existing `consent_approve` op verifies against that exact digest.
+//! Nothing reaches the server until a token that a person signed (see
+//! `human_approval`) verifies against that exact digest, or until the
+//! request fits a whole run that a person approved before it started.
 //!
 //! Ops (engine dispatch, all need Chrome):
 //! - `consent_hold {on?: bool, holdTtlMs?: u64}`: turn hold mode on
@@ -23,6 +24,17 @@
 //!   bytes (page JS changed the body or URL) is `CONSENT_DIGEST_MISMATCH`
 //!   and the request stays held; a used token is `CONSENT_REPLAYED`.
 //! - `consent_deny {heldId}`: `Fetch.failRequest` (BlockedByClient).
+//! - `consent_run {planFile, approvalFile}`: opens a run that a person
+//!   signed (`nexus approve run <planFile>`). From then on a paused request
+//!   that fits the plan continues at once, unchanged, with its audit line
+//!   already on disk; every other one is held as before, with the reason in
+//!   `runCode`. It opens nothing without that signature, so agents may call
+//!   it. The run ends with hold mode, a reset or the browser.
+//!
+//! Field names in a run's plan say where the value travels:
+//! `query.<name>`, `form.<name>`, `json.<path>`, and `header.<name>` for any
+//! header that Chrome does not add by itself. A plan that does not name a
+//! header therefore does not let it through.
 //!
 //! One Fetch owner: `cdp.rs::answer_paused` stays the single place that
 //! answers pauses. In bundle mode the bundle egress guard decides first
@@ -62,17 +74,20 @@
 //!   nothing, but the token is then spent.
 //! - Redirect hops arrive as new paused requests; a non-safe redirect
 //!   hop is held again and needs its own approval.
+//! - A request released by a run gets no `Idempotency-Key`: Chrome sends the
+//!   bytes it paused. How the server answered is not recorded either, so the
+//!   audit file shows the release as still in flight.
 //!
 //! Paybridge (design note, not wired): `paybridge` already owns a
 //! persistent key, a journal and the outbox. It can sit on this layer by
 //! treating a held checkout request as its wire request: use the held
-//! digest as the action hash it journals, issue the approval from its
-//! own mandate check instead of a human `consent_approve`, and record
-//! the release's `Idempotency-Key` as its outbox key before calling
+//! digest as the action hash it journals, and record the release's `Idempotency-Key` as its outbox key before calling
 //! `consent_release`, so a crash after release is reconciled by key
 //! rather than re-sent.
 
 use crate::consent::{self, CanonicalRequest, ConsentAuthority};
+use crate::human_approval::{self, files, runs::OpenRun};
+use crate::tradecore::grant::{Decision, StepRequest};
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
 
@@ -94,6 +109,65 @@ pub struct HeldRequest {
     pub resource_type: String,
     pub held_at_ms: u64,
     pub body_available: bool,
+    /// Why an open run did not let this request through.
+    pub run_code: Option<&'static str>,
+}
+
+/// Headers that Chrome adds by itself. Any other one was set by the page and
+/// can change what the request means, so a plan must name it.
+fn chrome_header(name: &str) -> bool {
+    matches!(
+        name,
+        "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "cache-control"
+            | "content-length"
+            | "content-type"
+            | "cookie"
+            | "dnt"
+            | "origin"
+            | "pragma"
+            | "priority"
+            | "referer"
+            | "upgrade-insecure-requests"
+            | "user-agent"
+    ) || name.starts_with("sec-")
+}
+
+/// The step that `params` really is, read from the paused bytes alone. The
+/// step id is left empty: which step it is, the plan decides.
+fn step_from_paused(params: &Value, req: &CanonicalRequest) -> Result<StepRequest, CErr> {
+    const UNREADABLE: CErr = "CONSENT_RUN_UNREADABLE";
+    let url = url::Url::parse(&req.url).map_err(|_| UNREADABLE)?;
+    let decoded = consent::decode_fields(req);
+    if decoded.opaque {
+        return Err(UNREADABLE);
+    }
+    let mut fields = Vec::new();
+    for f in decoded.fields.iter().filter(|f| f.source != "header") {
+        // Characters that were escaped for display are no longer the value.
+        if [&f.name, &f.value].iter().any(|s| s.contains("\\u{")) {
+            return Err(UNREADABLE);
+        }
+        fields.push((format!("{}.{}", f.source, f.name), f.value.clone()));
+    }
+    let headers = params["request"]["headers"].as_object();
+    for (name, value) in headers.into_iter().flatten() {
+        let name = name.to_ascii_lowercase();
+        if !chrome_header(&name) {
+            let value = value.as_str().ok_or(UNREADABLE)?;
+            fields.push((format!("header.{name}"), value.to_string()));
+        }
+    }
+    Ok(StepRequest {
+        step_id: String::new(),
+        method: req.method.clone(),
+        origin: url.origin().ascii_serialization(),
+        path: url.path().to_string(),
+        fields,
+        wire_digest: human_approval::unhex32(&req.digest()).ok_or(UNREADABLE)?,
+    })
 }
 
 /// W4: whether hold mode must come back after a cold (re)launch.
@@ -190,6 +264,9 @@ pub struct ConsentHold {
     pub failed_closed: u64,
     pub cancelled: u64,
     cancelled_ids: std::collections::VecDeque<u64>,
+    run: Option<OpenRun>,
+    /// Requests that an open run let through without waiting.
+    pub run_released: u64,
 }
 
 impl Default for ConsentHold {
@@ -293,6 +370,53 @@ impl ConsentHold {
             failed_closed: 0,
             cancelled: 0,
             cancelled_ids: std::collections::VecDeque::new(),
+            run: None,
+            run_released: 0,
+        }
+    }
+
+    /// One run at a time; a finished one may be replaced.
+    pub fn set_run(&mut self, run: OpenRun) {
+        self.run = Some(run);
+    }
+
+    pub fn run_active(&self, now: u64) -> bool {
+        self.run.as_ref().is_some_and(|r| !r.finished(now))
+    }
+
+    fn run_json(&self, now: u64) -> Value {
+        self.run.as_ref().map_or(Value::Null, |r| {
+            let (plan, spent) = (r.plan(), r.spent());
+            json!({
+                "runId": plan.run_id,
+                "active": !r.finished(now),
+                "released": self.run_released,
+                "expiresAtMs": plan.expires_at_ms,
+                "spent": { "amountPaise": spent.amount_paise, "qty": spent.qty, "count": spent.count },
+                "caps": { "amountPaise": plan.caps.amount_paise, "qty": plan.caps.qty,
+                          "count": plan.caps.count.min(plan.max_steps) },
+            })
+        })
+    }
+
+    /// `Ok` when the open run covers this request and says so on disk.
+    fn try_run(
+        &mut self,
+        params: &Value,
+        req: &CanonicalRequest,
+        body_available: bool,
+        now: u64,
+    ) -> Result<(), Option<CErr>> {
+        let run = self.run.as_mut().ok_or(None)?;
+        if !body_available {
+            return Err(Some("CONSENT_BODY_UNAVAILABLE"));
+        }
+        match run.release(step_from_paused(params, req).map_err(Some)?, now) {
+            Decision::Released { .. } => {
+                self.run_released += 1;
+                Ok(())
+            }
+            Decision::Held { code } => Err(Some(code)),
         }
     }
 
@@ -306,6 +430,11 @@ impl ConsentHold {
             .iter()
             .find(|h| h.id == id)
             .map(|h| (h.request_id.clone(), h.session.clone()))
+    }
+
+    fn digest_of(&self, id: u64) -> Option<String> {
+        let h = self.held.iter().find(|h| h.id == id)?;
+        Some(h.canonical.digest())
     }
 
     /// Chrome dropped the paused request `request_id` (page navigated
@@ -364,6 +493,11 @@ impl ConsentHold {
                 return PausedDecision::Fail("CONSENT_UNCANONICAL");
             }
         };
+        let run_code = match self.try_run(params, &canonical, body_available, now) {
+            // Continued unchanged: Chrome sends the very bytes read above.
+            Ok(()) => return PausedDecision::Continue,
+            Err(code) => code,
+        };
         if self.held.len() >= MAX_HELD {
             self.failed_closed += 1;
             return PausedDecision::Fail("CONSENT_HOLD_FULL");
@@ -383,6 +517,7 @@ impl ConsentHold {
                 .to_string(),
             held_at_ms: now,
             body_available,
+            run_code,
         });
         PausedDecision::Held(id)
     }
@@ -416,6 +551,9 @@ impl ConsentHold {
 
     /// Fails everything (hold mode off).
     pub fn deny_all(&mut self) -> Vec<Reply> {
+        if let Some(run) = &mut self.run {
+            run.revoke(consent::now_ms());
+        }
         let all = std::mem::take(&mut self.held);
         self.denied += all.len() as u64;
         all.iter().map(Self::fail_reply).collect()
@@ -492,11 +630,43 @@ fn op_err(code: &'static str) -> OpErr {
         "CONSENT_EXPIRED" => "Approval expired",
         "CONSENT_TOKEN_INVALID" => "Approval token is not valid",
         "CONSENT_OPAQUE_REQUIRES_RAW" => "Opaque request needs raw-digest approval",
+        "CONSENT_NO_APPROVER" => {
+            "No trusted approver key; a person must run: sudo -k nexus approve init"
+        }
+        "CONSENT_RUN_ACTIVE" => "An approved run is already open",
         "CONSENT_HOLD_FAILED" => "Could not enable the Fetch hold",
         "CONSENT_SEND_OUTCOME_UNKNOWN" => "Release outcome unknown; not retried",
         _ => "Consent operation refused",
     };
     (code, msg.to_string())
+}
+
+fn read_file(obj: &Map<String, Value>, key: &str, max: u64) -> Result<Vec<u8>, OpErr> {
+    let path = obj
+        .get(key)
+        .and_then(Value::as_str)
+        .ok_or(("MISSING_PARAM", format!("Missing string param \"{key}\"")))?;
+    let user = files::User::me().ok_or_else(|| op_err("HUMAN_USER_UNKNOWN"))?;
+    files::read_named(&user, std::path::Path::new(path), max).map_err(run_err)
+}
+
+fn run_err(r: crate::tradecore::types::Refusal) -> OpErr {
+    (r.code, r.detail)
+}
+
+/// Opens a run that a person signed. The signature is checked against the
+/// root-owned key, so an agent that calls this gains nothing by itself.
+fn open_run(obj: &Map<String, Value>, now: u64) -> Result<OpenRun, OpErr> {
+    let plan = read_file(obj, "planFile", files::MAX_PENDING)?;
+    let approval = read_file(obj, "approvalFile", files::MAX_APPROVAL)?;
+    let plan = human_approval::plan_json::decode(&plan)
+        .map_err(run_err)?
+        .plan;
+    let approval = human_approval::RunApprovalFile::decode(&approval).map_err(run_err)?;
+    let verifier =
+        human_approval::load_trusted_verifier().map_err(|_| op_err("CONSENT_NO_APPROVER"))?;
+    let user = files::User::me().ok_or_else(|| op_err("HUMAN_USER_UNKNOWN"))?;
+    OpenRun::open(&user, plan, &approval, &verifier, now).map_err(run_err)
 }
 
 fn req_u64(obj: &Map<String, Value>, key: &str) -> Result<u64, OpErr> {
@@ -565,7 +735,7 @@ pub fn rearm_after_reset(
 }
 
 /// Engine dispatch for `consent_hold`, `consent_held`,
-/// `consent_release` and `consent_deny`.
+/// `consent_release`, `consent_deny` and `consent_run`.
 pub fn handle_op(
     chrome: &mut crate::cdp::Chrome,
     op: &str,
@@ -623,6 +793,16 @@ pub fn handle_op(
         return Err(op_err("CONSENT_HOLD_OFF"));
     }
     match op {
+        "consent_run" => {
+            let hold = chrome
+                .consent_hold_mut()
+                .ok_or(op_err("CONSENT_HOLD_OFF"))?;
+            if hold.run_active(now) {
+                return Err(op_err("CONSENT_RUN_ACTIVE"));
+            }
+            hold.set_run(open_run(obj, now)?);
+            Ok(json!({ "opened": true, "run": hold.run_json(now) }))
+        }
         "consent_held" => {
             let wait = obj
                 .get("waitMs")
@@ -655,8 +835,12 @@ pub fn handle_op(
             let hold = chrome.consent_hold().ok_or(op_err("CONSENT_HOLD_OFF"))?;
             let mut list = Vec::new();
             for h in hold.held() {
-                let p =
-                    consent::with_authority(|a| a.preview(&h.canonical, now)).map_err(op_err)?;
+                let (p, approval) = consent::with_authority(|a| {
+                    let p = a.preview(&h.canonical, now);
+                    let ask = h.body_available.then(|| a.ask_human(&h.canonical, now));
+                    (p, ask)
+                })
+                .map_err(op_err)?;
                 let headers: Vec<Value> = h
                     .canonical
                     .headers
@@ -673,6 +857,8 @@ pub fn handle_op(
                     "opaqueReason": if h.body_available { Value::from(p.decoded.opaque_reason) } else { Value::from("body_unavailable") },
                     "approvable": if !h.body_available { "deny_only" } else if p.decoded.opaque { "raw_digest_only" } else { "fields" },
                     "fields": p.decoded.fields.iter().map(|f| json!({"source": f.source, "name": f.name, "value": f.value})).collect::<Vec<_>>(),
+                    "approval": approval,
+                    "runCode": h.run_code,
                     "headers": headers,
                     "droppedHeaders": h.dropped,
                     "bodyBytes": h.canonical.body.len(),
@@ -687,6 +873,7 @@ pub fn handle_op(
                 "expired": hold.expired,
                 "failedClosed": hold.failed_closed,
                 "cancelled": hold.cancelled,
+                "run": hold.run_json(now),
             }))
         }
         "consent_release" => {
@@ -714,6 +901,7 @@ pub fn handle_op(
             ) {
                 return Err(op_err("CONSENT_SEND_OUTCOME_UNKNOWN"));
             }
+            consent::with_authority(|a| a.done_with(&rel.digest)).map_err(op_err)?;
             Ok(json!({
                 "released": true,
                 "heldId": id,
@@ -727,7 +915,11 @@ pub fn handle_op(
             let hold = chrome
                 .consent_hold_mut()
                 .ok_or(op_err("CONSENT_HOLD_OFF"))?;
+            let digest = hold.digest_of(id);
             let r = hold.deny(id).map_err(op_err)?;
+            if let Some(d) = digest {
+                consent::with_authority(|a| a.done_with(&d)).map_err(op_err)?;
+            }
             chrome.reply_detached(r.method, r.params, r.session.as_deref());
             Ok(json!({ "denied": true, "heldId": id }))
         }

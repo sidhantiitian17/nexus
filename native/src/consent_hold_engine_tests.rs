@@ -46,6 +46,7 @@ fn consent_ops_denied_by_default_and_grantable_in_bundle() {
         "consent_held",
         "consent_release",
         "consent_deny",
+        "consent_run",
     ] {
         let err = plain.bundle_gate(op, &obj, 5000).unwrap_err();
         assert_eq!(err.code, "BUNDLE_NOT_ALLOWED", "op={op}");
@@ -218,12 +219,9 @@ fn consent_hold_in_chrome_releases_exactly_once_with_idempotency_key() {
     );
 
     let digest = first["digest"].as_str().unwrap().to_string();
-    let ap = ok(
-        &mut engine,
-        json!({"id": "a", "op": "consent_approve", "digest": digest, "label": "Buy book for 10", "ttlMs": 60000}),
-    );
-    let token = ap["token"].as_str().unwrap().to_string();
-    let key = ap["idempotencyKey"].as_str().unwrap().to_string();
+    let ap = crate::consent::test_approve(&digest, "Buy book for 10", 60_000);
+    let token = ap.token;
+    let key = ap.idempotency_key;
 
     // 2. Page JS changes the body after preview: the old approval is refused.
     eval(
@@ -374,12 +372,13 @@ fn consent_hold_navigating_form_submit_in_chrome() {
     assert_eq!(list.len(), 1, "{list:?}");
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(effect_count(&effects), 0);
-    let ap = ok(
-        &mut engine,
-        json!({"id": "a", "op": "consent_approve", "digest": list[0]["digest"], "label": "Buy book for 10", "ttlMs": 60000}),
+    let ap = crate::consent::test_approve(
+        list[0]["digest"].as_str().unwrap(),
+        "Buy book for 10",
+        60_000,
     );
-    let token = ap["token"].as_str().unwrap().to_string();
-    let key = ap["idempotencyKey"].as_str().unwrap().to_string();
+    let token = ap.token;
+    let key = ap.idempotency_key;
     let rel = ok(
         &mut engine,
         json!({"id": "r", "op": "consent_release", "heldId": list[0]["heldId"], "token": token}),
@@ -491,11 +490,8 @@ fn consent_hold_cancelled_navigation_release_sends_nothing_in_chrome() {
     });
     assert!(moved, "page did not navigate away");
 
-    let ap = ok(
-        &mut engine,
-        json!({"id": "a", "op": "consent_approve", "digest": digest, "label": "Buy book for 10", "ttlMs": 60000}),
-    );
-    let token = ap["token"].as_str().unwrap().to_string();
+    let ap = crate::consent::test_approve(digest.as_str().unwrap(), "Buy book for 10", 60_000);
+    let token = ap.token;
     let rel = engine.execute(&json!({"id": "r", "op": "consent_release",
         "heldId": held_id, "token": token}));
     assert_eq!(rel["error"]["code"], "CONSENT_REQUEST_CANCELLED", "{rel}");
@@ -582,4 +578,140 @@ fn consent_hold_rearmed_after_cold_relaunch_in_chrome() {
     engine.chrome.take().unwrap().close();
     navigate_fixture(&mut engine, port);
     assert!(engine.chrome.as_ref().unwrap().consent_hold().is_none());
+}
+
+/// A person approves a whole run before it starts. In-plan requests reach
+/// the server with no hold and no token; the others wait as always.
+#[test]
+fn consent_run_in_chrome_releases_in_plan_requests_without_waiting() {
+    if crate::cdp::running_as_root() {
+        eprintln!("skip: Chrome refuses root; run via nobody-test.sh");
+        return;
+    }
+    use crate::human_approval::{self, tests::Fixture};
+    let fx = Fixture::new();
+    let (port, effects) = fixture();
+    let (other_port, other_effects) = fixture();
+    let mut engine = Engine::new();
+    navigate_fixture(&mut engine, port);
+    ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+
+    let plan = human_approval::tests::plan("chrome", &format!("http://127.0.0.1:{port}"));
+    let (plan_file, approval) = fx.approved_run(&plan);
+    let run =
+        json!({"id": "g", "op": "consent_run", "planFile": plan_file, "approvalFile": approval});
+    // An agent's own signature opens nothing.
+    let forged = fx.home.join("forged.json");
+    let key = human_approval::SigningKey::throwaway();
+    let by_agent = human_approval::RunApprovalFile::sign(&plan, &key).unwrap();
+    std::fs::write(&forged, serde_json::to_vec(&by_agent).unwrap()).unwrap();
+    let mut bad = run.clone();
+    bad["approvalFile"] = json!(forged);
+    let r = engine.execute(&bad);
+    assert_eq!(r["error"]["code"], "GRANT_BAD_SIGNATURE", "{r}");
+    eval(&mut engine, "send()");
+    let list = held(&mut engine, 1);
+    assert_eq!(list.len(), 1, "a refused run must change nothing");
+    ok(
+        &mut engine,
+        json!({"id": "d", "op": "consent_deny", "heldId": list[0]["heldId"]}),
+    );
+
+    let opened = ok(&mut engine, run.clone());
+    assert_eq!(opened["run"]["runId"], "chrome");
+    let set =
+        |amount: &str| format!("document.querySelector('[name=amount]').value='{amount}'; send()");
+    for (n, amount) in ["10", "12"].into_iter().enumerate() {
+        eval(&mut engine, &set(amount));
+        assert!(pump_until(&mut engine, 5000, |_| effect_count(&effects) > n));
+        let r = ok(&mut engine, json!({"id": "h", "op": "consent_held"}));
+        assert_eq!(r["count"], 0, "an in-plan request had to wait: {r}");
+        assert_eq!(r["run"]["released"], n + 1);
+    }
+    let bodies: Vec<String> = effects
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.0.clone())
+        .collect();
+    assert_eq!(bodies, ["item=book&amount=10", "item=book&amount=12"]);
+
+    // Over the cap (22 of 25 is spent), and to another origin.
+    eval(&mut engine, &set("4"));
+    eval(
+        &mut engine,
+        &format!(
+            "fetch('http://127.0.0.1:{other_port}/submit', {{method: 'POST', \
+             body: new URLSearchParams('item=book&amount=1')}}).catch(() => {{}})"
+        ),
+    );
+    let list = held(&mut engine, 2);
+    let codes: Vec<&str> = list.iter().filter_map(|h| h["runCode"].as_str()).collect();
+    assert_eq!(codes, ["GRANT_CAP_AMOUNT", "GRANT_ORIGIN"], "{list:?}");
+    std::thread::sleep(Duration::from_millis(300));
+    held(&mut engine, 2);
+    assert_eq!(
+        (effect_count(&effects), effect_count(&other_effects)),
+        (2, 0)
+    );
+
+    let r = engine.execute(&run);
+    assert_eq!(r["error"]["code"], "CONSENT_RUN_ACTIVE", "{r}");
+    ok(
+        &mut engine,
+        json!({"id": "o", "op": "consent_hold", "on": false}),
+    );
+    ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+    let r = engine.execute(&run);
+    assert_eq!(r["error"]["code"], "GRANT_REPLAYED", "{r}");
+    eval(&mut engine, &set("1"));
+    assert_eq!(
+        held(&mut engine, 1).len(),
+        1,
+        "a closed run let a request go"
+    );
+    assert_eq!(effect_count(&effects), 2);
+}
+
+/// An approved run is no way round the permission bundle.
+#[test]
+fn consent_run_in_chrome_never_beats_the_bundle_guard() {
+    if crate::cdp::running_as_root() {
+        eprintln!("skip: Chrome refuses root; run via nobody-test.sh");
+        return;
+    }
+    use crate::human_approval::{self, tests::Fixture};
+    let fx = Fixture::new();
+    let (port, effects) = fixture();
+    let (mut engine, _dir) = bundle_engine(&["navigate", "consent"]);
+    engine.current_host = None;
+    engine.current_url = None;
+    navigate_fixture(&mut engine, port);
+    ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
+    // The bundle covers 127.0.0.1 only; the person approved localhost.
+    let plan = human_approval::tests::plan("bundle", &format!("http://localhost:{port}"));
+    let (plan_file, approval) = fx.approved_run(&plan);
+    ok(
+        &mut engine,
+        json!({"id": "g", "op": "consent_run", "planFile": plan_file, "approvalFile": approval}),
+    );
+    eval(
+        &mut engine,
+        &format!(
+            "fetch('http://localhost:{port}/submit', {{method: 'POST', \
+             body: new URLSearchParams('item=book&amount=1')}}) \
+             .catch(() => {{ document.title = 'blocked'; }})"
+        ),
+    );
+    let blocked = pump_until(&mut engine, 5000, |e| {
+        eval_value(e, "document.title") == "blocked"
+    });
+    assert!(blocked, "the foreign request was not blocked");
+    let r = ok(&mut engine, json!({"id": "h", "op": "consent_held"}));
+    assert_eq!(
+        (&r["count"], &r["run"]["released"]),
+        (&json!(0), &json!(0)),
+        "{r}"
+    );
+    assert_eq!(effect_count(&effects), 0);
 }

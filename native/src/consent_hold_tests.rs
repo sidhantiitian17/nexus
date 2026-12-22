@@ -250,3 +250,138 @@ fn hold_memory_across_cold_relaunch() {
     m.forget();
     assert_eq!(m.pending_rearm(), None);
 }
+
+// ---------- a run that a person approved before it started ----------
+
+fn open_run_for(fx: &human_approval::tests::Fixture, id: &str, origin: &str) -> OpenRun {
+    let plan = human_approval::tests::plan(id, origin);
+    let (plan, approval) = fx.approved_run(&plan);
+    let mut obj = Map::new();
+    obj.insert("planFile".into(), json!(plan));
+    obj.insert("approvalFile".into(), json!(approval));
+    open_run(&obj, consent::now_ms()).unwrap()
+}
+
+#[test]
+fn approved_run_lets_only_fitting_bytes_through_and_logs_first() {
+    let fx = human_approval::tests::Fixture::new();
+    let mut h = ConsentHold::default();
+    let now = consent::now_ms();
+    let url = "http://127.0.0.1:81/submit";
+    let good = |amount: &str| {
+        let body = format!("item=book&amount={amount}");
+        paused("r", "POST", url, Some(&body))
+    };
+    // Without a run even a harmless request waits.
+    assert_eq!(
+        h.on_paused(None, &good("5"), false, now),
+        PausedDecision::Held(1)
+    );
+    assert_eq!(h.held()[0].run_code, None);
+
+    h.set_run(open_run_for(&fx, "unit", "http://127.0.0.1:81"));
+    assert!(h.run_active(now));
+    let log = fx.home.join(".nexus/approvals/runs/unit.grant");
+    let released = || {
+        let text = std::fs::read_to_string(&log).unwrap();
+        text.matches(" released ").count()
+    };
+    assert_eq!(
+        h.on_paused(None, &good("5"), false, now),
+        PausedDecision::Continue
+    );
+    assert_eq!((released(), h.run_released, h.held().len()), (1, 1, 1));
+
+    let mut held = |params: &Value, code: &str| {
+        let d = h.on_paused(None, params, false, now);
+        assert!(matches!(d, PausedDecision::Held(_)), "{code}: {d:?}");
+        assert_eq!(h.held().last().unwrap().run_code, Some(code));
+    };
+    held(&good("21"), "GRANT_FIELD_BOUND");
+    held(&good("05"), "GRANT_FIELD_BOUND");
+    held(
+        &paused("r", "PUT", url, Some("item=book&amount=5")),
+        "GRANT_METHOD",
+    );
+    for other in [
+        "http://127.0.0.1:82/submit",
+        "https://127.0.0.1:81/submit",
+        "http://evil.test/submit",
+    ] {
+        held(
+            &paused("r", "POST", other, Some("item=book&amount=5")),
+            "GRANT_ORIGIN",
+        );
+    }
+    let place = "http://127.0.0.1:81/submit/x";
+    held(
+        &paused("r", "POST", place, Some("item=book&amount=5")),
+        "GRANT_PATH",
+    );
+    for body in ["item=book&amount=5&to=me", "item=book&amount=5&amount=6"] {
+        held(&paused("r", "POST", url, Some(body)), "GRANT_EXTRA_FIELD");
+    }
+    // The same name somewhere else in the request is another field.
+    let query = "http://127.0.0.1:81/submit?amount=5";
+    held(
+        &paused("r", "POST", query, Some("item=book&amount=5")),
+        "GRANT_EXTRA_FIELD",
+    );
+    held(
+        &paused("r", "POST", query, Some("item=book")),
+        "GRANT_EXTRA_FIELD",
+    );
+    // A header that the page set can change what the request means.
+    let mut odd = good("5");
+    odd["request"]["headers"]["X-HTTP-Method-Override"] = json!("DELETE");
+    held(&odd, "GRANT_EXTRA_FIELD");
+    let mut packed = good("5");
+    packed["request"]["headers"]["Content-Encoding"] = json!("gzip");
+    held(&packed, "CONSENT_RUN_UNREADABLE");
+    held(
+        &paused("r", "POST", url, Some("item=book&amount=5%E2%80%8B")),
+        "CONSENT_RUN_UNREADABLE",
+    );
+    let mut unseen = paused("r", "POST", url, None);
+    unseen["request"]["hasPostData"] = json!(true);
+    held(&unseen, "CONSENT_BODY_UNAVAILABLE");
+    assert_eq!(released(), 1, "a held request must not be counted");
+
+    // 5 of 25 is spent: 20 more fit, then nothing.
+    assert_eq!(
+        h.on_paused(None, &good("20"), false, now),
+        PausedDecision::Continue
+    );
+    let d = h.on_paused(None, &good("1"), false, now);
+    assert!(matches!(d, PausedDecision::Held(_)));
+    assert_eq!(h.held().last().unwrap().run_code, Some("GRANT_CAP_AMOUNT"));
+    assert_eq!(released(), 2);
+}
+
+#[test]
+fn a_run_ends_with_hold_mode_and_with_its_time() {
+    let fx = human_approval::tests::Fixture::new();
+    let now = consent::now_ms();
+    let post = paused(
+        "r",
+        "POST",
+        "http://127.0.0.1:81/submit",
+        Some("item=book&amount=1"),
+    );
+    let mut h = ConsentHold::default();
+    h.set_run(open_run_for(&fx, "late", "http://127.0.0.1:81"));
+    let late = now + 120_000;
+    assert!(!h.run_active(late));
+    let d = h.on_paused(None, &post, false, late);
+    assert!(matches!(d, PausedDecision::Held(_)));
+    assert_eq!(h.held()[0].run_code, Some("GRANT_EXPIRED"));
+
+    let mut h = ConsentHold::default();
+    h.set_run(open_run_for(&fx, "off", "http://127.0.0.1:81"));
+    h.deny_all();
+    let d = h.on_paused(None, &post, false, now);
+    assert!(matches!(d, PausedDecision::Held(_)));
+    assert_eq!(h.held()[0].run_code, Some("GRANT_REVOKED"));
+    let log = fx.home.join(".nexus/approvals/runs/off.grant");
+    assert!(std::fs::read_to_string(log).unwrap().contains(" revoked "));
+}

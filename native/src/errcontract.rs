@@ -364,6 +364,88 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "human_approval",
             "Ask the human operator to approve outside the agent channel.",
         ),
+        // Reasons why a root command of human_approval refused, or why this
+        // machine has no approver yet. All of them are the person's to fix.
+        "CONSENT_NO_APPROVER"
+        | "HUMAN_ROOT_REQUIRED"
+        | "HUMAN_SUDO_REQUIRED"
+        | "HUMAN_SUDO_CACHED"
+        | "HUMAN_SUDO_NOT_PROTECTED"
+        | "HUMAN_SUDO_CHECK_FAILED"
+        | "HUMAN_BINARY_NOT_TRUSTED"
+        | "HUMAN_TTY_REQUIRED"
+        | "HUMAN_KEY_EXISTS"
+        | "HUMAN_KEY_NOT_TRUSTED"
+        | "HUMAN_KEY_INVALID"
+        | "HUMAN_KEY_IO"
+        | "HUMAN_CODE_WRONG"
+        | "HUMAN_USER_SWITCH"
+        | "HUMAN_USER_UNKNOWN" => spec(
+            false,
+            "human_approval",
+            "A person must do this in their own terminal; an agent must not try.",
+        ),
+        "HUMAN_BAD_CODE"
+        | "HUMAN_PENDING_NOT_FOUND"
+        | "HUMAN_PENDING_UNSAFE"
+        | "HUMAN_PENDING_INVALID"
+        | "HUMAN_TEXT_TOO_LONG"
+        | "HUMAN_APPROVAL_INVALID"
+        | "GRANT_PLAN_INVALID"
+        | "GRANT_ORIGIN" => spec(
+            false,
+            "fix_input",
+            "Correct the plan or file; a changed plan needs its own human approval.",
+        ),
+        // A run that cannot open: nothing was released by it.
+        "GRANT_UNSIGNED"
+        | "GRANT_BAD_SIGNATURE"
+        | "GRANT_PLAN_MISMATCH"
+        | "GRANT_EXPIRED"
+        | "GRANT_REPLAYED"
+        | "HUMAN_EXPIRED" => spec(
+            false,
+            "request_new_human_approval",
+            "This approval opens nothing; make a new plan and ask the human again.",
+        ),
+        "GRANT_NOT_YET" => spec(
+            false,
+            "wait_for_start",
+            "The approved run has not started yet; open it after its start time.",
+        ),
+        "GRANT_RECORD" | "HUMAN_RUN_STATE" | "HUMAN_FILE_WRITE" => spec(
+            false,
+            "inspect_approval_state",
+            "The approval state on disk is missing or damaged; a person must look at it.",
+        ),
+        // Why an open run held a request (`runCode`): outside the plan.
+        "GRANT_METHOD"
+        | "GRANT_PATH"
+        | "GRANT_EXTRA_FIELD"
+        | "GRANT_MISSING_FIELD"
+        | "GRANT_FIELD_BOUND"
+        | "GRANT_DIGEST"
+        | "GRANT_CAP_AMOUNT"
+        | "GRANT_CAP_QTY"
+        | "GRANT_CAP_COUNT"
+        | "GRANT_STEP_ORDER"
+        | "GRANT_STEP_USED"
+        | "GRANT_STEP_UNKNOWN"
+        | "GRANT_REVOKED" => spec(
+            false,
+            "request_new_human_approval",
+            "The approved run does not cover this request; it is held for its own approval.",
+        ),
+        "CONSENT_RUN_ACTIVE" => spec(
+            false,
+            "use_open_run",
+            "A run is open already; use it, or turn hold mode off to end it.",
+        ),
+        "CONSENT_RUN_UNREADABLE" => spec(
+            false,
+            "request_new_human_approval",
+            "The run cannot read this request; it is held for its own human approval.",
+        ),
         "CONSENT_NOT_PREVIEWED" => spec(
             false,
             "preview_then_request_approval",
@@ -757,6 +839,31 @@ mod tests {
             "consent_hold_engine_tests.rs",
             include_str!("consent_hold_engine_tests.rs"),
         ),
+        ("human_approval.rs", include_str!("human_approval.rs")),
+        (
+            "human_approval/command.rs",
+            include_str!("human_approval/command.rs"),
+        ),
+        (
+            "human_approval/consent_request.rs",
+            include_str!("human_approval/consent_request.rs"),
+        ),
+        (
+            "human_approval/files.rs",
+            include_str!("human_approval/files.rs"),
+        ),
+        (
+            "human_approval/host.rs",
+            include_str!("human_approval/host.rs"),
+        ),
+        (
+            "human_approval/keys.rs",
+            include_str!("human_approval/keys.rs"),
+        ),
+        (
+            "human_approval/plan_json.rs",
+            include_str!("human_approval/plan_json.rs"),
+        ),
         ("deadline.rs", include_str!("deadline.rs")),
         ("deadline_sched.rs", include_str!("deadline_sched.rs")),
         (
@@ -773,8 +880,10 @@ mod tests {
     const NOT_ERROR_CODES: &[&str] = &[
         "CARGO_PKG_VERSION",
         "NEXUS_NO_CPU_TRIM",
+        "LC_ALL",
         "NX_COLD_ITERS",
         "NX_WARM_ITERS",
+        "SUDO_UID",
     ];
 
     /// `"UPPER_SNAKE"` literals (at least one `_`) in `src`.
