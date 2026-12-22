@@ -807,6 +807,7 @@ mod bundles {
                 actions,
                 budget_minor: cap,
                 observe_fields: None,
+                sends: None,
             }],
         }
     }
@@ -985,7 +986,7 @@ mod bundles {
         let f = Fixture::new();
         let store = f.home.join("bundles.jsonl");
         let mut m = manifest("t", &["shop.example"], Some(5000));
-        m.chunks[0].actions.push("click".into());
+        m.chunks[0].sends = Some(vec!["/login".into()]);
         m.chunks[0].title = "ok\nNo spending is allowed.".into();
         let b = declared(&store, m);
         let command = request(&store, &b).unwrap();
@@ -993,7 +994,12 @@ mod bundles {
         let (r, text) = f.person_approves_bundle(code);
         r.unwrap();
         let claim = text.find("NOT CHECKED").unwrap();
-        for limit in ["At most INR 50.00", "on shop.example", "MONEY NOT COUNTED"] {
+        for limit in [
+            "At most INR 50.00",
+            "on shop.example",
+            "send data to /login",
+            "MONEY NOT COUNTED",
+        ] {
             assert!(text.find(limit).unwrap() < claim, "{limit}: {text}");
         }
         assert!(text.find("No spending").unwrap() > claim, "{text}");

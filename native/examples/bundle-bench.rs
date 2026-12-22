@@ -44,6 +44,7 @@ fn manifest() -> Manifest {
                 actions: vec!["navigate".into(), "discover".into(), "fill".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             },
             Chunk {
                 title: "Payment".into(),
@@ -51,6 +52,7 @@ fn manifest() -> Manifest {
                 actions: vec!["click".into(), "spend".into()],
                 budget_minor: Some(150_000),
                 observe_fields: None,
+                sends: None,
             },
         ],
     }

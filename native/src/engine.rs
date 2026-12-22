@@ -553,6 +553,25 @@ const JS_PAY_READ: &str = r#"function(amountSel, targetSel) {
 
 /// PAY-01: confirmation marker check (element exists and its
 /// whitespace-normalized text contains the needle).
+/// Chrome does not let us pause a web socket like a request, and an order can
+/// travel over one. So a page gets one only at a path that the person allowed.
+const JS_NO_SOCKETS: &str = r#"function(allowed) {
+  const Socket = globalThis.WebSocket;
+  delete globalThis.WebTransport;
+  delete globalThis.WebSocketStream;
+  if (!Socket) return;
+  const guarded = new Proxy(Socket, { construct(target, args, self) {
+    let path = '';
+    try { path = new URL(args[0], location.href).pathname; } catch (_) {}
+    if (!allowed.includes(path)) {
+      throw new DOMException('Not in the approved permission', 'SecurityError');
+    }
+    return Reflect.construct(target, args, self);
+  }});
+  Socket.prototype.constructor = guarded;
+  globalThis.WebSocket = guarded;
+}"#;
+
 const JS_PAY_CONFIRM: &str = r#"function(sel, needle) {
   const el = document.querySelector(sel);
   if (!el) return false;
@@ -3007,6 +3026,10 @@ impl Engine {
         // Snapshot after the gate: a delayed foreign navigation
         // blocked during the gate refresh belongs to the previous
         // page, not to this op.
+        let sends_before = match canonical_op {
+            "click" | "press" => Some(self.sends_blocked()),
+            _ => None,
+        };
         let fetch_blocked_before = if matches!(canonical_op, "navigate" | "click" | "press") {
             Some(self.fetch_blocked_main())
         } else {
@@ -3147,7 +3170,13 @@ impl Engine {
             "replay" => self.op_replay(obj),
             "spend" => self.op_spend(obj),
             "pay_preview" => self.op_pay_preview(obj, timeout_ms),
-            "pay" => self.op_pay(obj, timeout_ms),
+            "pay" => {
+                let result = self.op_pay(obj, timeout_ms);
+                if let Some(chrome) = self.chrome.as_mut() {
+                    chrome.set_paying(false);
+                }
+                result
+            }
             "pay_status" => self.op_pay_status(obj),
             "pay_reconcile" => self.op_pay_reconcile(obj, timeout_ms),
             // BET1-CONSENT-01: wire-bound consent (consent.rs).
@@ -3200,6 +3229,15 @@ impl Engine {
             }
             (_, outcome) => outcome,
         };
+        // Whatever the page answered, it tried to change something that no
+        // person approved. The request never left the browser.
+        let outcome = match sends_before {
+            Some(before) if self.sends_blocked() > before => Err(EngineError::new(
+                "SEND_NOT_APPROVED",
+                "The page tried to send something that the permission does not name; it was stopped",
+            )),
+            _ => outcome,
+        };
         if protected {
             let blocked = outcome
                 .as_ref()
@@ -3220,6 +3258,10 @@ impl Engine {
             }
         }
         outcome
+    }
+
+    fn sends_blocked(&self) -> u64 {
+        self.chrome.as_ref().map_or(0, |c| c.fetch_blocked().sends)
     }
 
     fn load_gate_bundle(&self) -> Result<crate::bundle::Bundle, EngineError> {
@@ -3270,6 +3312,7 @@ impl Engine {
                             "sub": blocked.sub,
                             "popup": blocked.popup,
                             "egress": blocked.egress,
+                            "sends": blocked.sends,
                             "lastHost": blocked.last_host,
                         },
                         "proxyEgress": {
@@ -4080,6 +4123,11 @@ impl Engine {
         journal.mark_dispatched(&mandate_id).map_err(|code| {
             EngineError::new(static_error_code(code), "Payment journal update failed")
         })?;
+        // From here to the end of this op the page may send. Anything it tried
+        // before was answered during the calls above, under the closed rule.
+        if let Some(chrome) = self.chrome.as_mut() {
+            chrome.set_paying(true);
+        }
         let mut dispatch_err: Option<EngineError> = None;
         if let Err(e) = self.dispatch_mouse("mousePressed", x, y, timeout_ms) {
             dispatch_err = Some(e);
@@ -4454,6 +4502,7 @@ impl Engine {
         if self.fetch_guard_installed {
             return Ok(());
         }
+        let manifest = self.load_gate_bundle()?.manifest;
         let guard = bundle_document_guard(
             self.bundle_path.clone(),
             self.bundle_id.clone(),
@@ -4474,6 +4523,31 @@ impl Engine {
                     .map(str::to_string)
             });
         chrome.set_fetch_guard(guard, main_frame_id);
+        // The signed manifest cannot change during the session.
+        let rules = manifest.clone();
+        chrome.set_send_guard(std::sync::Arc::new(move |method, url| {
+            crate::bundle::send_allowed(&rules, method, url)
+        }));
+        let sockets: Vec<&str> = manifest
+            .chunks
+            .iter()
+            .flat_map(|c| c.sends.iter().flatten())
+            .filter_map(|s| s.strip_prefix("ws:"))
+            .collect();
+        chrome
+            .call(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source": format!("({JS_NO_SOCKETS})({});", json!(sockets)),
+                       "runImmediately": true}),
+                timeout_ms,
+            )
+            .map_err(|code| {
+                map_cdp_error(
+                    &code,
+                    "BROWSER_LAUNCH_FAILED",
+                    "Failed to close web sockets",
+                )
+            })?;
         chrome
             .call(
                 "Fetch.enable",
@@ -11486,6 +11560,7 @@ mod bundle_gate_tests {
                 ],
                 budget_minor: Some(10_000),
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -11698,6 +11773,7 @@ mod bundle_gate_tests {
                 actions: vec!["navigate".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut other = Bundle::declare(manifest, now).unwrap();
@@ -11799,6 +11875,7 @@ mod bundle_gate_tests {
                 actions: vec!["navigate".into(), "observe".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -11934,6 +12011,7 @@ mod bundle_gate_tests {
                 actions: vec!["navigate".into(), "pay".into()],
                 budget_minor: Some(100_000),
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -12110,6 +12188,7 @@ mod bundle_gate_tests {
                 actions: vec!["navigate".into(), "extract".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -12165,6 +12244,7 @@ mod bundle_gate_tests {
                     actions: vec!["navigate".into(), "click".into()],
                     budget_minor: None,
                     observe_fields: None,
+                    sends: None,
                 },
                 Chunk {
                     title: "B".into(),
@@ -12172,6 +12252,7 @@ mod bundle_gate_tests {
                     actions: vec!["extract".into()],
                     budget_minor: None,
                     observe_fields: None,
+                    sends: None,
                 },
             ],
         };
@@ -13075,6 +13156,9 @@ mod settled_wait_tests {
         assert!(JS_PREPARE_FILL.contains("getBoundingClientRect"));
     }
 }
+
+#[cfg(test)]
+mod sends_tests;
 
 #[cfg(test)]
 #[path = "consent_hold_engine_tests.rs"]
@@ -14891,6 +14975,7 @@ mod canary_matrix_tests {
                 actions: vec!["navigate".into(), "observe".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut b = crate::bundle::Bundle::declare(legacy, now).unwrap();

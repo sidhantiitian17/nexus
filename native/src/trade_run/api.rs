@@ -98,7 +98,8 @@ struct CandidateArgs {
     analyst: String,
     sector: String,
     confidence_bps: u64,
-    expected_move_bps: u64,
+    #[serde(default)]
+    expected_move_bps: Option<u64>,
     #[serde(default)]
     target_paise: Option<u64>,
 }
@@ -394,6 +395,17 @@ impl Engine {
         if a.target_paise.is_some() && a.target_paise != target {
             return Err(unproven("the target is not the checked claim named target"));
         }
+        // How far the price may go is part of the calculation, not an opinion.
+        let (Some(goal), limit) = (target, c.limit_paise()) else {
+            return Err(unproven("the calculation has no claim named target"));
+        };
+        let move_bps = u128::from(goal.saturating_sub(limit)) * 10_000 / u128::from(limit.max(1));
+        let move_bps = u64::try_from(move_bps).unwrap_or(u64::MAX);
+        if a.expected_move_bps.is_some_and(|said| said != move_bps) {
+            return Err(unproven(&format!(
+                "expectedMoveBps does not follow from target and limit, which give {move_bps}; leave it out"
+            )));
+        }
         let snap = self.snapshots.iter().find(|s| s.0 == held.snapshot);
         let (_, snap) =
             snap.ok_or_else(|| Refused::new("SNAPSHOT_STALE", "that snapshot is gone"))?;
@@ -411,7 +423,7 @@ impl Engine {
             certificate: *c.digest(),
             reference_price_paise: price,
             analyst_id: a.analyst.clone(),
-            expected_move_bps: a.expected_move_bps,
+            expected_move_bps: move_bps,
         })
     }
 

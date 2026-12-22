@@ -1225,7 +1225,12 @@ pub struct FetchBlocked {
     pub egress: u64,
     /// Host only, never the full URL (query strings can carry secrets).
     pub last_host: Option<String>,
+    /// Requests on declared sites that would have changed something there
+    /// and that no person approved.
+    pub sends: u64,
 }
+
+pub type SendGuard = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
 /// POPUP-01/EGRESS-02: a non-main target session the bundle guard watches.
 /// `Popup` = new page/webview target; `Iframe` = out-of-process
@@ -1324,6 +1329,11 @@ pub struct Chrome {
     /// only on confirmed guard arming (or worker -32601 when the
     /// egress gate is active); otherwise the target is closed.
     pending_guarded_release: HashMap<u64, (String, String, GuardedKind)>,
+    /// What a page may send without a payment signature; see
+    /// `bundle::send_allowed`. Set together with the Fetch guard.
+    send_guard: Option<SendGuard>,
+    /// Open only while a payment that a person signed is being made.
+    paying: bool,
     /// BET1-CONSENT-02: opt-in wire-bound consent hold (consent_hold.rs).
     /// Consulted inside answer_paused, after the bundle guard allows.
     consent_hold: Option<crate::consent_hold::ConsentHold>,
@@ -1714,6 +1724,8 @@ impl Chrome {
             term_flag: TERM_FLAG.get().cloned(),
             closing: false,
             fetch_guard: None,
+            send_guard: None,
+            paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
             main_target_id: None,
@@ -2148,6 +2160,30 @@ impl Chrome {
         self.main_frame_id = main_frame_id;
     }
 
+    pub fn set_send_guard(&mut self, guard: SendGuard) {
+        self.send_guard = Some(guard);
+    }
+
+    pub fn set_paying(&mut self, on: bool) {
+        self.paying = on;
+    }
+
+    /// Hold mode asks a person about each request; without it, only what the
+    /// permission names may be sent.
+    fn send_refused(&self, msg: &Value) -> bool {
+        let Some(guard) = self.send_guard.as_ref() else {
+            return false;
+        };
+        if self.paying || self.consent_hold.is_some() {
+            return false;
+        }
+        let r = &msg["params"]["request"];
+        match (r["method"].as_str(), r["url"].as_str()) {
+            (Some(method), Some(url)) => !guard(method, url),
+            _ => true,
+        }
+    }
+
     pub fn fetch_blocked(&self) -> FetchBlocked {
         self.fetch_blocked.clone()
     }
@@ -2259,6 +2295,8 @@ impl Chrome {
             term_flag: None,
             closing: false,
             fetch_guard: None,
+            send_guard: None,
+            paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
             main_target_id: None,
@@ -2515,6 +2553,12 @@ impl Chrome {
                     }
                 }
             }
+            self.fetch_blocked.last_host = Some(blocked_host_label(&url));
+        }
+        let in_territory = allow;
+        let allow = allow && !self.send_refused(msg);
+        if in_territory && !allow {
+            self.fetch_blocked.sends += 1;
             self.fetch_blocked.last_host = Some(blocked_host_label(&url));
         }
         // BET1-CONSENT-02: what the guard allows may still be held.
@@ -3753,6 +3797,8 @@ mod chrome_discovery_tests {
             term_flag: None,
             closing: false,
             fetch_guard: None,
+            send_guard: None,
+            paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
             main_target_id: None,
@@ -3845,6 +3891,8 @@ mod chrome_discovery_tests {
             term_flag: None,
             closing: false,
             fetch_guard: None,
+            send_guard: None,
+            paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
             main_target_id: None,
@@ -4011,6 +4059,8 @@ mod chrome_discovery_tests {
             term_flag: None,
             closing: false,
             fetch_guard: None,
+            send_guard: None,
+            paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
             main_target_id: None,
@@ -4305,6 +4355,8 @@ mod chrome_discovery_tests {
             term_flag: None,
             closing: false,
             fetch_guard: None,
+            send_guard: None,
+            paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
             main_target_id: None,

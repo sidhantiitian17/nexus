@@ -632,6 +632,7 @@ mod tests {
                 actions: vec!["navigate".into(), "extract".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();

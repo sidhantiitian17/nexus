@@ -27,7 +27,9 @@ is charged that fee, and the report shows two answers that are never merged:
    and returns a certificate, or every mistake with a hint. Five wrong tries and
    the stock is out for this plan.
 3. `trade_propose` turns certificates into one plan, or into no trade. Quantity
-   never exceeds the certificate; limit, stop and target come only from it. The
+   never exceeds the certificate; limit, stop and target come only from it, and
+   the expected move is worked out from those. `confidenceBps` stays an opinion:
+   too low keeps a stock out, but it never moves one ahead. The
    result is tried on a copy of the real floor book before anyone sees it.
 4. The person reads the plan and approves it with their own password. There is
    no approve operation for agents: `TRADE_HUMAN_ONLY`.

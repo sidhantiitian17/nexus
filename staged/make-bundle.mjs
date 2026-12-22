@@ -16,6 +16,7 @@ const manifest = {
       title: "Browse staged fixture",
       sites: ["127.0.0.1"],
       actions: ["navigate", "discover", "click", "fill", "extract", "wait", "assert"],
+      sends: ["/login"],
     },
     {
       title: "Staged payment (capped envelope)",

@@ -7057,6 +7057,7 @@ mod tests {
                 actions: vec!["navigate".to_string()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
 

@@ -479,7 +479,7 @@ const TOOLS: &[Tool] = &[
             (
                 "candidates",
                 "array",
-                "Objects: certificate, analyst, sector, confidenceBps, expectedMoveBps, targetPaise?",
+                "Objects: certificate, analyst, sector, confidenceBps, targetPaise? (the calculation needs a claim named target)",
             ),
             ("vetoes", "array", "Objects: symbol, analyst"),
             ("validMinutes", "integer", "How long buying may go on, 1 to 360 (default 60)"),

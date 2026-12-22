@@ -20,6 +20,7 @@ fn bundle_engine(actions: &[&str]) -> (Engine, tempfile::TempDir) {
             actions: actions.iter().map(|a| a.to_string()).collect(),
             budget_minor: None,
             observe_fields: None,
+            sends: None,
         }],
     };
     let mut bundle = Bundle::declare(manifest, now).unwrap();

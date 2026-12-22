@@ -148,7 +148,7 @@ fn an_agent_can_do_everything_over_mcp_except_approve() {
     assert_eq!(r["result"]["certified"], true, "{r}");
     let candidate = json!({
         "certificate": r["result"]["certificate"], "analyst": "a1", "sector": "x",
-        "confidenceBps": 7_000, "expectedMoveBps": 300
+        "confidenceBps": 7_000
     });
     let p = m.tool("trade_propose", json!({"candidates": [candidate]}));
     let code = p["result"]["code"]

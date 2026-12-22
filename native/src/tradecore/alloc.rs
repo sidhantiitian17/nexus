@@ -323,14 +323,11 @@ pub fn allocate(
     }
     let mut out = Vec::new();
     let mut ideas = merge_analysts(candidates, vetoes, &facts, policy, &mut out);
-    // Best expected gain per rupee first. Symbols are unique by now, so the
+    // Largest checked move first. Confidence is the analyst's word: it can keep
+    // a stock out below, never move it ahead. Symbols are unique by now, so the
     // order is total and does not depend on the input order.
     ideas.sort_by(|a, b| {
-        let key = |i: &Idea| {
-            let c = &i.base;
-            let score = u128::from(c.confidence_bps) * u128::from(c.expected_move_bps);
-            Reverse((score, c.confidence_bps))
-        };
+        let key = |i: &Idea| Reverse(i.base.expected_move_bps);
         key(a)
             .cmp(&key(b))
             .then_with(|| a.base.symbol.cmp(&b.base.symbol))

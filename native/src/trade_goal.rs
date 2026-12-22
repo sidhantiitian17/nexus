@@ -17,7 +17,7 @@ How the work goes:
 - For each stock write a CalcIr: a small graph that computes qty, limit and stop (and target) from snapshot fields.
 - trade_check: Nexus recomputes everything. If it lists mistakes, redo the work and check again until it is clean. \
 You get few tries per stock; after that the stock is out for this plan.
-- trade_propose: send the certificates with confidence, sector and expected move. Nexus builds one plan, or says no trade.
+- trade_propose: send the certificates with confidence and sector. The calculation needs a claim named target; Nexus works out the expected move from it. Nexus builds one plan, or says no trade.
 - Show the person the plan text, the plan code and the exact approve command. Then wait. Only the person can approve, \
 with their own password in their own terminal.
 - After that a fixed program trades without any model. Watch trade_status. Afterwards read trade_report and learn from it.
@@ -71,7 +71,7 @@ pub fn example() -> Value {
         "prose": "Buy 1 share, limit Rs 48.09, stop Rs 47.36, target Rs 49.53.",
         "then": {"tool": "trade_propose", "candidates": [{
             "certificate": "<id from trade_check>", "analyst": "analyst-1", "sector": "sample",
-            "confidenceBps": 6500, "expectedMoveBps": 300, "targetPaise": 4953
+            "confidenceBps": 6500, "targetPaise": 4953
         }]}
     })
 }

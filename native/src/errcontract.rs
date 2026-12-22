@@ -226,6 +226,16 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "fix_permission_bundle",
             "Get an approved permission bundle covering this action; do not bypass the gate.",
         ),
+        "TRADE_CALC_REQUIRED" => spec(
+            false,
+            "fix_calculation",
+            "Send the calculation to trade_check, then trade_propose; a bare order is never taken.",
+        ),
+        "SEND_NOT_APPROVED" => spec(
+            false,
+            "human_approval",
+            "To pay, use pay_preview and pay. For another form, the person must approve a permission that names its path in `sends`.",
+        ),
         "BUNDLE_BUDGET_EXCEEDED" => spec(
             false,
             "request_new_bundle_approval",
@@ -1011,6 +1021,7 @@ mod tests {
             "CONSENT_HUMAN_ONLY",
             "BUNDLE_HUMAN_ONLY",
             "PAY_HUMAN_ONLY",
+            "SEND_NOT_APPROVED",
             "CONSENT_SEND_OUTCOME_UNKNOWN",
             "CONSENT_SEND_UNREACHABLE",
             "CONSENT_REPLAYED",

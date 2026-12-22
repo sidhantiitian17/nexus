@@ -40,6 +40,22 @@ bina sign ke `BUNDLE_HUMAN_ONLY` deta hai. Sign root ki key se banta hai aur poo
 file aur samay par hota hai; store padhne wala har process use jaanchta hai. Sign ke baad alag se kuch
 chalana zaroori nahi, agla use khud use lagata hai. Details aur hadd: [HUMAN-APPROVAL.md](HUMAN-APPROVAL.md).
 
+### Page kya bhej sakta hai (2026-12-22)
+
+`click` aur `press` se kharidari ya order nahi hota. Button ka naam nahi padha jaata; rule network par hai:
+page ki har request jo GET, HEAD ya OPTIONS nahi hai, browser se nikalne se pehle ruk jaati hai, jab tak
+
+- uska exact path chunk ke `sends` mein na ho (`"sends": ["/login"]`, sirf us chunk ki sites par), ya
+- `pay` chal raha ho, yaani us payment par insaan ka sign ho, ya
+- hold mode mein insaan ne wahi request approve ki ho.
+
+Ruki hui request par `click`/`press` `SEND_NOT_APPROVED` deta hai; ping ka `fetchBlocked.sends` ginti deta hai.
+Web socket bhi page ko tabhi milta hai jab `sends` mein `ws:/path` ho. Test: `engine/sends_tests.rs`.
+
+Yeh rule kya nahi pakadta: site jo GET par hi order le le; worker ya dusre origin ke frame ke andar ka web
+socket; `sends` mein insaan ka diya hua path jo asal mein order karta ho; signed payment ke dauraan page ki
+baaki requests; aur `--bundle` ke bina chala session, jis par yeh rule lagta hi nahi.
+
 Rules jo infrastructure enforce karta hai:
 
 - `spend` action bina `budgetMinor` cap ke declare hi nahi ho sakta.

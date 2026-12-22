@@ -133,7 +133,7 @@ fn propose_args(certs: &[String]) -> Value {
     let rows: Vec<Value> = (certs.iter())
         .map(|c| {
             json!({"certificate": c, "analyst": "a1", "sector": "sample",
-                   "confidenceBps": 7000, "expectedMoveBps": 300})
+                   "confidenceBps": 7000})
         })
         .collect();
     json!({"op": "trade_propose", "candidates": rows, "validMinutes": 330})
@@ -201,6 +201,35 @@ fn orders(e: &Engine, buy: bool) -> usize {
 }
 
 const MIN: u64 = 60_000;
+
+/// The analyst's own words change neither what is bought nor how much.
+#[test]
+fn an_opinion_is_no_number() {
+    let (dir, person) = (tempfile::tempdir().unwrap(), Person::new());
+    let dir = &dir.path().join("t");
+    let s = scenario(ScenarioKind::CalmTrend, 7, DAY, 4_800);
+    let mut e = start(dir, &person, &s);
+    play(&mut e, &s.ticks, 0, s.session.open_ms() + 10 * MIN);
+    let snap = ask(&mut e, json!({"op": "trade_snapshot"}));
+    let mut certify = |mut ir: Value, drop_target: bool| {
+        if drop_target {
+            let claims = ir["claims"].as_array_mut().unwrap();
+            claims.retain(|c| c["name"] != "target");
+        }
+        let r = ask(&mut e, json!({"op": "trade_check", "ir": ir, "prose": ""}));
+        r["certificate"].as_str().map(str::to_string)
+    };
+    let good = certify(graph("SYN001", &snap, 7_000), false).unwrap();
+    let bare = certify(graph("SYN001", &snap, 7_000), true);
+    let mut said = propose_args(&[good]);
+    said["candidates"][0]["expectedMoveBps"] = json!(9_999);
+    let r = e.handle(&said);
+    assert_eq!(r["error"]["code"], "PLAN_CALC_UNVERIFIED", "{r}");
+    if let Some(bare) = bare {
+        let r = e.handle(&propose_args(&[bare]));
+        assert_eq!(r["error"]["code"], "PLAN_CALC_UNVERIFIED", "{r}");
+    }
+}
 
 #[test]
 fn whole_flow_from_a_wrong_number_to_a_report_that_adds_up() {

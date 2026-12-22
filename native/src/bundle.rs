@@ -24,6 +24,7 @@ pub const MAX_TASK_BYTES: usize = 512;
 /// expiry wala bundle declare hi nahi hoga — permission
 /// saalon tak zinda rakhna envelope ka maksad hi khatm kar deta hai.
 pub const MAX_BUNDLE_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
+pub const MAX_SENDS_PER_CHUNK: usize = 16;
 pub const MAX_TITLE_BYTES: usize = 128;
 /// Actions Nexus knows; a bundle cannot grant an action that does not exist.
 /// OBSERVE-GRANT-01: "observe" is grantable — it is the
@@ -131,6 +132,11 @@ pub struct Chunk {
     pub budget_minor: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observe_fields: Option<ObserveGrant>,
+    /// Paths on this chunk's sites that a page may send data to without a
+    /// payment signature, such as `/login`; `ws:/path` for a web socket.
+    /// Everything else that a page sends is stopped (`send_allowed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sends: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -534,6 +540,39 @@ fn observe_debit(
     ))
 }
 
+/// An exact path: no query, no pattern, nothing that is spelled two ways.
+fn valid_send(raw: &str) -> bool {
+    let path = raw.strip_prefix("ws:").unwrap_or(raw);
+    let ok = |b: u8| b.is_ascii_alphanumeric() || b"/-_.~".contains(&b);
+    path.len() <= 256
+        && path.starts_with('/')
+        && !path.starts_with("//")
+        && path.bytes().all(ok)
+        && !path.split('/').any(|p| p == "." || p == "..")
+}
+
+/// May the page send this request without a payment signature? Fixed rules
+/// over method, address and what the person signed; the page's words are never
+/// read. Reading (GET, HEAD, OPTIONS) is no sending. A site can still act on a
+/// GET, which this cannot see.
+pub fn send_allowed(manifest: &Manifest, method: &str, url: &str) -> bool {
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (u.host_str(), u.port_or_known_default()) else {
+        return false;
+    };
+    manifest.chunks.iter().any(|c| {
+        c.sends.iter().flatten().any(|s| s == u.path())
+            && c.sites
+                .iter()
+                .any(|s| site_matches_origin(s, u.scheme(), host, port))
+    })
+}
+
 impl Manifest {
     pub fn validate(&self, now: u64) -> Result<(), String> {
         let bad = || "BUNDLE_INVALID".to_string();
@@ -567,6 +606,10 @@ impl Manifest {
                     .iter()
                     .all(|a| KNOWN_ACTIONS.contains(&a.as_str()))
             {
+                return Err(bad());
+            }
+            let sends = chunk.sends.as_deref().unwrap_or_default();
+            if sends.len() > MAX_SENDS_PER_CHUNK || !sends.iter().all(|s| valid_send(s)) {
                 return Err(bad());
             }
             budget_facts.push((
@@ -1470,6 +1513,7 @@ mod tests {
                     actions: vec!["navigate".into(), "discover".into(), "fill".into()],
                     budget_minor: None,
                     observe_fields: None,
+                    sends: None,
                 },
                 Chunk {
                     title: "Payment".into(),
@@ -1477,6 +1521,7 @@ mod tests {
                     actions: vec!["click".into(), "spend".into()],
                     budget_minor: Some(150_000), // INR 1500.00
                     observe_fields: None,
+                    sends: None,
                 },
             ],
         }
@@ -1831,6 +1876,7 @@ mod tests {
                 actions: vec!["navigate".into(), "pay".into()],
                 budget_minor: Some(100_000),
                 observe_fields: None,
+                sends: None,
             }],
         }
     }
@@ -1984,6 +2030,7 @@ mod tests {
                 actions: vec!["navigate".into(), "extract".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
         let mut b = Bundle::declare(manifest, 1_000_000).unwrap();
@@ -2060,6 +2107,7 @@ mod tests {
                     max_observes: 2,
                     max_bytes: 100,
                 }),
+                sends: None,
             }],
         }
     }
@@ -2156,6 +2204,7 @@ mod tests {
                 actions: vec!["navigate".into(), "observe".into()],
                 budget_minor: None,
                 observe_fields: None,
+                sends: None,
             }],
         };
         let legacy_json = serde_json::to_string(&legacy_m).unwrap();
@@ -2319,6 +2368,7 @@ mod proofs {
             actions: vec!["spend".to_string()],
             budget_minor: Some(cap),
             observe_fields: None,
+            sends: None,
         }
     }
 
@@ -2482,6 +2532,7 @@ mod proofs {
             actions: vec!["click".to_string()],
             budget_minor: None,
             observe_fields: None,
+            sends: None,
         };
         let mut b = approved_bundle(vec![chunk], expires);
         if !approved {

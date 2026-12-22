@@ -1231,15 +1231,6 @@ fn run_journal_proof(args: &[String]) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PaperOrderInput {
-    #[serde(flatten)]
-    order: Order,
-    reference_price_minor: u64,
-    now: Option<u64>,
-}
-
 fn paper_cli_error(code: &str) -> std::process::ExitCode {
     println!(
         "{}",
@@ -1262,7 +1253,7 @@ fn load_paper_book(journal: &str, config_path: &str) -> Result<PaperBook, std::p
 /// galat journal/config jodi header binding se refuse ho).
 ///   paper demo
 ///   paper open|status <journal.paper.journal> <config.json>
-///   paper submit <journal.paper.journal> <config.json> <order.json>
+///   paper submit: refused (TRADE_CALC_REQUIRED), see docs/TRADE-RUN.md
 ///   paper reconcile <journal.paper.journal> <config.json> <clientOrderId>
 ///   paper kill <journal.paper.journal> <config.json>
 fn run_paper_mode(args: &[String]) -> std::process::ExitCode {
@@ -1289,48 +1280,10 @@ fn run_paper_mode(args: &[String]) -> std::process::ExitCode {
             );
             std::process::ExitCode::SUCCESS
         }
-        Some("submit") => {
-            let (Some(journal), Some(config), Some(order_path)) =
-                (args.get(1), args.get(2), args.get(3))
-            else {
-                eprintln!(
-                    "usage: nexus trade paper submit <journal.paper.journal> <config.json> <order.json>"
-                );
-                return std::process::ExitCode::from(2);
-            };
-            let input: PaperOrderInput = match std::fs::read_to_string(order_path)
-                .ok()
-                .and_then(|t| serde_json::from_str(&t).ok())
-            {
-                Some(i) => i,
-                None => return paper_cli_error("TRADE_PAPER_BAD_INPUT"),
-            };
-            let mut paper = match load_paper_book(journal, config) {
-                Ok(p) => p,
-                Err(code) => return code,
-            };
-            let now = input.now.unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
-            });
-            let preview = match paper.preview(&input.order, input.reference_price_minor, now) {
-                Ok(p) => p,
-                Err(code) => return paper_cli_error(&code),
-            };
-            match paper.submit(&preview, now) {
-                Ok(r) => {
-                    println!(
-                        "{}",
-                        serde_json::json!({"ok": true, "mode": "PAPER", "realMoney": false,
-                            "previewId": preview.preview_id, "paperReceipt": r})
-                    );
-                    std::process::ExitCode::SUCCESS
-                }
-                Err(code) => paper_cli_error(&code),
-            }
-        }
+        // An order file is someone's word: nothing here can recompute its
+        // price, its size or its reason. Orders come only from a plan whose
+        // numbers Nexus checked and a person signed.
+        Some("submit") => paper_cli_error("TRADE_CALC_REQUIRED"),
         Some("reconcile") => {
             let (Some(journal), Some(config), Some(id)) = (args.get(1), args.get(2), args.get(3))
             else {

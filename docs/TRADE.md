@@ -156,6 +156,8 @@ paise par. `PaperBook` (`native/src/trade.rs`) + CLI
   replay teeno ek hi `paper_settle` chalate hain, isliye recovery
   khata bilkul live jaisa banta hai.
 - CLI journaled commands config har baar lete hain
+  (since 2026-12-22 refused, `TRADE_CALC_REQUIRED`: an order comes only from a
+  checked plan, see TRADE-RUN.md)
   (`paper submit <journal.paper.journal> <config.json> <order.json>`,
   order mein `referencePriceMinor`, `now` optional = unix samay) taaki
   galat journal/config jodi refuse ho.

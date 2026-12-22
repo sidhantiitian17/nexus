@@ -85,6 +85,9 @@ impl BundleRequest {
             if let Some(cap) = c.budget_minor {
                 let _ = writeln!(o, "     spend at most {}", m.fmt_amount(cap));
             }
+            if let Some(sends) = &c.sends {
+                let _ = writeln!(o, "     send data to {}", sends.join(", "));
+            }
             if let Some(g) = &c.observe_fields {
                 let names: Vec<_> = g.fields.iter().map(|f| f.as_str()).collect();
                 let _ = writeln!(
@@ -96,13 +99,16 @@ impl BundleRequest {
                 );
             }
         }
-        let presses = |a: &String| a == "click" || a == "press";
-        if m.chunks.iter().any(|c| c.actions.iter().any(presses)) {
+        if m.chunks
+            .iter()
+            .any(|c| c.sends.iter().flatten().count() > 0)
+        {
             o.push_str(
-                "MONEY NOT COUNTED: a click or a key press can order something on these sites \
-                 without Nexus knowing the amount.\n",
+                "MONEY NOT COUNTED: what is sent to the paths above needs no other approval. If \
+                 one of them can order or pay, say no.\n",
             );
         }
+        o.push_str("A payment also needs your signature on that payment.\n");
         o.push_str("Inside these limits nothing is asked again. Anything else is refused.\n");
         let _ = writeln!(o, "Permission id: {}", m.id());
         let _ = writeln!(o, "Kept in: {}", self.store);

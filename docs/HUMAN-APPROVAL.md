@@ -99,9 +99,9 @@ approval that was given before this check existed has no signature: approve that
   for the bundle store: an old copy forgets what was spent since, up to the approved limit again,
   and an old payment journal forgets what was paid. An old, unexpired approval could then open again. Signatures
   cannot be forged this way, so nothing larger than an approved plan can be opened.
-- **A click.** A permission that allows `click` or `press` allows pressing a buy button without `pay`.
-  Nexus then knows no amount. Leave those actions out where money can move.
-- **A session without a permission.** `nexus --jsonl` without `--bundle` has no such limits. The bridge
+- **A site that orders on a GET.** Under a permission a page can send nothing that is not named in it, but
+  a plain GET always goes. BUNDLE.md lists what else the rule cannot see.
+- **A session without a permission.** `nexus --jsonl` without `--bundle` has no such limits: there a click can still order. The bridge
   and `parallel` refuse to start without one, the plain engine does not.
 - **Another program.** The engine holds only what goes through it. An agent with a shell can send a
   request with any other tool.
