@@ -170,7 +170,12 @@ fn an_agent_can_do_everything_over_mcp_except_approve() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(why.as_str().unwrap().starts_with("HUMAN_KEY_"), "{why}");
+    // No key on most machines; where the person has one, the forgery fails later.
+    let why = why.as_str().unwrap();
+    assert!(
+        why.starts_with("HUMAN_KEY_") || why.starts_with("GRANT_"),
+        "{why}"
+    );
 
     assert_eq!(m.tool("trade_kill", json!({}))["result"]["killed"], true);
     let r = m.tool("trade_report", json!({}));

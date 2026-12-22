@@ -23,12 +23,12 @@ recorded in the same decision step log when that is switched on).
   deadline_compile deadline_run deadline_arm deadline_status deadline_cancel
   consent_preview consent_send consent_arm consent_hold consent_held
   consent_release consent_deny`.
-- Consent approval is **human-only**: `consent_approve` is not an MCP tool, so
-  an agent can never approve its own consent request. Calling it anyway returns
-  `isError: true` with `CONSENT_HUMAN_ONLY` (never executed); its `nextStep`
-  tells the operator to review the `consent_preview` output and approve it
-  outside the agent channel (e.g. over `--jsonl` on a terminal the human
-  controls), then hand the token to `consent_send` / `consent_release`.
+- Consent approval is **human-only** on every face, JSONL included:
+  `consent_approve` answers `CONSENT_HUMAN_ONLY` and is never executed. The
+  person approves with a root command that asks for their password
+  (`sudo -k nexus approve ...`, see `docs/HUMAN-APPROVAL.md`), either one held
+  request or a whole bounded run before it starts. Paper trading uses the same
+  approval: setup in `docs/PAPER-RUN-SETUP.md`, rules in `docs/TRADE-RUN.md`.
   `tools/list` gives each one's JSON Schema, and the server enforces it before
   anything runs: unknown arguments, a wrong JSON type (e.g. `"ttlMs":"5"`) or a
   missing required argument is `-32602` and never executes. No tool can set
