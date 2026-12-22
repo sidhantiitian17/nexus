@@ -65,7 +65,8 @@
 //!   allowlist. Cross-machine payment approval needs its own
 //!   design.
 
-use crate::mandate::{ActionMandate, MandateError, SignedMandate};
+use crate::mandate::{ActionMandate, MandateError};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -74,7 +75,8 @@ use std::sync::Mutex;
 /// Built from live page reads at preview time and rebuilt from
 /// live page reads at pay time; the mandate hash must match the
 /// rebuilt body exactly or nothing dispatches.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PayAction {
     pub host: String,
     pub amount_minor: u64,
@@ -124,7 +126,7 @@ impl PayAction {
              Confirmation marker: \"{}\" ({})\n\
              Document revision: {}\n\
              Action hash: {}\n\
-             Approve karne ke liye: nexus pay approve --hash {}",
+             Approve sirf insaan karta hai, apne terminal mein: humanCommand dekho",
             self.host,
             format_minor(self.amount_minor),
             self.currency,
@@ -134,7 +136,6 @@ impl PayAction {
             self.confirm_text,
             self.confirm_selector,
             revision,
-            action_hash,
             action_hash,
         )
     }
@@ -234,31 +235,51 @@ pub fn parse_amount_minor(text: &str, currency: &str) -> Result<u64, &'static st
     Ok(minor)
 }
 
-/// Verify a signed pay mandate against the live-rebuilt action.
-/// Check order mirrors mandate.rs: signature, caller (audience
+/// A payment that a person signed. Nothing in this process can make one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SignedPayment {
+    pub mandate: ActionMandate,
+    pub key_id: String,
+    pub signature: String,
+}
+
+impl SignedPayment {
+    pub fn to_value(&self) -> Value {
+        json!({
+            "id": self.mandate.id,
+            "actionHash": self.mandate.action_hash,
+            "revision": self.mandate.revision,
+            "expiresUnix": self.mandate.expires_unix,
+            "audience": self.mandate.audience,
+            "keyId": self.key_id,
+            "signature": self.signature,
+        })
+    }
+}
+
+/// May this payment go out? Fixed rules over what was signed, the live page
+/// and the clock, all given as arguments: the same input always gives the same
+/// answer. The signature is checked before this. Check order: caller (audience
 /// must equal the presenting bundle id), hash, revision, expiry.
-/// Expiry gates new dispatch; receipt replay is journal-side.
-pub fn verify_pay_mandate(
-    key_bytes: &[u8],
-    signed: &SignedMandate,
+pub fn decide_payment(
+    signed: &ActionMandate,
     caller_audience: &str,
     action: &PayAction,
     revision: u64,
     now_unix: u64,
 ) -> Result<(), MandateError> {
-    crate::mandate::verify_mandate_signature(key_bytes, signed)?;
     // Caller binding before hash/revision: a wrong caller gets
     // no validity oracle about the offer.
-    if caller_audience != signed.mandate.audience {
+    if caller_audience != signed.audience {
         return Err(MandateError::CallerMismatch);
     }
-    if action.hash() != signed.mandate.action_hash {
+    if action.hash() != signed.action_hash {
         return Err(MandateError::HashMismatch);
     }
-    if revision != signed.mandate.revision {
+    if revision != signed.revision {
         return Err(MandateError::RevisionMismatch);
     }
-    if now_unix > signed.mandate.expires_unix {
+    if now_unix > signed.expires_unix {
         return Err(MandateError::Expired);
     }
     Ok(())
@@ -274,72 +295,8 @@ pub fn nexus_home() -> PathBuf {
     PathBuf::from(home).join(".nexus")
 }
 
-pub fn pay_key_path() -> PathBuf {
-    nexus_home().join("pay-signing.key")
-}
-
 pub fn journal_path() -> PathBuf {
     nexus_home().join("pay-journal.db")
-}
-
-/// Load the mandate signing key. Fail-closed: missing key,
-/// symlink, or group/world-readable key file all refuse.
-/// The file holds 64 hex chars (32 bytes).
-pub fn load_pay_key() -> Result<Vec<u8>, &'static str> {
-    load_pay_key_from(&pay_key_path())
-}
-
-pub fn load_pay_key_from(path: &Path) -> Result<Vec<u8>, &'static str> {
-    use std::os::unix::fs::PermissionsExt;
-    let md = std::fs::symlink_metadata(path).map_err(|_| "PAY_KEY_MISSING")?;
-    if md.file_type().is_symlink() || !md.is_file() {
-        return Err("PAY_KEY_MISSING");
-    }
-    if md.permissions().mode() & 0o077 != 0 {
-        return Err("PAY_KEY_PERMS");
-    }
-    let raw = std::fs::read_to_string(path).map_err(|_| "PAY_KEY_MISSING")?;
-    let hex = raw.trim();
-    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err("PAY_KEY_INVALID");
-    }
-    let bytes: Vec<u8> = (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| "PAY_KEY_INVALID"))
-        .collect::<Result<_, _>>()?;
-    Ok(bytes)
-}
-
-/// Create the signing key (0600, refuses overwrite).
-pub fn init_pay_key() -> Result<PathBuf, &'static str> {
-    use ring::rand::SecureRandom;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let path = pay_key_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| "PAY_KEY_IO")?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
-    let mut key = [0u8; 32];
-    ring::rand::SystemRandom::new()
-        .fill(&mut key)
-        .map_err(|_| "PAY_KEY_IO")?;
-    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::AlreadyExists {
-                "PAY_KEY_EXISTS"
-            } else {
-                "PAY_KEY_IO"
-            }
-        })?;
-    use std::io::Write;
-    file.write_all(hex.as_bytes()).map_err(|_| "PAY_KEY_IO")?;
-    file.sync_all().map_err(|_| "PAY_KEY_IO")?;
-    Ok(path)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,6 +497,9 @@ impl PayJournal {
                 state => ReserveOutcome::AlreadyConsumed { state },
             });
         }
+        if Self::unclear(&tx, action)? {
+            return Ok(ReserveOutcome::AlreadyUnknown);
+        }
         tx.execute(
             "INSERT INTO pay_journal (mandate_id, state, audience, action_hash, revision,
                     amount_minor, currency, host, spend_id, confirm_selector, confirm_text,
@@ -562,6 +522,23 @@ impl PayJournal {
         .map_err(|_| "PAY_JOURNAL_UNAVAILABLE")?;
         tx.commit().map_err(|_| "PAY_JOURNAL_UNAVAILABLE")?;
         Ok(ReserveOutcome::Reserved)
+    }
+
+    /// A payment of this amount to this site went out and its end is not
+    /// known. Another one would be a blind retry, under any new approval.
+    fn unclear(conn: &rusqlite::Connection, a: &PayAction) -> Result<bool, &'static str> {
+        conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pay_journal WHERE host = ?1 AND amount_minor = ?2
+                AND currency = ?3 AND state IN ('DISPATCHED', 'UNKNOWN'))",
+            rusqlite::params![a.host, a.amount_minor as i64, a.currency],
+            |r| r.get(0),
+        )
+        .map_err(|_| "PAY_JOURNAL_UNAVAILABLE")
+    }
+
+    /// Before a person is asked: is such a payment still unclear?
+    pub fn is_unclear(&self, action: &PayAction) -> Result<bool, &'static str> {
+        Self::unclear(&self.conn.lock().unwrap(), action)
     }
 
     fn transition(
@@ -698,10 +675,8 @@ impl PayJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mandate::sign_mandate;
 
     const NOW: u64 = 1_800_000_000;
-    const KEY: &[u8] = b"test-key-0123456789abcdef";
     const BUNDLE: &str = "bundle-abc";
 
     fn action() -> PayAction {
@@ -718,17 +693,14 @@ mod tests {
         }
     }
 
-    fn signed_for(action: &PayAction, revision: u64) -> SignedMandate {
-        sign_mandate(
-            KEY,
-            &ActionMandate {
-                id: "pay-m-1".into(),
-                action_hash: action.hash(),
-                revision,
-                expires_unix: NOW + 300,
-                audience: BUNDLE.into(),
-            },
-        )
+    fn signed_for(action: &PayAction, revision: u64) -> ActionMandate {
+        ActionMandate {
+            id: "pay-m-1".into(),
+            action_hash: action.hash(),
+            revision,
+            expires_unix: NOW + 300,
+            audience: BUNDLE.into(),
+        }
     }
 
     #[test]
@@ -768,7 +740,7 @@ mod tests {
     fn verify_accepts_exact_live_action() {
         let a = action();
         let signed = signed_for(&a, 7);
-        verify_pay_mandate(KEY, &signed, BUNDLE, &a, 7, NOW).unwrap();
+        decide_payment(&signed, BUNDLE, &a, 7, NOW).unwrap();
     }
 
     #[test]
@@ -778,7 +750,7 @@ mod tests {
         let mut changed = a.clone();
         changed.amount_minor = 59900;
         changed.amount_text = "\u{20B9}599.00".into();
-        let err = verify_pay_mandate(KEY, &signed, BUNDLE, &changed, 7, NOW).unwrap_err();
+        let err = decide_payment(&signed, BUNDLE, &changed, 7, NOW).unwrap_err();
         assert_eq!(err.code(), "HASH_MISMATCH");
     }
 
@@ -788,7 +760,7 @@ mod tests {
         let signed = signed_for(&a, 7);
         let mut changed = a.clone();
         changed.amount_minor = 1;
-        let err = verify_pay_mandate(KEY, &signed, "other-bundle", &changed, 7, NOW).unwrap_err();
+        let err = decide_payment(&signed, "other-bundle", &changed, 7, NOW).unwrap_err();
         assert_eq!(err.code(), "CALLER_MISMATCH");
     }
 
@@ -796,9 +768,9 @@ mod tests {
     fn verify_rejects_document_revision_change_and_expiry() {
         let a = action();
         let signed = signed_for(&a, 7);
-        let err = verify_pay_mandate(KEY, &signed, BUNDLE, &a, 8, NOW).unwrap_err();
+        let err = decide_payment(&signed, BUNDLE, &a, 8, NOW).unwrap_err();
         assert_eq!(err.code(), "REVISION_MISMATCH");
-        let err = verify_pay_mandate(KEY, &signed, BUNDLE, &a, 7, NOW + 301).unwrap_err();
+        let err = decide_payment(&signed, BUNDLE, &a, 7, NOW + 301).unwrap_err();
         assert_eq!(err.code(), "EXPIRED");
     }
 
@@ -824,7 +796,7 @@ mod tests {
         let a = action();
         let signed = signed_for(&a, 7);
         assert_eq!(
-            j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap(),
+            j.reserve(&signed, &a, BUNDLE, NOW).unwrap(),
             ReserveOutcome::Reserved
         );
         j.mark_debited("pay-m-1").unwrap();
@@ -833,15 +805,14 @@ mod tests {
         assert_eq!(effect, "pay-pay-m-1");
         // Retry: same receipt, no new reservation.
         assert_eq!(
-            j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap(),
+            j.reserve(&signed, &a, BUNDLE, NOW).unwrap(),
             ReserveOutcome::AlreadyConfirmed {
                 effect_id: "pay-pay-m-1".into()
             }
         );
         // Wrong caller learns nothing.
         assert_eq!(
-            j.reserve(&signed.mandate, &a, "other-bundle", NOW)
-                .unwrap_err(),
+            j.reserve(&signed, &a, "other-bundle", NOW).unwrap_err(),
             "CALLER_MISMATCH"
         );
     }
@@ -851,12 +822,12 @@ mod tests {
         let (_dir, j) = journal();
         let a = action();
         let signed = signed_for(&a, 7);
-        j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap();
+        j.reserve(&signed, &a, BUNDLE, NOW).unwrap();
         j.mark_debited("pay-m-1").unwrap();
         j.mark_dispatched("pay-m-1").unwrap();
         j.mark_unknown("pay-m-1", "confirm timeout").unwrap();
         assert_eq!(
-            j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap(),
+            j.reserve(&signed, &a, BUNDLE, NOW).unwrap(),
             ReserveOutcome::AlreadyUnknown
         );
         // Release without evidence is refused.
@@ -866,7 +837,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.state, JournalState::Released);
         assert_eq!(
-            j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap(),
+            j.reserve(&signed, &a, BUNDLE, NOW).unwrap(),
             ReserveOutcome::AlreadyConsumed {
                 state: JournalState::Released
             }
@@ -880,7 +851,7 @@ mod tests {
         let (dir, j) = journal();
         let a = action();
         let signed = signed_for(&a, 7);
-        j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap();
+        j.reserve(&signed, &a, BUNDLE, NOW).unwrap();
         j.mark_debited("pay-m-1").unwrap();
         j.mark_dispatched("pay-m-1").unwrap();
         drop(j);
@@ -888,7 +859,7 @@ mod tests {
         let entry = j.get("pay-m-1").unwrap().unwrap();
         assert_eq!(entry.state.effective(), JournalState::Unknown);
         assert_eq!(
-            j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap(),
+            j.reserve(&signed, &a, BUNDLE, NOW).unwrap(),
             ReserveOutcome::AlreadyUnknown
         );
         // Reconcile can still confirm it.
@@ -904,27 +875,24 @@ mod tests {
         let (_dir, j) = journal();
         let a = action();
         let signed = signed_for(&a, 7);
-        j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap();
+        j.reserve(&signed, &a, BUNDLE, NOW).unwrap();
         j.mark_rejected("pay-m-1", "BUNDLE_BUDGET_EXCEEDED")
             .unwrap();
         assert_eq!(
-            j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap(),
+            j.reserve(&signed, &a, BUNDLE, NOW).unwrap(),
             ReserveOutcome::AlreadyConsumed {
                 state: JournalState::Rejected
             }
         );
         // Confirmed entries can never be released.
-        let signed2 = sign_mandate(
-            KEY,
-            &ActionMandate {
-                id: "pay-m-2".into(),
-                action_hash: a.hash(),
-                revision: 7,
-                expires_unix: NOW + 300,
-                audience: BUNDLE.into(),
-            },
-        );
-        j.reserve(&signed2.mandate, &a, BUNDLE, NOW).unwrap();
+        let signed2 = ActionMandate {
+            id: "pay-m-2".into(),
+            action_hash: a.hash(),
+            revision: 7,
+            expires_unix: NOW + 300,
+            audience: BUNDLE.into(),
+        };
+        j.reserve(&signed2, &a, BUNDLE, NOW).unwrap();
         j.mark_debited("pay-m-2").unwrap();
         j.mark_dispatched("pay-m-2").unwrap();
         j.mark_confirmed("pay-m-2").unwrap();
@@ -938,10 +906,63 @@ mod tests {
         let (_dir, j) = journal();
         let a = action();
         let signed = signed_for(&a, 7);
-        j.reserve(&signed.mandate, &a, BUNDLE, NOW).unwrap();
+        j.reserve(&signed, &a, BUNDLE, NOW).unwrap();
         j.mark_debited("pay-m-1").unwrap();
         let entry = j.mark_released("pay-m-1", "pre-dispatch failure").unwrap();
         assert_eq!(entry.state, JournalState::Released);
         assert_eq!(entry.spend_id, "pay:pay-m-1");
+    }
+
+    #[test]
+    fn an_unclear_payment_blocks_another_of_the_same_under_any_approval() {
+        let (_dir, j) = journal();
+        let a = action();
+        let go = |id: &str, a: &PayAction, bundle: &str| {
+            let mut m = signed_for(a, 7);
+            m.id = id.into();
+            m.audience = bundle.into();
+            j.reserve(&m, a, bundle, NOW).unwrap()
+        };
+        assert_eq!(go("one", &a, BUNDLE), ReserveOutcome::Reserved);
+        j.mark_debited("one").unwrap();
+        assert!(!j.is_unclear(&a).unwrap());
+        j.mark_dispatched("one").unwrap();
+        assert!(j.is_unclear(&a).unwrap());
+        assert_eq!(go("two", &a, BUNDLE), ReserveOutcome::AlreadyUnknown);
+        assert_eq!(
+            go("two", &a, "other-bundle"),
+            ReserveOutcome::AlreadyUnknown
+        );
+        assert!(j.get("two").unwrap().is_none());
+        let mut dearer = a.clone();
+        dearer.amount_minor += 1;
+        assert_eq!(go("three", &dearer, BUNDLE), ReserveOutcome::Reserved);
+        j.mark_confirmed("one").unwrap();
+        assert_eq!(go("two", &a, BUNDLE), ReserveOutcome::Reserved);
+    }
+
+    #[test]
+    fn the_same_facts_always_give_the_same_decision() {
+        let a = action();
+        let m = signed_for(&a, 7);
+        let mut dearer = a.clone();
+        dearer.amount_minor += 1;
+        let mut elsewhere = a.clone();
+        elsewhere.host = "shop.example.evil".into();
+        let cases: [(&str, &PayAction, u64, u64, Option<&str>); 7] = [
+            (BUNDLE, &a, 7, NOW, None),
+            (BUNDLE, &a, 7, NOW + 300, None),
+            (BUNDLE, &a, 7, NOW + 301, Some("EXPIRED")),
+            (BUNDLE, &a, 8, NOW, Some("REVISION_MISMATCH")),
+            (BUNDLE, &dearer, 7, NOW, Some("HASH_MISMATCH")),
+            (BUNDLE, &elsewhere, 7, NOW, Some("HASH_MISMATCH")),
+            ("other", &dearer, 8, NOW + 301, Some("CALLER_MISMATCH")),
+        ];
+        for _ in 0..1000 {
+            for (caller, action, revision, now, want) in cases {
+                let got = decide_payment(&m, caller, action, revision, now);
+                assert_eq!(got.err().map(|e| e.code()), want);
+            }
+        }
     }
 }

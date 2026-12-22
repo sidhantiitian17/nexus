@@ -363,7 +363,7 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "Printable press into sensitive focus is refused; fill secrets only via secretRef.",
         ),
         // ---- Paper run engine (docs/TRADE-RUN.md). ----
-        "TRADE_HUMAN_ONLY" | "BUNDLE_HUMAN_ONLY" => spec(
+        "TRADE_HUMAN_ONLY" | "BUNDLE_HUMAN_ONLY" | "PAY_HUMAN_ONLY" => spec(
             false,
             "human_approval",
             "Show the person the limits and the approve command; only they can run it, in their own terminal.",
@@ -1010,6 +1010,7 @@ mod tests {
         for code in [
             "CONSENT_HUMAN_ONLY",
             "BUNDLE_HUMAN_ONLY",
+            "PAY_HUMAN_ONLY",
             "CONSENT_SEND_OUTCOME_UNKNOWN",
             "CONSENT_SEND_UNREACHABLE",
             "CONSENT_REPLAYED",

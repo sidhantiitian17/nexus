@@ -4490,12 +4490,12 @@ fn parse_pay_ttl(raw: Option<&str>) -> Result<u64, ()> {
 }
 
 /// PAY-01 operator CLI: the human side of the payment bridge.
-/// `approve` is the consent step — the approver must present
-/// the exact action hash from the preview they read; the
-/// signed mandate binds that hash to the preview's document
-/// revision and bundle. `release` is the only path that
-/// returns a held debit, and it demands recorded evidence.
+/// `approve` asks a person and hands over what they signed with
+/// `sudo -k nexus approve payment`; it cannot approve. `release`
+/// is the only path that returns a held debit: it demands
+/// recorded evidence and, for an unclear payment, a signature.
 fn run_pay_mode(args: &[String]) -> ExitCode {
+    use human_approval::payment_request;
     let mut out = io::stdout().lock();
     // CLI-STRICT-02: exit mapping bhi migrate — usage/
     // malformed = 2, runtime refusal (PAY_NOT_FOUND,
@@ -4525,16 +4525,13 @@ fn run_pay_mode(args: &[String]) -> ExitCode {
         args.windows(2).find(|w| w[0] == name).map(|w| w[1].clone())
     };
     match args.first().map(String::as_str) {
-        Some("init-key") => match paybridge::init_pay_key() {
-            Ok(path) => {
-                write_json_line(
-                    &mut out,
-                    &json!({"ok": true, "op": "pay-init-key", "path": path.to_string_lossy()}),
-                );
-                ExitCode::SUCCESS
-            }
-            Err(code) => fail(&mut out, code, "Payment key creation failed"),
-        },
+        // The key was the user's own, so an agent could sign with it.
+        Some("init-key") => fail(
+            &mut out,
+            "PAY_HUMAN_ONLY",
+            "Payments have no key of their own now; the person sets up the approver once: \
+             sudo -k nexus approve init",
+        ),
         Some("approve") => {
             let (file, hash) = match (opt("--preview-file"), opt("--hash")) {
                 (Some(f), Some(h)) => (f, h),
@@ -4605,43 +4602,53 @@ fn run_pay_mode(args: &[String]) -> ExitCode {
                 Some(v) => v.to_string(),
                 None => return fail(&mut out, "MALFORMED_INPUT", "preview.bundleId missing"),
             };
-            let key = match paybridge::load_pay_key() {
-                Ok(k) => k,
-                Err(code) => return fail(&mut out, code, "Payment signing key unavailable"),
+            let path = paybridge::journal_path();
+            let journal = match paybridge::PayJournal::open(&path) {
+                Ok(j) => j,
+                Err(code) => return fail(&mut out, code, "Payment journal unavailable"),
             };
-            let now = schedule::now_unix();
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let mandate_id = format!("pay-{}-{:x}", &computed[..8], nanos);
-            let signed = mandate::sign_mandate(
-                &key,
-                &mandate::ActionMandate {
-                    id: mandate_id.clone(),
-                    action_hash: computed.clone(),
-                    revision,
-                    expires_unix: now + ttl,
-                    audience: bundle_id.clone(),
-                },
-            );
-            write_json_line(
-                &mut out,
-                &json!({
-                    "ok": true,
-                    "op": "pay-approve",
-                    "mandate": {
-                        "id": signed.mandate.id,
-                        "actionHash": signed.mandate.action_hash,
-                        "revision": signed.mandate.revision,
-                        "expiresUnix": signed.mandate.expires_unix,
-                        "audience": signed.mandate.audience,
-                        "signature": signed.signature_hex,
-                    },
-                    "approvalText": action.approval_text(revision, &computed),
-                }),
-            );
-            ExitCode::SUCCESS
+            match journal.is_unclear(&action) {
+                Ok(false) => {}
+                Ok(true) => return fail(
+                    &mut out,
+                    "PAY_UNKNOWN",
+                    "A payment of this amount to this site is still unclear; reconcile it first",
+                ),
+                Err(code) => return fail(&mut out, code, "Payment journal read failed"),
+            }
+            let approval_text = action.approval_text(revision, &computed);
+            let what = payment_request::What::Pay {
+                action,
+                revision,
+                bundle: bundle_id,
+                ttl_secs: ttl,
+            };
+            let used = |id: &str| !matches!(journal.get(id), Ok(None));
+            // Hands over the person's signature. It cannot make one.
+            match payment_request::pay(&path, what, schedule::now_unix(), used) {
+                Ok(payment_request::Asked::Approved(signed)) => {
+                    write_json_line(
+                        &mut out,
+                        &json!({
+                            "ok": true,
+                            "op": "pay-approve",
+                            "mandate": signed.to_value(),
+                            "approvalText": approval_text,
+                        }),
+                    );
+                    ExitCode::SUCCESS
+                }
+                Ok(payment_request::Asked::Waiting(command)) => fail(
+                    &mut out,
+                    "PAY_HUMAN_ONLY",
+                    &format!("Only a person can approve, in their own terminal: {command}"),
+                ),
+                Err(why) => fail(
+                    &mut out,
+                    "PAY_HUMAN_ONLY",
+                    &format!("Only a person can approve; the request was not saved: {why}"),
+                ),
+            }
         }
         Some("status") => {
             let mandate_id = match opt("--mandate") {
@@ -4705,6 +4712,24 @@ fn run_pay_mode(args: &[String]) -> ExitCode {
                     "PAY_INVALID_TRANSITION",
                     "Only a DEBITED or UNKNOWN payment can be released",
                 );
+            }
+            // Money that may have left is the person's call: given back
+            // wrongly, the same limit is spent twice.
+            if entry.state.effective() == paybridge::JournalState::Unknown {
+                let what = payment_request::What::Release {
+                    mandate_id: mandate_id.clone(),
+                    host: entry.host.clone(),
+                    amount_minor: entry.amount_minor,
+                    currency: entry.currency.clone(),
+                    evidence: evidence.clone(),
+                };
+                if let Err(ask) = payment_request::release(&paybridge::journal_path(), what) {
+                    return fail(
+                        &mut out,
+                        "PAY_HUMAN_ONLY",
+                        &format!("Only a person can say that this was not paid: {ask}"),
+                    );
+                }
             }
             // Return the debit first; BUNDLE_SPEND_NOT_FOUND
             // means a previous partial release already returned

@@ -10,6 +10,7 @@
 //! - `host`: is sudo really protected, can this binary be trusted
 //! - `command`: the root commands that show the text and sign
 //! - `bundle_request`: a browser permission and the signature on it
+//! - `payment_request`: one payment, or the money of an unclear one
 //! - `plan_json`: strict JSON for a `RunPlan`
 //! - `runs`: opens an approved run and keeps its audit file
 //!
@@ -28,6 +29,7 @@ pub mod consent_request;
 pub mod files;
 mod host;
 pub mod keys;
+pub mod payment_request;
 pub mod plan_json;
 pub mod runs;
 
@@ -109,6 +111,25 @@ impl ApprovalVerifier for PublicKeyVerifier {
                 .verify(message, sig)
                 .is_ok()
     }
+}
+
+/// The one spelling of a file's path. The file itself need not exist yet.
+fn full_path(file: &std::path::Path) -> Option<String> {
+    let dir = file.parent().filter(|d| !d.as_os_str().is_empty());
+    let dir = std::fs::canonicalize(dir.unwrap_or(std::path::Path::new("."))).ok()?;
+    Some(dir.join(file.file_name()?).to_str()?.to_string())
+}
+
+/// `Err` when this machine has no approver that can be trusted.
+fn signed_by_person(key_id: &str, message: &[u8], signature: &[u8]) -> Result<bool, String> {
+    #[cfg(test)]
+    if tests::shared_key()
+        .verifier()
+        .verify(key_id, message, signature)
+    {
+        return Ok(true);
+    }
+    Ok(load_trusted_verifier()?.verify(key_id, message, signature))
 }
 
 /// The approval file for a whole run.

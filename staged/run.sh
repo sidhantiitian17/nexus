@@ -105,7 +105,7 @@ echo "fixture: $FIXTURE (pid $FIXTURE_PID)"
 node staged/make-bundle.mjs >"$RUNDIR/manifest.json"
 chmod 644 "$RUNDIR/manifest.json" # nobody-run nexus must read it (root umask may be 0007)
 if [ "$(id -u)" = "0" ]; then chown nobody:nogroup "$RUNDIR/manifest.json"; fi
-provision() { # $1=wrapper $2=label $3=with-pay-key
+provision() { # $1=wrapper $2=label
   "$1" bundle declare --file "$RUNDIR/manifest.json" >"$RUNDIR/declare-$2.json" \
     || { echo "provision[$2]: bundle declare failed"; cat "$RUNDIR/declare-$2.json"; exit 1; }
   local bid
@@ -118,7 +118,7 @@ provision() { # $1=wrapper $2=label $3=with-pay-key
   ask="$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(process.argv[1]))?.approval?.humanCommand??"")' "$RUNDIR/declare-$2.json")"
   [ -n "$ask" ] || { echo "provision[$2]: the request was not saved" >&2; exit 1; }
   if [ -n "${NEXUS_TEST_APPROVER_KEY:-}" ]; then
-    node scripts/test-approver.mjs sign "${ask##* }"
+    node scripts/test-approver.mjs sign bundle "${ask##* }"
   else
     echo "provision[$2]: approve this in another terminal within 10 minutes: $ask" >&2
     for _ in $(seq 1 300); do
@@ -129,17 +129,14 @@ provision() { # $1=wrapper $2=label $3=with-pay-key
   "$1" bundle status --id "$bid" >"$RUNDIR/approve-$2.json" \
     && [ "$(json_get approved <"$RUNDIR/approve-$2.json")" = "true" ] \
     || { echo "provision[$2]: bundle is not approved"; cat "$RUNDIR/approve-$2.json"; exit 1; }
-  if [ "$3" = "1" ]; then
-    "$1" pay init-key >/dev/null || { echo "provision[$2]: pay init-key failed"; exit 1; }
-  fi
   printf %s "$STAGED_CANARY" | "$1" secret put --id staged-login --host 127.0.0.1 >/dev/null \
     || { echo "provision[$2]: secret put staged-login failed"; exit 1; }
   printf %s "dummy-wrong-secret" | "$1" secret put --id staged-wrong --host example.invalid >/dev/null \
     || { echo "provision[$2]: secret put staged-wrong failed"; exit 1; }
   echo "$bid"
 }
-BID_LOCAL="$(provision "$WRAP_LOCAL" local 1)"
-BID_BRIDGE="$(provision "$WRAP_BRIDGE" bridge 0)"
+BID_LOCAL="$(provision "$WRAP_LOCAL" local)"
+BID_BRIDGE="$(provision "$WRAP_BRIDGE" bridge)"
 echo "bundle: local=$BID_LOCAL bridge=$BID_BRIDGE"
 
 # --- oracle: local mode ---

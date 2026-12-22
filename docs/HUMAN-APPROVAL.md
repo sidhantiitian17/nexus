@@ -22,6 +22,7 @@ It never overwrites a key and never prints the private one.
 | `sudo -k nexus approve consent <code>` | one held request, once, for five minutes |
 | `sudo -k nexus approve strategy <code>` | one strategy journal and its plan |
 | `sudo -k nexus approve bundle <code>` | one browser permission ([BUNDLE.md](BUNDLE.md)), before the task starts |
+| `sudo -k nexus approve payment <code>` | one payment ([PAYMENT.md](PAYMENT.md)), or that an unclear payment was not made |
 
 The command shows the limits first, then the unchecked words of the program that asks. It signs only
 if you type the code. Read what this command prints, not what an agent told you about it.
@@ -44,7 +45,7 @@ All in `~/.nexus/approvals`, where the home directory comes from the password da
 `HOME` or `NEXUS_HOME`:
 
 - `pending/<kind>-<code>.json`: what is asked. `kind` is `run`, `consent`,
-  `strategy` or `bundle`; `code` is the
+  `strategy`, `bundle` or `payment`; `code` is the
   first 8 hex characters of the digest.
 - `signed/<kind>-<code>.json`: the answer. For a run: `{"planDigest","runId","keyId","signature"}`.
 - `runs/used-runs`, `runs/<run id>.grant`: run ids that were opened, and what each run released.
@@ -95,8 +96,11 @@ approval that was given before this check existed has no signature: approve that
   cure is to run the agent as another user.
 - **Changed files of the user.** The same process can delete `used-runs` together with the audit files,
   edit a journal, or put an old copy back. The same goes
-  for the bundle store: an old copy forgets what was spent since, up to the approved limit again. An old, unexpired approval could then open again. Signatures
+  for the bundle store: an old copy forgets what was spent since, up to the approved limit again,
+  and an old payment journal forgets what was paid. An old, unexpired approval could then open again. Signatures
   cannot be forged this way, so nothing larger than an approved plan can be opened.
+- **A click.** A permission that allows `click` or `press` allows pressing a buy button without `pay`.
+  Nexus then knows no amount. Leave those actions out where money can move.
 - **A session without a permission.** `nexus --jsonl` without `--bundle` has no such limits. The bridge
   and `parallel` refuse to start without one, the plain engine does not.
 - **Another program.** The engine holds only what goes through it. An agent with a shell can send a

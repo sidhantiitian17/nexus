@@ -147,7 +147,7 @@ fn warm_reuse_gated_parallel_no_cross_task_leak_no_foreign_hit() {
             env!("CARGO_MANIFEST_DIR"),
             "/../scripts/test-approver.mjs"
         ))
-        .args(["sign", ask.rsplit(' ').next().unwrap()])
+        .args(["sign", "bundle", ask.rsplit(' ').next().unwrap()])
         .output()
         .expect("node");
     assert!(signed.status.success(), "sign: {signed:?}");

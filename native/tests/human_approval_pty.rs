@@ -603,3 +603,87 @@ fn a_browser_permission_opens_only_with_the_persons_signature() {
     let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     refused((out.status.success(), text), "BUNDLE_NOT_APPROVED");
 }
+
+/// One payment: the agent cannot approve it, change it after the yes, or give
+/// itself the money of an unclear one back.
+#[test]
+fn a_payment_needs_the_persons_signature_on_that_payment() {
+    let Some(w) = World::new() else { return };
+    assert!(w.person(&["approve", "init"]).0);
+    let action = |amount: u64| {
+        serde_json::json!({"v": 1, "op": "pay", "host": "shop.example", "amountMinor": amount,
+            "amountText": format!("{}.{:02}", amount / 100, amount % 100), "currency": "INR",
+            "amountSelector": "#p", "targetSelector": "#pay", "targetLabel": "Pay now",
+            "confirmSelector": "#s", "confirmText": "DONE"})
+    };
+    let hash = |a: &serde_json::Value| {
+        // Asked of the program: a wrong hash is refused before anything else.
+        let digest = ring::digest::digest(&ring::digest::SHA256, a.to_string().as_bytes());
+        digest
+            .as_ref()
+            .iter()
+            .fold(String::new(), |s, b| s + &format!("{b:02x}"))
+    };
+    let preview = |amount: u64| {
+        let a = action(amount);
+        let file = w.home().join(format!("preview-{amount}.json"));
+        let body = serde_json::json!({"preview": {"action": a, "actionHash": hash(&a),
+            "revision": 3, "bundleId": "0123456789abcdef"}});
+        w.give(&file, &body.to_string());
+        (file.to_str().unwrap().to_string(), hash(&a))
+    };
+    let (file, h) = preview(45_000);
+    let ask = [
+        NEXUS,
+        "pay",
+        "approve",
+        "--preview-file",
+        &file,
+        "--hash",
+        &h,
+    ];
+
+    // The agent: the same user, a real terminal, and a key it makes itself.
+    let _ = w.plain(&[NEXUS, "pay", "init-key"]);
+    let (ok, text) = w.terminal(&ask, &[]);
+    assert!(!ok && text.contains("PAY_HUMAN_ONLY"), "{text}");
+    let code = |text: &str| -> String {
+        let at = text.split("approve payment ").nth(1).unwrap();
+        at.get(..8).unwrap().to_string()
+    };
+    let first = code(&text);
+    refused(
+        w.terminal(&[NEXUS, "approve", "payment", &first], &[]),
+        "HUMAN_ROOT_REQUIRED",
+    );
+    refused(w.plain(&ask), "PAY_HUMAN_ONLY");
+
+    // The person sees the amount and the site, and signs that payment.
+    let (ok, text) = w.person(&["approve", "payment", &first]);
+    assert!(ok, "{text}");
+    for shown in ["INR 450.00", "shop.example"] {
+        assert!(
+            text.find(shown).unwrap() < text.find("NOT CHECKED").unwrap(),
+            "{text}"
+        );
+    }
+    let (ok, text) = w.plain(&ask);
+    assert!(ok, "{text}");
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(v["mandate"]["actionHash"], h.as_str());
+    assert_eq!(v["mandate"]["audience"], "0123456789abcdef");
+    // It is for no other amount.
+    let (file2, h2) = preview(99_900);
+    refused(
+        w.plain(&[
+            NEXUS,
+            "pay",
+            "approve",
+            "--preview-file",
+            &file2,
+            "--hash",
+            &h2,
+        ]),
+        "PAY_HUMAN_ONLY",
+    );
+}

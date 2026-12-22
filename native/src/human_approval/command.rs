@@ -6,6 +6,7 @@ use super::consent_request::{self, ConsentRequest};
 use super::files::{self, User};
 use super::host::{self, Invoker};
 use super::keys::KeyStore;
+use super::payment_request::{self, PaymentRequest};
 use super::{exact_code, plan_json, short_code, text, RunApprovalFile, SigningKey};
 use crate::strategy::ApprovalRequest;
 use crate::tradecore::types::{Digest, Refusal};
@@ -15,7 +16,7 @@ use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: sudo -k nexus approve init|run <file>|consent <code>|strategy <code>|bundle <code>\n       sudo -k nexus trade approve <code>";
+const USAGE: &str = "usage: sudo -k nexus approve init|run <file>|consent <code>|strategy <code>|bundle <code>|payment <code>\n       sudo -k nexus trade approve <code>";
 /// More than this no one reads, and the important lines scroll away.
 const MAX_LINES: usize = 300;
 const MAX_TEXT: usize = 32 << 10;
@@ -124,6 +125,7 @@ pub(super) enum Kind<'a> {
     Consent,
     Strategy,
     Bundle,
+    Payment,
 }
 
 /// Reads one request, asks, signs and hands the approval over. The checks of
@@ -179,10 +181,7 @@ pub(super) fn approve_one(
                 code: code.clone(),
             };
             confirm(&ask, &who.warnings, input, out)?;
-            let mut nonce = [0u8; 16];
-            ring::rand::SystemRandom::new()
-                .fill(&mut nonce)
-                .map_err(|_| Refusal::new("HUMAN_KEY_IO", "no randomness"))?;
+            let nonce = nonce()?;
             // The time runs from the yes, not from the question.
             let signed = c.sign(key, now_ms(), &nonce)?;
             hand_over(user, consent_request::KIND, &code, &signed)
@@ -214,7 +213,27 @@ pub(super) fn approve_one(
             let signed = r.sign(key, now_ms() / 1000);
             hand_over(user, bundle_request::KIND, &code, &signed)
         }
+        Kind::Payment => {
+            let r = PaymentRequest::decode(&pending(payment_request::KIND)?)?;
+            let code = same_code(typed, &r.digest())?;
+            let ask = Ask {
+                limits: r.human_text(),
+                claim: r.claim(),
+                code: code.clone(),
+            };
+            confirm(&ask, &who.warnings, input, out)?;
+            let signed = r.sign(key, now_ms() / 1000, &nonce()?);
+            hand_over(user, payment_request::KIND, &code, &signed)
+        }
     }
+}
+
+fn nonce() -> Result<[u8; 16], Refusal> {
+    let mut nonce = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| Refusal::new("HUMAN_KEY_IO", "no randomness"))?;
+    Ok(nonce)
 }
 
 pub const RUN: &str = "run";
@@ -289,6 +308,7 @@ pub fn run_approve_mode(args: &[String]) -> ExitCode {
         ["consent", code] => with_person(&Kind::Consent, code),
         ["strategy", code] => with_person(&Kind::Strategy, code),
         ["bundle", code] => with_person(&Kind::Bundle, code),
+        ["payment", code] => with_person(&Kind::Payment, code),
         _ => usage(),
     }
 }

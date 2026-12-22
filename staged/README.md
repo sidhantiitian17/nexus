@@ -101,7 +101,7 @@ printed, and redacted in the transcript.
 Bridge mode runs S1 + S2b + S3. The full pay flow (S2a) is local-terminal
 only by design: pay ops are not on the bridge allowlist, and S2b.6 proves
 the bridge refuses them. Run S2a via `run.sh` local mode (or directly with
-`--mode local --nexus-bin <nexus> --bundle <id>` after `nexus pay init-key`).
+`--mode local --nexus-bin <nexus> --bundle <id>` after `sudo -k nexus approve init`; each payment then waits for your signature).
 
 ## What each stage proves
 

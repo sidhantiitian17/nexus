@@ -113,6 +113,10 @@ impl Fixture {
         self.answers(&Kind::Bundle, code, code)
     }
 
+    pub fn person_approves_payment(&self, code: &str) -> (Result<String, Refusal>, String) {
+        self.answers(&Kind::Payment, code, code)
+    }
+
     /// Saves `plan`, has the person sign it, and returns both file paths.
     pub fn approved_run(&self, plan: &RunPlan) -> (PathBuf, PathBuf) {
         let file = self.home.join("plan.json");
@@ -999,5 +1003,149 @@ mod bundles {
         std::fs::write(&path, body.replace("5000", "5000000")).unwrap();
         let (r, _) = f.person_approves_bundle(code);
         assert_eq!(r.unwrap_err().code, "HUMAN_PENDING_INVALID");
+    }
+}
+
+mod payments {
+    use super::super::payment_request::{pay, release, verify, Asked, What, KIND};
+    use super::*;
+    use crate::paybridge::{PayAction, SignedPayment};
+
+    const NOW: u64 = 1_800_000_000;
+
+    fn buy(amount: u64, shown: &str) -> What {
+        What::Pay {
+            action: PayAction {
+                host: "shop.example".into(),
+                amount_minor: amount,
+                amount_text: shown.into(),
+                currency: "INR".into(),
+                amount_selector: "#p".into(),
+                target_selector: "#pay".into(),
+                target_label: "Pay Rs 1 only".into(),
+                confirm_selector: "#s".into(),
+                confirm_text: "DONE".into(),
+            },
+            revision: 3,
+            bundle: "0123456789abcdef".into(),
+            ttl_secs: 300,
+        }
+    }
+
+    fn waiting(asked: Result<Asked, String>) -> String {
+        match asked.unwrap() {
+            Asked::Waiting(c) => c.rsplit(' ').next().unwrap().to_string(),
+            Asked::Approved(s) => panic!("approved: {s:?}"),
+        }
+    }
+
+    fn approved(asked: Result<Asked, String>) -> SignedPayment {
+        match asked.unwrap() {
+            Asked::Approved(s) => s,
+            Asked::Waiting(c) => panic!("still waits: {c}"),
+        }
+    }
+
+    #[test]
+    fn a_payment_is_signed_alone_and_every_change_breaks_it() {
+        let f = Fixture::new();
+        let journal = f.home.join("pay.db");
+        let now = now_ms() / 1000;
+        let ask = |what| pay(&journal, what, now, |_| false);
+        let code = waiting(ask(buy(45_000, "450.00")));
+        assert_eq!(waiting(ask(buy(45_000, "450.00"))), code);
+        let (r, text) = f.person_approves_payment(&code);
+        r.unwrap();
+        let claim = text.find("NOT CHECKED").unwrap();
+        assert!(
+            text.find("Pay INR 450.00, one time").unwrap() < claim,
+            "{text}"
+        );
+        assert!(text.find("Pay Rs 1 only").unwrap() > claim, "{text}");
+        let good = approved(ask(buy(45_000, "450.00")));
+        verify(&journal, &good).unwrap();
+        // The same signature is no answer for another payment.
+        assert_ne!(waiting(ask(buy(45_001, "450.01"))), code);
+
+        let refused = |name: &str, change: &dyn Fn(&mut SignedPayment)| {
+            let mut s = good.clone();
+            change(&mut s);
+            assert_eq!(verify(&journal, &s), Err("BAD_SIGNATURE"), "{name}");
+        };
+        refused("id", &|s| s.mandate.id.push('0'));
+        refused("amount or payee", &|s| {
+            s.mandate.action_hash = "0".repeat(64)
+        });
+        refused("page", &|s| s.mandate.revision += 1);
+        refused("longer life", &|s| s.mandate.expires_unix += 1);
+        refused("permission", &|s| s.mandate.audience = "other".into());
+        refused("signature", &|s| s.signature = "00".repeat(64));
+        refused("not hex", &|s| s.signature = "zz".into());
+        // Another journal has not seen it paid.
+        let fresh = f.dir.path().join("pay.db");
+        assert_eq!(verify(&fresh, &good), Err("BAD_SIGNATURE"));
+    }
+
+    #[test]
+    fn a_used_or_old_approval_is_asked_for_again() {
+        let f = Fixture::new();
+        let journal = f.home.join("pay.db");
+        let now = now_ms() / 1000;
+        let what = || buy(45_000, "450.00");
+        let sign = || {
+            let code = waiting(pay(&journal, what(), now, |_| true));
+            f.person_approves_payment(&code).0.unwrap();
+            code
+        };
+        sign();
+        let first = approved(pay(&journal, what(), now, |_| false));
+        waiting(pay(&journal, what(), now, |id| id == first.mandate.id));
+        let code = sign();
+        waiting(pay(&journal, what(), now + 400, |_| false));
+        assert!(!f.path(SIGNED, KIND, &code).exists());
+        // A second yes is a second payment with an id of its own.
+        sign();
+        let second = approved(pay(&journal, what(), now, |_| false));
+        assert_ne!(first.mandate.id, second.mandate.id);
+    }
+
+    #[test]
+    fn a_request_that_hides_its_amount_or_site_is_not_shown() {
+        let f = Fixture::new();
+        let journal = f.home.join("pay.db");
+        let mut bad = vec![buy(45_000, "4.50")];
+        let mut spoof = buy(100, "1.00");
+        if let What::Pay { action, .. } = &mut spoof {
+            action.host = "shop.example\nPay INR 0.00".into();
+        }
+        bad.push(spoof);
+        for what in bad {
+            let code = waiting(pay(&journal, what, NOW, |_| false));
+            let (r, text) = f.person_approves_payment(&code);
+            assert_eq!(r.unwrap_err().code, "HUMAN_PENDING_INVALID");
+            assert_eq!(text, "");
+        }
+    }
+
+    #[test]
+    fn unclear_money_comes_back_only_with_a_signature_on_that_payment() {
+        let f = Fixture::new();
+        let journal = f.home.join("pay.db");
+        let what = |id: &str| What::Release {
+            mandate_id: id.into(),
+            host: "shop.example".into(),
+            amount_minor: 45_000,
+            currency: "INR".into(),
+            evidence: "the bank shows nothing".into(),
+        };
+        let command = release(&journal, what("pay-1")).unwrap_err();
+        let (r, text) = f.person_approves_payment(command.rsplit(' ').next().unwrap());
+        r.unwrap();
+        assert!(
+            text.contains("Count INR 450.00 for shop.example as NOT PAID"),
+            "{text}"
+        );
+        release(&journal, what("pay-1")).unwrap();
+        release(&journal, what("pay-2")).unwrap_err();
     }
 }

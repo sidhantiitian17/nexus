@@ -26,12 +26,15 @@ outcome.
    human-readable approval text. The confirmation marker must not already
    match before payment (`PAY_MARKER_PREEXISTING`): a previous order's
    banner cannot confirm this payment.
-2. **Approve** (`nexus pay approve --preview-file <f> --hash <hex>`): the
-   human consent step. The approver must present the exact action hash from
-   the preview they read. The signed mandate (HMAC-SHA256, key at
-   `$NEXUS_HOME/pay-signing.key`, 0600, created by `nexus pay init-key`)
-   binds action hash + document revision + audience (bundle id) + expiry
-   (30..=3600s).
+2. **Approve** (`sudo -k nexus approve payment <code>`): only a person can,
+   one payment at a time ([HUMAN-APPROVAL.md](HUMAN-APPROVAL.md)). The preview
+   returns `approval.humanCommand`; the command shows amount and site and signs
+   with the root-held key. The same preview then returns `approval.mandate`.
+   The signature binds payment id + action hash + document revision + audience
+   (bundle id) + expiry + the journal file. `nexus pay approve` only asks and
+   hands over what the person signed (`PAY_HUMAN_ONLY` until then). Until
+   2026-12-22 it signed with a key of the user's own, so an agent could approve
+   its own payment; `pay init-key` is gone.
 3. **Pay** (`pay` op): signature and caller verified first, then the journal
    is consulted — a known mandate reports its recorded outcome (receipt
    replay / `PAY_UNKNOWN` / consumed) before any live-page check, so a
@@ -49,9 +52,20 @@ outcome.
    verifies the approved confirmation marker on the live merchant page and
    only then marks CONFIRMED. Automation never guesses non-charge.
 6. **Release** (`nexus pay release --mandate <id> --evidence <text>`): the
-   only path that returns a held debit to the envelope. Operator attests
-   non-charge with recorded evidence; the bundle debit is released exactly
+   only path that returns a held debit to the envelope. For an UNKNOWN payment
+   a person must sign that it was not paid, since a wrong answer lets the same
+   limit be spent twice. The evidence is recorded; the bundle debit is released exactly
    (chunk + total) and the journal records RELEASED with the evidence.
+
+## The decision
+
+`decide_payment` takes the signed facts, the live page and the clock as
+arguments and returns yes or one typed refusal. No model is asked and nothing is
+weighed: the same input gives the same answer. A permission bundle never stands
+in for the signature on a payment. It names sites and a limit, not a payment, so
+both are needed. If one payment of some amount to some site is DISPATCHED or
+UNKNOWN, another of that amount to that site is refused with `PAY_UNKNOWN`,
+under any approval and any bundle, until the first is settled.
 
 ## Failure semantics
 
@@ -90,8 +104,8 @@ outcome.
   action body for exactly this reason, and pre-existing markers are refused.
 - Same-label element repurposing inside one document is invisible to label
   re-reads (same boundary as DIFF-03).
-- The signing key is a local 0600 file; whoever holds it can approve.
-  Proof-of-possession beyond the audience check is not implemented.
+- The signing key is root's. What a stolen password or a changed journal
+  file still allows is in [HUMAN-APPROVAL.md](HUMAN-APPROVAL.md).
 - Amount parsing assumes 100 minor units per major unit and a single
   unambiguous amount in the selected element; anything else fails closed.
 - Exactly-once durability costs latency: journal fsyncs + live re-reads put
@@ -101,8 +115,13 @@ outcome.
 
 ## Evidence
 
-`reports/pay-proof.py` (real Chrome, server-side charge counter): 43/43
-checks — happy path, receipt replay, marker-preexisting refusal, in-place
+2026-12-22, with a person's signature per payment: `staged/run.sh` (real
+Chrome, local fixture ledger) 23/23 local and 20/20 bridge, including price
+change after the yes, over the limit, a dropped answer that stays UNKNOWN with
+money moved once, and reconcile.
+
+Before that, with the old key: `reports/pay-proof.py` (server-side charge
+counter): 43/43 checks — happy path, receipt replay, marker-preexisting refusal, in-place
 price change → `HASH_MISMATCH`, document change → `REVISION_MISMATCH`,
 UNKNOWN + reconcile, over-cap rejection, wrong caller, SIGKILL
 mid-dispatch + restart (UNKNOWN, no double charge, reconcile from order

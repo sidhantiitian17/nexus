@@ -7,10 +7,10 @@
 //! counted there: the same approval in an empty store would start from zero.
 
 use super::files::{self, User};
-use super::{hex, sha256, short_code, unhex, SigningKey};
+use super::{full_path, hex, sha256, short_code, signed_by_person, unhex, SigningKey};
 use crate::bundle::{Bundle, HumanApproval, Manifest};
 use crate::tradecore::{
-    grant::{utc, ApprovalVerifier},
+    grant::utc,
     types::{Canon, Digest, Refusal},
 };
 use serde::{Deserialize, Serialize};
@@ -38,13 +38,6 @@ pub struct BundleApprovalFile {
 
 fn bad(detail: impl Into<String>) -> Refusal {
     Refusal::new("HUMAN_PENDING_INVALID", detail)
-}
-
-/// The one spelling of a store's path. The file itself need not exist yet.
-fn full_path(store: &Path) -> Option<String> {
-    let dir = store.parent().filter(|d| !d.as_os_str().is_empty());
-    let dir = std::fs::canonicalize(dir.unwrap_or(Path::new("."))).ok()?;
-    Some(dir.join(store.file_name()?).to_str()?.to_string())
 }
 
 fn message(store: &str, manifest: &Manifest, approved_unix: u64) -> Vec<u8> {
@@ -167,14 +160,9 @@ pub fn check(bundle: &Bundle, store: &Path) -> Result<(), &'static str> {
         return Err("BUNDLE_APPROVAL_FORGED");
     };
     let message = message(&human.store, &bundle.manifest, at);
-    let signed_with = |v: &super::PublicKeyVerifier| v.verify(&human.key_id, &message, &signature);
-    #[cfg(test)]
-    if signed_with(&super::tests::shared_key().verifier()) {
-        return Ok(());
-    }
-    match super::load_trusted_verifier() {
-        Ok(v) if signed_with(&v) => Ok(()),
-        Ok(_) => Err("BUNDLE_APPROVAL_FORGED"),
+    match signed_by_person(&human.key_id, &message, &signature) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("BUNDLE_APPROVAL_FORGED"),
         Err(_) => Err("HUMAN_KEY_NOT_TRUSTED"),
     }
 }

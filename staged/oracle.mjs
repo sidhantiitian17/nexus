@@ -19,7 +19,7 @@
 // --canary-length <n> (length only) and S3.7 is recorded as DEFERRED (not
 // passed) until the laptop-side grep over the bridge/secrets audit logs
 // reports zero hits. Deferred is never counted as passed.
-import { spawn, execFile } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import net from "node:net";
 import fs from "node:fs";
 import path from "node:path";
@@ -634,7 +634,22 @@ async function approveMandate(nexusBin, preview) {
   const file = path.join(ARTIFACTS, `preview-${previewCounter}.json`);
   fs.writeFileSync(file, JSON.stringify({ preview }, null, 2));
   fs.chmodSync(file, 0o644); // approver CLI may run as another user (nobody)
-  const r = await runCli(nexusBin, ["pay", "approve", "--preview-file", file, "--hash", preview.actionHash, "--ttl-secs", "600"]);
+  // The program only asks. A person signs in their own terminal; on a test
+  // machine the stand-in does.
+  const ask = () => runCli(nexusBin, ["pay", "approve", "--preview-file", file, "--hash", preview.actionHash, "--ttl-secs", "600"]);
+  let r = await ask();
+  const command = /sudo -k nexus approve payment ([0-9a-f]{8})/.exec(r.json?.error?.message ?? "");
+  if (!command) throw new Error(`pay approve did not ask for a person: ${r.stdout.slice(0, 300)}`);
+  if (process.env.NEXUS_TEST_APPROVER_KEY) {
+    execFileSync("node", ["scripts/test-approver.mjs", "sign", "payment", command[1]]);
+    r = await ask();
+  } else {
+    console.error(`approve this in another terminal within 10 minutes: ${command[0]}`);
+    for (let i = 0; i < 300 && !r.json?.ok; i++) {
+      await new Promise((done) => setTimeout(done, 2000));
+      r = await ask();
+    }
+  }
   if (!r.json?.ok || !r.json.mandate) {
     throw new Error(`pay approve failed: code=${r.code} out=${r.stdout.slice(0, 300)}`);
   }

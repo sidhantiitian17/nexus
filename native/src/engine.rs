@@ -520,6 +520,7 @@ const JS_ARRAY_LEN: &str = r#"function() {
 /// may belong to a concurrent in-flight pay in another process
 /// (max op budget is 60s + settle); crash recovery must not
 /// mutate it.
+const PAY_APPROVAL_SECS: u64 = 300;
 const PAY_RECOVERY_STALE_SECS: u64 = 180;
 
 /// PAY-01: read the amount element text and pay-target label
@@ -2244,7 +2245,6 @@ pub struct Engine {
     pub(crate) pay_journal_path: std::path::PathBuf,
     /// REPLAY-IDEMP-01: durable replay idempotency claims dir.
     pub(crate) replay_journal_dir: std::path::PathBuf,
-    pub(crate) pay_key_path: std::path::PathBuf,
     /// SECRET-01: host-bound secret vault directory.
     pub(crate) secrets_dir: std::path::PathBuf,
     /// T2/SECRET-02: registry of secret values to redact from every
@@ -2378,7 +2378,6 @@ impl Engine {
             bundle_origin_pin: None,
             pay_journal_path: crate::paybridge::journal_path(),
             replay_journal_dir: crate::paybridge::nexus_home().join("replay-idempotency"),
-            pay_key_path: crate::paybridge::pay_key_path(),
             secrets_dir: default_secrets_dir(),
             secrets: SecretRegistry::new(),
             secrets_vault_fingerprint: None,
@@ -3628,8 +3627,10 @@ impl Engine {
         self.reauthorize_before_dispatch("pay", timeout_ms)?;
         let action = self.pay_read_action(obj, timeout_ms)?;
         let hash = action.hash();
+        let approval = self.pay_approval(&action, &bundle_id)?;
         Ok(OpSuccess {
             data: json!({
+                "approval": approval,
                 "preview": {
                     "action": action.to_value(),
                     "actionHash": hash,
@@ -3643,9 +3644,42 @@ impl Engine {
         })
     }
 
+    /// The person's signature on exactly this payment, or the command with
+    /// which they can give it. The engine has nothing to sign with.
+    fn pay_approval(
+        &self,
+        action: &crate::paybridge::PayAction,
+        bundle_id: &str,
+    ) -> Result<Value, EngineError> {
+        use crate::human_approval::payment_request::{pay, Asked, What};
+        let journal = self.pay_open_journal()?;
+        let unclear = journal.is_unclear(action).map_err(|code| {
+            EngineError::new(static_error_code(code), "Payment journal read failed")
+        })?;
+        if unclear {
+            return Err(EngineError::new(
+                "PAY_UNKNOWN",
+                "A payment of this amount to this site is still unclear; reconcile it first",
+            ));
+        }
+        let what = What::Pay {
+            action: action.clone(),
+            revision: self.doc_gen,
+            bundle: bundle_id.to_string(),
+            ttl_secs: PAY_APPROVAL_SECS,
+        };
+        let used = |id: &str| !matches!(journal.get(id), Ok(None));
+        let now = crate::bundle::now_unix();
+        Ok(match pay(&self.pay_journal_path, what, now, used) {
+            Ok(Asked::Approved(signed)) => json!({"approved": true, "mandate": signed.to_value()}),
+            Ok(Asked::Waiting(command)) => json!({"approved": false, "humanCommand": command}),
+            Err(why) => json!({"approved": false, "humanCommand": null, "why": why}),
+        })
+    }
+
     fn pay_parse_mandate(
         obj: &Map<String, Value>,
-    ) -> Result<crate::mandate::SignedMandate, EngineError> {
+    ) -> Result<crate::paybridge::SignedPayment, EngineError> {
         let m = obj
             .get("mandate")
             .and_then(Value::as_object)
@@ -3664,7 +3698,7 @@ impl Engine {
                 EngineError::new("MALFORMED_INPUT", format!("mandate requires \"{k}\""))
             })
         };
-        Ok(crate::mandate::SignedMandate {
+        Ok(crate::paybridge::SignedPayment {
             mandate: crate::mandate::ActionMandate {
                 id: get_str("id")?,
                 action_hash: get_str("actionHash")?,
@@ -3672,7 +3706,8 @@ impl Engine {
                 expires_unix: get_u64("expiresUnix")?,
                 audience: get_str("audience")?,
             },
-            signature_hex: get_str("signature")?,
+            key_id: get_str("keyId")?,
+            signature: get_str("signature")?,
         })
     }
 
@@ -3750,9 +3785,6 @@ impl Engine {
         let start = Instant::now();
         let bundle_id = self.pay_require_bundle()?;
         let signed = Self::pay_parse_mandate(obj)?;
-        let key = crate::paybridge::load_pay_key_from(&self.pay_key_path).map_err(|code| {
-            EngineError::new(static_error_code(code), "Payment signing key unavailable")
-        })?;
         // Signature + caller first, then the journal: a mandate
         // the journal already knows must report its recorded
         // outcome (receipt / UNKNOWN / consumed) even after a
@@ -3760,12 +3792,14 @@ impl Engine {
         // longer match the crashed session. Reporting
         // REVISION_MISMATCH for an UNKNOWN payment would invite
         // a fresh approval and a double charge.
-        crate::mandate::verify_mandate_signature(&key, &signed).map_err(|e| {
-            EngineError::new(
-                static_error_code(e.code()),
-                "Payment mandate verification failed",
-            )
-        })?;
+        crate::human_approval::payment_request::verify(&self.pay_journal_path, &signed).map_err(
+            |code| {
+                EngineError::new(
+                    static_error_code(code),
+                    "This is not a person's approval of this payment",
+                )
+            },
+        )?;
         if signed.mandate.audience != bundle_id {
             return Err(EngineError::new(
                 "CALLER_MISMATCH",
@@ -3855,13 +3889,13 @@ impl Engine {
         self.ensure_ready(timeout_ms)?;
         self.reauthorize_before_dispatch("pay", timeout_ms)?;
         let action = self.pay_read_action(obj, timeout_ms)?;
-        crate::paybridge::verify_pay_mandate(&key, &signed, &bundle_id, &action, self.doc_gen, now)
+        crate::paybridge::decide_payment(&signed.mandate, &bundle_id, &action, self.doc_gen, now)
             .map_err(|e| {
-                EngineError::new(
-                    static_error_code(e.code()),
-                    "Payment mandate verification failed",
-                )
-            })?;
+            EngineError::new(
+                static_error_code(e.code()),
+                "Payment mandate verification failed",
+            )
+        })?;
 
         match journal
             .reserve(&signed.mandate, &action, &bundle_id, now)
@@ -9161,11 +9195,6 @@ fn static_error_code(code: &str) -> &'static str {
         "PAY_AMOUNT_UNREADABLE" => "PAY_AMOUNT_UNREADABLE",
         "PAY_AMOUNT_INVALID" => "PAY_AMOUNT_INVALID",
         "PAY_CURRENCY_MISMATCH" => "PAY_CURRENCY_MISMATCH",
-        "PAY_KEY_MISSING" => "PAY_KEY_MISSING",
-        "PAY_KEY_PERMS" => "PAY_KEY_PERMS",
-        "PAY_KEY_INVALID" => "PAY_KEY_INVALID",
-        "PAY_KEY_EXISTS" => "PAY_KEY_EXISTS",
-        "PAY_KEY_IO" => "PAY_KEY_IO",
         "PAY_JOURNAL_UNAVAILABLE" => "PAY_JOURNAL_UNAVAILABLE",
         "PAY_NOT_FOUND" => "PAY_NOT_FOUND",
         "PAY_UNKNOWN" => "PAY_UNKNOWN",
@@ -11914,15 +11943,6 @@ mod bundle_gate_tests {
         let bundle_id = bundle.id.clone();
         let bundle_path = dir.path().join("bundles.jsonl");
         append_bundle(&bundle_path, &bundle).unwrap();
-        // Signing key file (0600 hex).
-        let key_path = dir.path().join("pay.key");
-        let key_bytes: Vec<u8> = (0..32).map(|i| i as u8 + 1).collect();
-        let hex: String = key_bytes.iter().map(|b| format!("{b:02x}")).collect();
-        std::fs::write(&key_path, hex).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
         let action = crate::paybridge::PayAction {
             host: "127.0.0.1".into(),
             amount_minor: 49900,
@@ -11937,9 +11957,9 @@ mod bundle_gate_tests {
         let journal_path = dir.path().join("pay.db");
         let journal = crate::paybridge::PayJournal::open(&journal_path).unwrap();
         let mk_signed = |id: &str| {
-            crate::mandate::sign_mandate(
-                &key_bytes,
-                &crate::mandate::ActionMandate {
+            crate::human_approval::payment_request::sign_for_test(
+                &journal_path,
+                crate::mandate::ActionMandate {
                     id: id.into(),
                     action_hash: action.hash(),
                     // Revision from the crashed session: does not
@@ -11971,25 +11991,14 @@ mod bundle_gate_tests {
         engine.bundle_id = Some(bundle_id.clone());
         engine.bundle_path = bundle_path;
         engine.pay_journal_path = journal_path;
-        engine.pay_key_path = key_path;
         engine.current_host = Some("127.0.0.1".into());
         engine.current_url = Some("http://127.0.0.1:8080/".into());
-        let mandate_json = |s: &crate::mandate::SignedMandate| {
-            json!({
-                "id": s.mandate.id,
-                "actionHash": s.mandate.action_hash,
-                "revision": s.mandate.revision,
-                "expiresUnix": s.mandate.expires_unix,
-                "audience": s.mandate.audience,
-                "signature": s.signature_hex,
-            })
-        };
-        let pay_op = |s: &crate::mandate::SignedMandate| {
+        let pay_op = |s: &crate::paybridge::SignedPayment| {
             json!({
                 "id": "1", "op": "pay",
                 "amountSelector": "#p", "currency": "INR",
                 "targetSelector": "#pay", "confirmSelector": "#s",
-                "confirmText": "OK", "mandate": mandate_json(s),
+                "confirmText": "OK", "mandate": s.to_value(),
             })
         };
         // Confirmed replays its receipt with no Chrome, no page.
@@ -11998,6 +12007,19 @@ mod bundle_gate_tests {
         assert_eq!(resp["result"]["replayed"], true);
         assert_eq!(resp["result"]["receipt"]["effectId"], "pay-pay-m-confirmed");
         assert!(engine.chrome.is_none());
+        // A receipt, or anything else, only for what the person signed.
+        let edits: [&dyn Fn(&mut crate::paybridge::SignedPayment); 4] = [
+            &|s| s.mandate.action_hash = "0".repeat(64),
+            &|s| s.mandate.expires_unix += 1,
+            &|s| s.mandate.id = "pay-m-unknown".into(),
+            &|s| s.signature = "00".repeat(64),
+        ];
+        for edit in edits {
+            let mut changed = confirmed.clone();
+            edit(&mut changed);
+            let resp = engine.execute(&pay_op(&changed));
+            assert_eq!(resp["error"]["code"], "BAD_SIGNATURE", "{resp}");
+        }
         // Unknown stays UNKNOWN, never REVISION_MISMATCH.
         let resp = engine.execute(&pay_op(&unknown));
         assert_eq!(resp["error"]["code"], "PAY_UNKNOWN", "{resp}");

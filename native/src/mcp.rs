@@ -224,7 +224,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "pay_preview",
         op: "pay_preview",
-        description: "Read amount/target from the live page and build the action a human approves \
+        description: "Read amount/target from the live page and ask a human to approve that payment \
                       (refused without --bundle).",
         props: PAY_ACTION_PROPS,
         required: PAY_ACTION_REQUIRED,
@@ -238,7 +238,7 @@ const TOOLS: &[Tool] = &[
             (
                 "mandate",
                 "object",
-                "Signed action mandate from the approver",
+                "approval.mandate from pay_preview, after the person signed",
             ),
             AMOUNT_SELECTOR,
             TARGET_SELECTOR,
