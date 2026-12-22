@@ -212,7 +212,7 @@ fn live(args: &[String], loader: VerifierLoader) -> Result<(), String> {
     println!("Data: {source_text}. State: {}", dir.display());
     println!("Engine chalu hai. Is window ko khula rakho; Ctrl-C se rukega.");
     let mut shown = None;
-    println!("Agent ke liye: nexus --mcp (trade_goal se shuru).");
+    print!("{}", next_steps(&dir));
     server::drive(&mut e, input.as_mut(), &requests, &stop, &mut |line| {
         if shown.as_deref() != Some(line) {
             println!("{line}");
@@ -231,6 +231,26 @@ fn live(args: &[String], loader: VerifierLoader) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn next_steps(dir: &Path) -> String {
+    let (env, flag) = if default_dir().as_deref() == Some(dir) {
+        (String::new(), String::new())
+    } else {
+        let d = dir.display();
+        (
+            format!(" -e {STATE_DIR_ENV}={d}"),
+            format!(" --state-dir {d}"),
+        )
+    };
+    format!(
+        "Ab kya karna hai (doosre terminal mein):\n\
+         1. Claude Code ko jodo: claude mcp add nexus{env} -- nexus --mcp\n\
+         2. Usse bolo: \"trade_goal padho aur kaam shuru karo\"\n\
+         3. Plan aaye toh use padho. Theek lage tabhi approve command khud chalao.\n\
+         4. Haal dekhna: nexus trade ctl status{flag}\n\
+         5. Turant rokna: nexus trade ctl kill{flag}\n"
+    )
 }
 
 fn explain(why: String) -> String {

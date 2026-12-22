@@ -1,0 +1,83 @@
+# Paper run engine
+
+`nexus trade live` runs one paper trading life in the person's own terminal.
+Paper money only: the venue is a model inside the process (`trade_run/venue.rs`)
+and nothing here can reach a broker. A paper result proves nothing about a real
+account.
+
+    scripts/paper-run.sh                  # practice day, made-up prices
+    scripts/paper-run.sh live SYM1,SYM2   # Upstox prices, paper money
+    scripts/paper-run.sh replay day.csv   # one recorded day
+
+## What the person is told first
+
+`PAPER TRADING, nakli paisa. Max loss Rs 80. Rs 20 bachega hi.`
+
+The Rs 20 is cash that is never used, so no price can touch it. At Rs 100 it
+does **not** cover a broker's auto square-off fee (Rs 75 + GST = Rs 88.50 per
+position, a sample value). The engine says so at once and names the amount that
+would be enough. If a position is still locked at the close, the paper account
+is charged that fee, and the report shows two answers that are never merged:
+`priceFloorHeld` and `allChargesFloorHeld`.
+
+## The flow
+
+1. An agent reads `trade_goal`, `trade_market`, `trade_snapshot`.
+2. It sends a calculation graph per stock to `trade_check`. Nexus recomputes it
+   and returns a certificate, or every mistake with a hint. Five wrong tries and
+   the stock is out for this plan.
+3. `trade_propose` turns certificates into one plan, or into no trade. Quantity
+   never exceeds the certificate; limit, stop and target come only from it. The
+   result is tried on a copy of the real floor book before anyone sees it.
+4. The person reads the plan and approves it with their own password. There is
+   no approve operation for agents: `TRADE_HUMAN_ONLY`.
+5. A compiled program trades. No model is called from here on.
+6. `trade_status`, `trade_report`; `trade_kill` at any time.
+
+## Rules the engine keeps
+
+- Capital and max loss are fixed at the first start. A later flag that differs is
+  refused (`TRADE_TERMS_FIXED`). There is no reset command; the signed reset in
+  `tradecore/floor.rs` is not wired up.
+- Practice money and live-price money never share a directory
+  (`TRADE_SOURCE_MIXED`).
+- A buy needs the floor **and** the approved grant. If the grant refuses, the
+  floor's reservation is undone. A sale needs neither, only shares that are held.
+- The record is on disk before order bytes leave. If it cannot be saved, nothing
+  is sent and the engine stops.
+- After a crash the engine continues from its journal. Orders that were at the
+  venue are looked up in the venue's own record, never sent again. If the
+  approval cannot be checked again, only selling goes on.
+- Only the newest pending plan can be approved. An approval works once.
+- Buying stops at 14:45, everything is sold from 15:00, the day closes at 15:30
+  IST. What could not be sold is sold first thing on the next day, and no new
+  plan starts before that.
+- Kill lasts for the day. A new day starts without it, but also without a plan.
+
+## Files (directory mode 0700)
+
+| File | Meaning |
+|---|---|
+| `engine.journal` | hash-chained state, one line per change, synced to disk |
+| `venue.journal` | the paper venue's own orders and fills |
+| `engine.sock` | agents talk here, one JSON object per line, at most 256 KiB |
+| `pending/<code>.plan` | the plan to approve |
+| `approved/<code>.approval` | `planDigest`, `runId`, `keyId`, `signature` |
+
+`code` is the first 8 hex digits of the `RunPlan` digest. The signature covers
+the `RunPlan`, whose `plan_binding` is the hash of the trade text. So a changed
+word, like a changed number, makes `pending::decode` refuse.
+
+The journals show damage and edits. They do not stop a program of the same user
+from rewriting a whole file with fresh hashes.
+
+## Known limits
+
+- The charge table holds sample values. Check it against the broker's list.
+- Paper fills are a model: at most 10% of a tick's volume, never on the tick that
+  caused the order, no order book.
+- The holiday list has only 25 Dec 2026 and 26 Jan 2027.
+- A CSV has no exchange facts, so lot 1, the usual tick size and a 20% band round
+  the first price are assumed. One file holds one day; it is replayed on the date
+  of the practice day.
+- Practice days carry a future date, so that an approval is not already expired.

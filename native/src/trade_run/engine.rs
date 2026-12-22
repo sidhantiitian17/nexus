@@ -299,6 +299,11 @@ impl RiskGate for Gate<'_> {
     }
 }
 
+/// The bytes that leave must be the bytes that were released.
+pub fn same_bytes(released: &BTreeMap<String, (u64, Digest)>, id: &str, body: &[u8]) -> bool {
+    released.get(id).is_some_and(|r| r.1 == sha256(body))
+}
+
 fn small(v: i128) -> i64 {
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
@@ -822,8 +827,7 @@ impl Engine {
             let id = &e.intent.client_order_id;
             let body = a.program.bytes(e).map(<[u8]>::to_vec).unwrap_or_default();
             let refused = match e.purpose {
-                // The bytes that leave must be the bytes that were released.
-                Purpose::Entry if a.released.get(id).map(|r| r.1) != Some(sha256(&body)) => {
+                Purpose::Entry if !same_bytes(&a.released, id, &body) => {
                     Some("ORDER_BYTES_MISMATCH")
                 }
                 Purpose::Entry => None,
@@ -1152,6 +1156,8 @@ impl Engine {
             .map_err(|_| "TRADE_STATE_IO".to_string())
     }
 
+    /// TODO(merge): this and `write_pending` must name the same place as the
+    /// root approve command.
     pub fn approval_path(&self) -> Option<PathBuf> {
         let code = self.pending.as_ref()?.0.code();
         Some(self.dir.join("approved").join(format!("{code}.approval")))

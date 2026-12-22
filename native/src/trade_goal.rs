@@ -31,7 +31,9 @@ Rules:
 - trade_kill stops all buying and sells what is held. Use it when something looks wrong.";
 
 /// The snapshot values the example was worked out on.
+#[cfg(test)]
 pub const EXAMPLE_LTP: i64 = 4_800;
+#[cfg(test)]
 pub const EXAMPLE_DEPLOYABLE: i64 = 8_000;
 
 /// A complete graph that passes `trade_check` once `snapshot` holds the digest.

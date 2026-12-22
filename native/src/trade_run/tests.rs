@@ -141,8 +141,12 @@ fn propose_args(certs: &[String]) -> Value {
 
 /// Snapshot, check and propose for the first `n` stocks.
 fn plan(e: &mut Engine, n: usize) -> Value {
+    plan_with(e, n, 9_000 / n as i64)
+}
+
+/// `share`: how much of the free cash each stock may use, in bps.
+fn plan_with(e: &mut Engine, n: usize, share: i64) -> Value {
     let snap = ask(e, json!({"op": "trade_snapshot"}));
-    let share = 9_000 / n as i64;
     let symbols: Vec<String> = e.instruments.keys().take(n).cloned().collect();
     let mut certs = Vec::new();
     for s in symbols {
@@ -180,7 +184,7 @@ fn books_agree(e: &Engine) {
         n("netAfterChargesPaise"),
         n("equityPaise") - n("startEquityPaise")
     );
-    for (symbol, _) in &e.instruments {
+    for symbol in e.instruments.keys() {
         let sum = |buy: bool| -> u64 {
             let all = e.venue.as_ref().unwrap().orders().values();
             all.filter(|o| o.buy == buy && o.symbol == *symbol)
@@ -663,16 +667,49 @@ fn a_late_fill_on_an_old_exit_cannot_oversell() {
     play(&mut e, &s.ticks, open + 5 * MIN, open + 10 * MIN);
     let held = e.floor.held("SYN001");
     assert!(held > 0);
-    let ghost = Fill {
-        id: "nx00000000000000000000000000000000-00001-X00009".into(),
+    let ghost = |id: &str| Fill {
+        id: id.into(),
         cum_qty: held,
         price_paise: 2_000,
     };
-    e.on_fill(&ghost);
+    e.on_fill(&ghost("never-heard-of"));
     assert!(e.killed, "an unknown fill stops buying");
     assert_eq!(e.floor.held("SYN001"), held);
+    // An exit that the floor still knows and the program has given up on.
+    e.killed = false;
+    let old = crate::tradecore::types::OrderIntent {
+        client_order_id: "old-exit".into(),
+        symbol: "SYN001".into(),
+        side: Side::Sell,
+        qty: held,
+        limit_paise: 1_900,
+    };
+    e.floor.reserve_sell(&old).unwrap();
+    e.on_fill(&ghost("old-exit"));
+    assert!(e.killed && e.floor.held("SYN001") == 0);
     play(&mut e, &s.ticks, open + 10 * MIN, open + 15 * MIN);
-    assert!(e.held().is_empty());
+    assert_eq!(orders(&e, false), 0, "nothing is left, so nothing is sold");
+    assert!(e.failed.is_none());
+}
+
+#[test]
+fn a_plan_of_cheap_shares_fits_the_floor_in_the_worst_case_too() {
+    let (dir, person) = (tempfile::tempdir().unwrap(), Person::new());
+    let mut s = scenario(ScenarioKind::DeadFlat, 1, DAY, 100);
+    s.ticks.iter_mut().for_each(|t| t.volume = 5_000);
+    let open = s.session.open_ms();
+    let mut e = start(&dir.path().join("t"), &person, &s);
+    play(&mut e, &s.ticks, 0, open + 5 * MIN);
+    // Rs 1 shares: a charge on every single share would be about 10% more.
+    assert_eq!(plan_with(&mut e, 3, 3_300)["decision"], "plan");
+    person.approve(&mut e);
+    play(&mut e, &s.ticks, open + 5 * MIN, open + 6 * MIN);
+    assert_eq!(
+        (orders(&e, true), e.held().len()),
+        (3, 3),
+        "{:?}",
+        e.reasons
+    );
     books_agree(&e);
 }
 
@@ -898,7 +935,7 @@ fn latency_from_tick_to_paper_order() {
 
 #[test]
 fn when_the_grant_refuses_the_floor_gets_its_money_back() {
-    use super::engine::Gate;
+    use super::engine::{same_bytes, Gate};
     use crate::tradecore::exec::RiskGate;
     let (dir, person) = (tempfile::tempdir().unwrap(), Person::new());
     let s = scenario(ScenarioKind::CalmTrend, 11, DAY, 4_800);
@@ -924,9 +961,21 @@ fn when_the_grant_refuses_the_floor_gets_its_money_back() {
         let code = gate.allow_buy(&wrong).unwrap_err().code;
         assert_eq!(code, "GRANT_FIELD_BOUND");
     }
+    // Inside the grant but not the floor: other shares have the money.
+    wrong.client_order_id = "other".into();
+    gate.floor.reserve_buy(&wrong).unwrap();
+    assert_eq!(gate.allow_buy(&good).unwrap_err().code, "FLOOR_BREACH");
+    gate.floor.on_reject("other").unwrap();
     assert!(gate.released.is_empty());
     assert_eq!(gate.allow_buy(&good), Ok(()));
-    assert_eq!(gate.released.len(), 1);
+    let (id, body) = (&good.client_order_id, super::plan::order_body(&good));
+    assert!(same_bytes(gate.released, id, body.as_bytes()));
+    assert!(!same_bytes(
+        gate.released,
+        id,
+        body.replace("48", "49").as_bytes()
+    ));
+    assert!(!same_bytes(gate.released, "other", body.as_bytes()));
     // Without a checked approval nothing is bought at all.
     gate.grant = None;
     assert_eq!(gate.allow_buy(&good).unwrap_err().code, "GRANT_NOT_OPEN");

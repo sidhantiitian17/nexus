@@ -169,6 +169,7 @@ impl Engine {
         text::max_loss_lines(self.floor.policy(), &self.table).unwrap_or_default()
     }
 
+    /// TODO(merge): must be exactly what the root command accepts.
     pub fn approve_command(&self) -> Option<String> {
         let code = self.pending.as_ref()?.0.code();
         let mut line = format!("sudo nexus trade approve {code}");
@@ -586,6 +587,14 @@ impl Engine {
         plan.compile(&self.session, &self.cfg)?;
         self.offer(plan)?;
         self.redo.clear();
+        // The person's own window shows the plan too, not only the agent's word.
+        if let (Some((plan, _)), Some(line)) = (&self.pending, self.approve_command()) {
+            let shown = format!(
+                "\n===== NAYA PLAN =====\n{}\nPadh kar theek lage tabhi, doosre terminal mein: {line}",
+                plan.text
+            );
+            self.notes.push(shown);
+        }
         let Some((plan, _)) = &self.pending else {
             return Err(Refused::new("INTERNAL_ERROR", "the plan was not kept"));
         };
