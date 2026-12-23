@@ -7,6 +7,8 @@ use url::Url;
 
 use crate::cdp::Chrome;
 
+/// select, typed fill, upload, drag, scroll.
+mod page_actions;
 /// WARM-RESET-01: `reset` = fresh BrowserContext per lease.
 mod warm_reset;
 
@@ -59,7 +61,9 @@ const JS_DISCOVER_ELEMENTS: &str = r#"function(opts) {
     // nahi) bilkul nahi badalta. Drawn pixels/controls ab bhi
     // DOM mein nahi hain; ye element ki maujoodgi hai, uske
     // andar ka semantic map nahi.
-    ...(deep ? ['canvas'] : [])
+    // Entries of hand-made menus, and what can be dragged.
+    ...(deep ? ['canvas', '[role="option"]', '[role="menuitem"]', '[role="tab"]',
+      '[role="switch"]', 'summary', '[draggable="true"]'] : [])
   ].join(',');
   const root = opts?.root || document;
   // DISCOVER-DEEP-01: discover (opts.deep) open shadow roots aur
@@ -884,11 +888,28 @@ const JS_CLICK_RECHECK: &str = concat!(
     "return { hit: __nexusHitCheck(this, x, y), down: w ? w.down : 0 }; }"
 );
 
+/// Controls that take no typed text: some take a whole value at once
+/// (`typed_value`, see `page_actions`), others need another op.
+macro_rules! js_other_control {
+    () => {
+        r#"(function(n) {
+    const tag = (n.tagName || '').toLowerCase();
+    if (tag === 'select') return 'use_select';
+    if (tag !== 'input') return null;
+    const t = String(n.type || '').toLowerCase();
+    if (t === 'file') return 'use_upload';
+    if (['checkbox','radio','button','submit','reset','image'].indexOf(t) >= 0) return 'use_click';
+    return ['date','time','datetime-local','month','week','range','color'].indexOf(t) >= 0 ? 'typed_value' : null;
+  })"#
+    };
+}
+
 // Plain fill credential field kabhi nahi bharega: password /
 // one-time-code field sirf secretRef raaste se bharta hai, jahan
 // value agent ko dikhti hi nahi. Sensitive ki paribhasha extract/
 // assert/secret wali hi hai, taaki har jagah ek hi niyam ho.
-const JS_PREPARE_FILL: &str = r#"function() {
+const JS_PREPARE_FILL: &str = concat!(
+    r#"function() {
   if (!this || !this.isConnected) return { ok: false, reason: 'detached' };
   const attrType = (this.getAttribute && this.getAttribute('type') || '').trim().toLowerCase();
   const propType = typeof this.type === 'string' ? this.type.trim().toLowerCase() : '';
@@ -906,6 +927,10 @@ const JS_PREPARE_FILL: &str = r#"function() {
   if (this.readOnly) {
     return { ok: false, reason: 'readonly' };
   }
+  const other = "#,
+    js_other_control!(),
+    r#"(this);
+  if (other) return { ok: false, reason: other };
   if (typeof this.scrollIntoView === 'function') {
     const r = this.getBoundingClientRect();
     const visible = r.bottom > 0 && r.right > 0 &&
@@ -941,7 +966,8 @@ const JS_PREPARE_FILL: &str = r#"function() {
     return { ok: false, reason: 'not_editable' };
   }
   return { ok: true, hadText: hadText };
-}"#;
+}"#
+);
 
 // FILL-01: selector fill ka combined resolve+prepare — ek hi CDP
 // turn mein unique element dhoondo aur JS_PREPARE_FILL wali taiyaari
@@ -951,7 +977,8 @@ const JS_PREPARE_FILL: &str = r#"function() {
 // badal deta hai, isliye hadText jaanna zaroori nahi (khaali value
 // wala raasta purana sequential hi hai, jahan hadText par
 // Backspace ka faisla hota hai).
-const JS_UNIQUE_PREPARE_FILL: &str = r#"function(selector) {
+const JS_UNIQUE_PREPARE_FILL: &str = concat!(
+    r#"function(selector) {
   const nodes = document.querySelectorAll(selector);
   if (nodes.length !== 1) return nodes.length;
   const el = nodes[0];
@@ -968,6 +995,10 @@ const JS_UNIQUE_PREPARE_FILL: &str = r#"function(selector) {
   }
   if (el.disabled || el.getAttribute('aria-disabled') === 'true') return 'disabled';
   if (el.readOnly) return 'readonly';
+  const other = "#,
+    js_other_control!(),
+    r#"(el);
+  if (other) return other;
   if (typeof el.scrollIntoView === 'function') {
     const r = el.getBoundingClientRect();
     const visible = r.bottom > 0 && r.right > 0 &&
@@ -994,7 +1025,8 @@ const JS_UNIQUE_PREPARE_FILL: &str = r#"function(selector) {
     return 'not_editable';
   }
   return el;
-}"#;
+}"#
+);
 
 // SECRET-01: prepare a secret fill. The target must be a sensitive
 // field (password / one-time-code); filling a secret into a visible
@@ -2290,6 +2322,8 @@ pub struct Engine {
     fetch_guard_installed: bool,
     /// Stopped sends that an answer has already spoken of.
     sends_told: u64,
+    /// Checked copies of the files that this session uploads.
+    upload_stage: Option<tempfile::TempDir>,
     /// W4: consent hold mode to re-arm after a cold (re)launch.
     consent_hold_memory: crate::consent_hold::HoldMemory,
     /// Host of the current page, tracked from the live main-frame URL.
@@ -2406,6 +2440,7 @@ impl Engine {
             doc_gen: 0,
             fetch_guard_installed: false,
             sends_told: 0,
+            upload_stage: None,
             consent_hold_memory: Default::default(),
             current_host: None,
             current_url: None,
@@ -3031,10 +3066,13 @@ impl Engine {
         // blocked during the gate refresh belongs to the previous
         // page, not to this op.
         let sends_before = match canonical_op {
-            "click" | "press" => Some(self.sends_blocked()),
+            "click" | "press" | "select" | "upload" | "drag" => Some(self.sends_blocked()),
             _ => None,
         };
-        let fetch_blocked_before = if matches!(canonical_op, "navigate" | "click" | "press") {
+        let fetch_blocked_before = if matches!(
+            canonical_op,
+            "navigate" | "click" | "press" | "select" | "upload" | "drag"
+        ) {
             Some(self.fetch_blocked_main())
         } else {
             None
@@ -3168,6 +3206,10 @@ impl Engine {
             "click" => self.op_click(obj, timeout_ms),
             "fill" => self.op_fill(obj, timeout_ms),
             "press" => self.op_press(obj, timeout_ms),
+            "select" => self.op_select(obj, timeout_ms),
+            "upload" => self.op_upload(obj, timeout_ms),
+            "drag" => self.op_drag(obj, timeout_ms),
+            "scroll" => self.op_scroll(obj, timeout_ms),
             "extract" => self.op_extract(obj, timeout_ms),
             "wait" => self.op_wait(obj, timeout_ms),
             "assert" => self.op_assert(obj, timeout_ms),
@@ -4891,6 +4933,7 @@ impl Engine {
         self.current_url = None;
         self.current_loader_id = None;
         self.sends_told = 0;
+        self.upload_stage = None;
         self.fetch_guard_installed = false;
         if let Some(mut chrome) = self.chrome.take() {
             chrome.close();
@@ -7054,36 +7097,39 @@ impl Engine {
                     Some(TMP_OBJECT_GROUP),
                     timeout_ms,
                 )?;
-                let object_id = parse_unique_prepare(&reply["result"])?;
-                let result = self
-                    .fill_dispatch_confirm(&object_id, &value, true, timeout_ms)
-                    .and_then(|(_batch_ms, confirm_ms, confirmed, actual_len)| {
-                        let expected_len = value.encode_utf16().count() as u64;
-                        if !confirmed {
-                            return Err(EngineError::with_details(
-                                "ASSERTION_FAILED",
-                                "Fill confirmation mismatch",
-                                json!({
-                                    "expectedLength": expected_len,
-                                    "actualLength": actual_len,
+                // A date and its like go the slower way below.
+                if reply["result"]["value"] != "typed_value" {
+                    let object_id = parse_unique_prepare(&reply["result"])?;
+                    let result = self
+                        .fill_dispatch_confirm(&object_id, &value, true, timeout_ms)
+                        .and_then(|(_batch_ms, confirm_ms, confirmed, actual_len)| {
+                            let expected_len = value.encode_utf16().count() as u64;
+                            if !confirmed {
+                                return Err(EngineError::with_details(
+                                    "ASSERTION_FAILED",
+                                    "Fill confirmation mismatch",
+                                    json!({
+                                        "expectedLength": expected_len,
+                                        "actualLength": actual_len,
+                                    }),
+                                ));
+                            }
+                            Ok(OpSuccess {
+                                data: json!({
+                                    "filled": true,
+                                    "confirmed": true,
+                                    "length": expected_len,
                                 }),
-                            ));
-                        }
-                        Ok(OpSuccess {
-                            data: json!({
-                                "filled": true,
-                                "confirmed": true,
-                                "length": expected_len,
-                            }),
-                            dispatch_ms: elapsed_ms(d_start) - confirm_ms,
-                            confirm_ms,
-                        })
+                                dispatch_ms: elapsed_ms(d_start) - confirm_ms,
+                                confirm_ms,
+                            })
+                        });
+                    self.release_object(&object_id);
+                    return result.map_err(|mut err| {
+                        err.message = redact_secret(&err.message, &value);
+                        err
                     });
-                self.release_object(&object_id);
-                return result.map_err(|mut err| {
-                    err.message = redact_secret(&err.message, &value);
-                    err
-                });
+                }
             }
         }
         let resolved = self.resolve_target(&target, timeout_ms)?;
@@ -7212,6 +7258,9 @@ impl Engine {
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("unavailable");
+            if reason == "typed_value" {
+                return self.fill_typed(object_id, value, timeout_ms);
+            }
             return Err(fill_prepare_error(reason));
         }
 
@@ -8763,8 +8812,8 @@ fn op_route(canonical: &str) -> &'static str {
     match canonical {
         "api" => "api",
         "discover" | "observe" | "extract" | "assert" | "wait" => "semantic",
-        "click" | "press" | "fill" | "navigate" | "spend" | "pay_preview" | "pay"
-        | "pay_reconcile" => "browser",
+        "click" | "press" | "fill" | "select" | "upload" | "drag" | "scroll" | "navigate"
+        | "spend" | "pay_preview" | "pay" | "pay_reconcile" => "browser",
         _ => "control",
     }
 }
@@ -8870,6 +8919,9 @@ fn validate_replay_step_fields(
                 .map(|e| (e.code, e.message)),
         },
         "click" | "extract" => target_error(obj),
+        "select" | "upload" | "drag" | "scroll" => page_actions::check_step(canonical, obj)
+            .err()
+            .map(|e| (e.code, e.message)),
         "fill" => {
             let secret_ref = non_empty_str(obj, "secretRef");
             let has_value = obj.get("value").map(|v| !v.is_null()).unwrap_or(false);
@@ -9008,6 +9060,10 @@ fn is_supported_op(op: &str) -> bool {
             | "click"
             | "fill"
             | "press"
+            | "select"
+            | "upload"
+            | "drag"
+            | "scroll"
             | "extract"
             | "wait"
             | "assert"
@@ -9343,6 +9399,7 @@ fn static_error_code(code: &str) -> &'static str {
         "FORBIDDEN_IN_REPLAY" => "FORBIDDEN_IN_REPLAY",
         "CONTINUATION_AFTER_FAILURE_FORBIDDEN" => "CONTINUATION_AFTER_FAILURE_FORBIDDEN",
         "PRESS_SENSITIVE_FIELD" => "PRESS_SENSITIVE_FIELD",
+        "UPLOAD_NOT_APPROVED" => "UPLOAD_NOT_APPROVED",
         "PAY_TARGET_UNREADABLE" => "PAY_TARGET_UNREADABLE",
         "PAY_MARKER_PREEXISTING" => "PAY_MARKER_PREEXISTING",
         _ => "INTERNAL_ERROR",
@@ -9901,6 +9958,9 @@ fn object_call_params(
 /// code alag aur saaf hai: caller ko pata chale ki raasta
 /// secretRef hai, doosri koshish plain value se kabhi nahi.
 fn fill_prepare_error(reason: &str) -> EngineError {
+    if let Some(e) = page_actions::fill_wrong_control(reason) {
+        return e;
+    }
     match reason {
         "sensitive_field" => EngineError::new(
             "PLAIN_FILL_SENSITIVE_FIELD",
@@ -11619,6 +11679,7 @@ mod bundle_gate_tests {
                 budget_minor: Some(10_000),
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -11832,6 +11893,7 @@ mod bundle_gate_tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut other = Bundle::declare(manifest, now).unwrap();
@@ -11934,6 +11996,7 @@ mod bundle_gate_tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -12070,6 +12133,7 @@ mod bundle_gate_tests {
                 budget_minor: Some(100_000),
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -12247,6 +12311,7 @@ mod bundle_gate_tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();
@@ -12303,6 +12368,7 @@ mod bundle_gate_tests {
                     budget_minor: None,
                     observe_fields: None,
                     sends: None,
+                    files: None,
                 },
                 Chunk {
                     title: "B".into(),
@@ -12311,6 +12377,7 @@ mod bundle_gate_tests {
                     budget_minor: None,
                     observe_fields: None,
                     sends: None,
+                    files: None,
                 },
             ],
         };
@@ -13219,6 +13286,9 @@ mod settled_wait_tests {
 mod sends_tests;
 
 #[cfg(test)]
+mod page_action_tests;
+
+#[cfg(test)]
 #[path = "consent_hold_engine_tests.rs"]
 mod consent_hold_engine_tests;
 
@@ -14116,7 +14186,7 @@ mod tests {
         // carriers ka verbatim body kabhi nahi deta. Live
         // behaviour: reports/canvas-discover-proof.py.
         for needle in [
-            "...(deep ? ['canvas'] : [])",
+            "...(deep ? ['canvas', ",
             "el.tagName === 'CANVAS'",
             "rect.width < 4 || rect.height < 4",
             "aria-hidden",
@@ -15034,6 +15104,7 @@ mod canary_matrix_tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut b = crate::bundle::Bundle::declare(legacy, now).unwrap();

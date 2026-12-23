@@ -47,8 +47,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
 const OPS: &[&str] = &[
     "ping", "discover", "click", "fill", "press", "extract", "wait", "assert", "navigate", "open",
-    "goto", "observe", "scroll", "select", "upload", "reset", "exit", "replay", "pay", "spend",
-    "api", "loop", "schedule", "ledger", "bundle", "secret", "trade", "bridge",
+    "goto", "observe", "scroll", "select", "upload", "drag", "reset", "exit", "replay", "pay",
+    "spend", "api", "loop", "schedule", "ledger", "bundle", "secret", "trade", "bridge",
 ];
 
 pub fn decision_dir() -> PathBuf {

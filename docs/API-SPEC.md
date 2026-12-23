@@ -50,6 +50,12 @@ param sets par 3 sahi `FINAL:<query>:<code>` results, stale page-1 target
 compile par reject (rc=2). Raw: reports/baseline-logs/apispec-02.json,
 script reports/apispec2-proof.py.
 
+## Page actions (APISPEC-06, 2026-12-23)
+
+`select`, `upload`, `drag` aur `scroll` flow mein chalte hain. Target (aur drag ka `to`) us page ke discover ya, drag
+aur scroll ke liye, `observed` mein hona chahiye. `select` ka `value`/`label` param ho sakta hai; `file`, `to`, `by`
+literal hi rehte hain. Details: [PAGE-ACTIONS.md](PAGE-ACTIONS.md).
+
 ## Verified extract (APISPEC-03, 2026-12-20)
 
 Discover sirf interactive nodes list karta hai — result divs usme kabhi

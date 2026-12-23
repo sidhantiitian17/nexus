@@ -18,7 +18,7 @@ recorded in the same decision step log when that is switched on).
 ```
 
 - Tools (fixed allowlist, 1:1 with JSONL ops): `ping navigate discover click
-  fill press extract wait assert observe replay compile invoke spend api reset
+  fill press select upload drag scroll extract wait assert observe replay compile invoke spend api reset
   pay_preview pay pay_status pay_reconcile workflow program latency
   deadline_compile deadline_run deadline_arm deadline_status deadline_cancel
   consent_preview consent_send consent_arm consent_hold consent_held

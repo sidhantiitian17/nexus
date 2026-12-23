@@ -45,6 +45,7 @@ fn manifest() -> Manifest {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             },
             Chunk {
                 title: "Payment".into(),
@@ -53,6 +54,7 @@ fn manifest() -> Manifest {
                 budget_minor: Some(150_000),
                 observe_fields: None,
                 sends: None,
+                files: None,
             },
         ],
     }

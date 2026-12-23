@@ -367,6 +367,42 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "verify_state_before_retry",
             "Effect outcome is unknown; re-observe state and reconcile, never blind-retry.",
         ),
+        // ---- Page actions (docs/PAGE-ACTIONS.md). ----
+        "TARGET_NOT_USABLE" => spec(
+            true,
+            "rediscover_or_wait_then_retry",
+            "Nothing was done. Wait until the target is enabled, visible and uncovered, then retry once.",
+        ),
+        "WRONG_CONTROL" => spec(
+            false,
+            "use_other_op",
+            "Nothing was done. Use the op in details.useOp on this control.",
+        ),
+        "OPTION_NOT_AVAILABLE" => spec(
+            false,
+            "pick_listed_option",
+            "Nothing was chosen. Pick one enabled entry of details.options, by its value.",
+        ),
+        "INVALID_FIELD_VALUE" => spec(
+            false,
+            "fix_value",
+            "The field was left alone. Send the value in the form of details.expected, within details.allowed.",
+        ),
+        "EFFECT_NOT_CONFIRMED" => spec(
+            false,
+            "verify_state_before_retry",
+            "Re-observe page state first; retry only if the effect did not happen.",
+        ),
+        "UPLOAD_NOT_APPROVED" => spec(
+            false,
+            "human_approval",
+            "Ask for a permission that lists the file (name, path, sha256) for this site; use its name here.",
+        ),
+        "UPLOAD_FILE_CHANGED" => spec(
+            false,
+            "request_new_bundle_approval",
+            "The file differs from the approved one or is gone. Ask the person; a new file needs a new permission.",
+        ),
         "PRESS_SENSITIVE_FIELD" => spec(
             false,
             "use_secret_ref",

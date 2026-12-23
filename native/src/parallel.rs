@@ -4080,6 +4080,7 @@ mod tests {
                     max_bytes: 256,
                 }),
                 sends: None,
+                files: None,
             }],
         };
         let mut b = crate::bundle::Bundle::declare(manifest, now).unwrap();

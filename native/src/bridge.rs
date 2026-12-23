@@ -34,7 +34,9 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:47631";
 
 const ALLOWED_OPS: &[&str] = &[
     "ping", "navigate", "discover", "observe", "fill", "click", "press", "extract", "wait",
-    "assert", "reset",
+    "assert",
+    "reset", // `upload` stays off: no file of this machine leaves by remote command.
+    "select", "drag", "scroll",
 ];
 
 pub fn op_allowed(op: &str) -> bool {

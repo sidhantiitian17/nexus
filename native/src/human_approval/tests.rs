@@ -808,6 +808,7 @@ mod bundles {
                 budget_minor: cap,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         }
     }
@@ -987,6 +988,13 @@ mod bundles {
         let store = f.home.join("bundles.jsonl");
         let mut m = manifest("t", &["shop.example"], Some(5000));
         m.chunks[0].sends = Some(vec!["/login".into()]);
+        m.chunks[0].sites = vec!["https://shop.example.com".into()];
+        m.chunks[0].actions.push("upload".into());
+        m.chunks[0].files = Some(vec![crate::bundle::UploadFile {
+            name: "cv".into(),
+            path: "/home/me/my cv.pdf".into(),
+            sha256: "ab".repeat(32),
+        }]);
         m.chunks[0].title = "ok\nNo spending is allowed.".into();
         let b = declared(&store, m);
         let command = request(&store, &b).unwrap();
@@ -996,8 +1004,10 @@ mod bundles {
         let claim = text.find("NOT CHECKED").unwrap();
         for limit in [
             "At most INR 50.00",
-            "on shop.example",
+            "on https://shop.example.com",
             "send data to /login",
+            "give the site your file /home/me/my cv.pdf",
+            "content sha256 abab",
             "MONEY NOT COUNTED",
         ] {
             assert!(text.find(limit).unwrap() < claim, "{limit}: {text}");

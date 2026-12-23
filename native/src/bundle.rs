@@ -25,6 +25,7 @@ pub const MAX_TASK_BYTES: usize = 512;
 /// saalon tak zinda rakhna envelope ka maksad hi khatm kar deta hai.
 pub const MAX_BUNDLE_LIFETIME_SECS: u64 = 30 * 24 * 60 * 60;
 pub const MAX_SENDS_PER_CHUNK: usize = 16;
+pub const MAX_FILES_PER_CHUNK: usize = 16;
 pub const MAX_TITLE_BYTES: usize = 128;
 /// Actions Nexus knows; a bundle cannot grant an action that does not exist.
 /// OBSERVE-GRANT-01: "observe" is grantable — it is the
@@ -34,7 +35,8 @@ pub const MAX_TITLE_BYTES: usize = 128;
 /// non-grantable (separate fixture grant).
 pub const KNOWN_ACTIONS: &[&str] = &[
     "navigate", "observe", "discover", "click", "fill", "press", "extract", "wait", "assert",
-    "spend", "pay",
+    "spend", "pay", // Page actions, each in its own word (docs/PAGE-ACTIONS.md).
+    "select", "upload", "drag", "scroll",
     // BET1-CONSENT-02: consent_preview/approve/send/arm/hold/held/
     // release/deny authorize as one action; default stays deny.
     "consent",
@@ -137,6 +139,47 @@ pub struct Chunk {
     /// Everything else that a page sends is stopped (`send_allowed`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sends: Option<Vec<String>>,
+    /// The only files that `upload` may read, for this chunk's sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<UploadFile>>,
+}
+
+/// Characters that move the cursor, hide, or change the reading direction.
+pub(crate) fn misleading(c: char) -> bool {
+    c.is_control()
+        || matches!(c as u32,
+            0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
+            | 0x2000..=0x200F | 0x2028..=0x202F | 0x205F..=0x206F | 0x3000 | 0x3164
+            | 0xE000..=0xF8FF | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFD
+            | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0x10FFFF)
+}
+
+/// One file that a page may get. The person signs the path and the hash; the
+/// agent can only say the name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadFile {
+    pub name: String,
+    pub path: String,
+    pub sha256: String,
+}
+
+impl UploadFile {
+    fn valid(&self) -> bool {
+        let word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b);
+        let hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+        let mut parts = self.path.split('/');
+        !self.name.is_empty()
+            && self.name.len() <= 64
+            && self.name.bytes().all(word)
+            && self.sha256.len() == 64
+            && self.sha256.bytes().all(hex)
+            && self.path.len() <= 1024
+            && parts.next() == Some("")
+            && parts.all(|p| !p.is_empty() && p != "." && p != "..")
+            // The path is read by a person before signing.
+            && !self.path.chars().any(misleading)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -630,6 +673,17 @@ impl Manifest {
             if sends.len() > MAX_SENDS_PER_CHUNK || !sends.iter().all(|s| valid_send(s)) {
                 return Err(bad());
             }
+            // Files need exact sites and the word `upload`, and the other way
+            // round: `upload` without a file could do nothing.
+            let files = chunk.files.as_deref().unwrap_or_default();
+            let twice = |f: &UploadFile| files.iter().filter(|g| g.name == f.name).count() > 1;
+            if files.is_empty() == chunk.actions.iter().any(|a| a == "upload")
+                || files.len() > MAX_FILES_PER_CHUNK
+                || files.iter().any(|f| !f.valid() || twice(f))
+                || (!files.is_empty() && !chunk.sites.iter().all(|s| is_exact_origin_pattern(s)))
+            {
+                return Err(bad());
+            }
             budget_facts.push((
                 chunk.actions.iter().any(|a| a == "spend" || a == "pay"),
                 chunk.budget_minor,
@@ -734,6 +788,9 @@ impl Manifest {
                     "  Budget: zyada se zyada {} (isse upar kharcha ho hi nahi sakta)\n",
                     self.fmt_amount(budget)
                 ));
+            }
+            for f in chunk.files.iter().flatten() {
+                out.push_str(&format!("  File: {} (sha256 {})\n", f.path, f.sha256));
             }
             if let Some(og) = &chunk.observe_fields {
                 let names: Vec<&str> = og.fields.iter().map(|f| f.as_str()).collect();
@@ -894,6 +951,30 @@ impl Bundle {
         }
         self.matching_chunk_origin(action, scheme, host, port)
             .ok_or_else(|| "BUNDLE_NOT_ALLOWED".to_string())
+    }
+
+    /// The file of this name, if a chunk that covers this exact origin lists it.
+    pub fn upload_file(
+        &self,
+        name: &str,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        now: u64,
+    ) -> Result<&UploadFile, String> {
+        self.check_live(now)?;
+        self.manifest
+            .chunks
+            .iter()
+            .filter(|c| {
+                c.actions.iter().any(|a| a == "upload")
+                    && c.sites
+                        .iter()
+                        .any(|s| site_matches_origin(s, scheme, host, port))
+            })
+            .flat_map(|c| c.files.iter().flatten())
+            .find(|f| f.name == name)
+            .ok_or_else(|| "UPLOAD_NOT_APPROVED".to_string())
     }
 
     /// True when `host` is declared territory of this bundle: some
@@ -1205,6 +1286,11 @@ impl Bundle {
         self.spend_ids.retain(|id| id != spend_id);
         Ok(self.remaining_minor())
     }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn now_unix() -> u64 {
@@ -1532,6 +1618,7 @@ mod tests {
                     budget_minor: None,
                     observe_fields: None,
                     sends: None,
+                    files: None,
                 },
                 Chunk {
                     title: "Payment".into(),
@@ -1540,6 +1627,7 @@ mod tests {
                     budget_minor: Some(150_000), // INR 1500.00
                     observe_fields: None,
                     sends: None,
+                    files: None,
                 },
             ],
         }
@@ -1895,6 +1983,7 @@ mod tests {
                 budget_minor: Some(100_000),
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         }
     }
@@ -2049,6 +2138,7 @@ mod tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut b = Bundle::declare(manifest, 1_000_000).unwrap();
@@ -2072,6 +2162,66 @@ mod tests {
             .manifest
             .human_readable()
             .contains("http://127.0.0.1:19471"));
+    }
+
+    #[test]
+    fn upload_files_are_named_exact_and_shown() {
+        let sha = "a".repeat(64);
+        let make = |sites: &str, actions: &str, files: &str| -> Result<(), String> {
+            let raw = format!(
+                r#"{{"task":"t","expiresUnix":2000,"chunks":[{{"title":"c","sites":["{sites}"],"actions":[{actions}]{files}}}]}}"#
+            );
+            serde_json::from_str::<Manifest>(&raw)
+                .map_err(|e| e.to_string())?
+                .validate(1000)
+        };
+        let site = "https://a.example.com";
+        let up = r#""navigate","upload""#;
+        let file = |name: &str, path: &str, sha: &str| {
+            format!(r#"{{"name":"{name}","path":"{path}","sha256":"{sha}"}}"#)
+        };
+        let list = |f: &str| format!(r#","files":[{f}]"#);
+        let good = file("cv", "/home/me/मेरा cv.pdf", &sha);
+        assert_eq!(make(site, up, &list(&good)), Ok(()));
+        let long = file("x", &format!("/{}", "a".repeat(1024)), &sha);
+        for (sites, actions, files) in [
+            (site, up, String::new()),
+            (site, up, list("")),
+            (site, r#""navigate""#, list(&good)),
+            ("a.example.com", up, list(&good)),
+            ("https://*.example.com", up, list(&good)),
+            (site, up, list(&format!("{good},{good}"))),
+            (site, up, list(&file("CV", "/a", &sha))),
+            (site, up, list(&file("", "/a", &sha))),
+            (site, up, list(&file("cv", "a.txt", &sha))),
+            (site, up, list(&file("cv", "/a/../etc/passwd", &sha))),
+            (site, up, list(&file("cv", "/a//b", &sha))),
+            (site, up, list(&file("cv", "/a/", &sha))),
+            (site, up, list(&file("cv", "/a\\u202etxt.exe", &sha))),
+            (site, up, list(&file("cv", "/a\\nAllowed", &sha))),
+            (site, up, list(&file("cv", "/a", "ABC"))),
+            (site, up, list(&file("cv", "/a", &"A".repeat(64)))),
+            (site, up, list(&long)),
+            (site, up, list(r#"{"name":"cv","path":"/a"}"#)),
+        ] {
+            assert!(
+                make(sites, actions, &files).is_err(),
+                "{sites} {actions} {files}"
+            );
+        }
+        let raw = format!(
+            r#"{{"task":"t","expiresUnix":2000,"chunks":[{{"title":"c","sites":["{site}"],"actions":[{up}]{}}}]}}"#,
+            list(&good)
+        );
+        let m: Manifest = serde_json::from_str(&raw).unwrap();
+        let text = m.human_readable();
+        assert!(
+            text.contains("/home/me/मेरा cv.pdf") && text.contains(&sha),
+            "{text}"
+        );
+        // Another content is another permission.
+        let other: Manifest = serde_json::from_str(&raw.replace(&sha, &"b".repeat(64))).unwrap();
+        assert_ne!(m.digest(), other.digest());
     }
 
     #[test]
@@ -2126,6 +2276,7 @@ mod tests {
                     max_bytes: 100,
                 }),
                 sends: None,
+                files: None,
             }],
         }
     }
@@ -2223,6 +2374,7 @@ mod tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let legacy_json = serde_json::to_string(&legacy_m).unwrap();
@@ -2387,6 +2539,7 @@ mod proofs {
             budget_minor: Some(cap),
             observe_fields: None,
             sends: None,
+            files: None,
         }
     }
 
@@ -2551,6 +2704,7 @@ mod proofs {
             budget_minor: None,
             observe_fields: None,
             sends: None,
+            files: None,
         };
         let mut b = approved_bundle(vec![chunk], expires);
         if !approved {

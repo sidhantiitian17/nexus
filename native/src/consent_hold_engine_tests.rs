@@ -21,6 +21,7 @@ fn bundle_engine(actions: &[&str]) -> (Engine, tempfile::TempDir) {
             budget_minor: None,
             observe_fields: None,
             sends: None,
+            files: None,
         }],
     };
     let mut bundle = Bundle::declare(manifest, now).unwrap();

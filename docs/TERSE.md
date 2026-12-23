@@ -33,6 +33,8 @@ docs/BRIDGE.md. Measured over the real bridge (ping+navigate+discover,
 | click | `{"c":1}` (+`sc` stillConnected 1/0) |
 | fill | `{"f":1}` (+`c` confirmed 1/0) |
 | press | `{"p":key}` |
+| select, upload, drag | `{"s"/"up"/"dr":0/1,"c":0/1}` (done, confirmed) |
+| scroll | `{"m":0/1,"end":0/1}` (moved, end reached) |
 | extract | `{"t":text,"m":mode,"u":1}` (+`tr`/`rd`/`rc`/`rs`) |
 | wait | `{"w":waited,"s":1}` |
 | assert | `{"p":1}` (+`v` visible 1/0) |

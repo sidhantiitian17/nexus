@@ -8,6 +8,7 @@ use super::host::{self, Invoker};
 use super::keys::KeyStore;
 use super::payment_request::{self, PaymentRequest};
 use super::{exact_code, plan_json, short_code, text, RunApprovalFile, SigningKey};
+use crate::bundle::misleading;
 use crate::strategy::ApprovalRequest;
 use crate::tradecore::types::{Digest, Refusal};
 use ring::rand::SecureRandom as _;
@@ -27,16 +28,6 @@ pub(super) struct Ask {
     /// Words of whoever asked, never checked.
     pub claim: String,
     pub code: String,
-}
-
-/// Characters that move the cursor, hide, or change the reading direction.
-fn misleading(c: char) -> bool {
-    c.is_control()
-        || matches!(c as u32,
-            0xAD | 0x34F | 0x61C | 0x115F | 0x1160 | 0x17B4 | 0x17B5 | 0x180B..=0x180F
-            | 0x2000..=0x200F | 0x2028..=0x202F | 0x205F..=0x206F | 0x3000 | 0x3164
-            | 0xE000..=0xF8FF | 0xFE00..=0xFE0F | 0xFEFF | 0xFFA0 | 0xFFF0..=0xFFFD
-            | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0000..=0x10FFFF)
 }
 
 /// Each line behind a bar, so that foreign text cannot pass for ours.
