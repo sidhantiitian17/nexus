@@ -184,7 +184,8 @@ fn consent_hold_in_chrome_releases_exactly_once_with_idempotency_key() {
         );
     }
     let on = ok(&mut engine, json!({"id": "c", "op": "consent_hold"}));
-    assert_eq!(on["fetchOwner"], "consent_hold");
+    // The send rule paused requests before; hold mode decides over it.
+    assert_eq!(on["fetchOwner"], "bundle_guard");
 
     // 1. Without approval: held, zero server effects.
     eval(&mut engine, "send()");

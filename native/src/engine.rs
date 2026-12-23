@@ -561,9 +561,10 @@ const JS_NO_SOCKETS: &str = r#"function(allowed) {
   delete globalThis.WebSocketStream;
   if (!Socket) return;
   const guarded = new Proxy(Socket, { construct(target, args, self) {
-    let path = '';
-    try { path = new URL(args[0], location.href).pathname; } catch (_) {}
-    if (!allowed.includes(path)) {
+    let url = null;
+    try { url = new URL(args[0], location.href); } catch (_) {}
+    const own = url && /^(localhost|127(\.\d+){3}|\[::1\])$/.test(url.hostname);
+    if (!url || !(allowed ? allowed.includes(url.pathname) : own)) {
       throw new DOMException('Not in the approved permission', 'SecurityError');
     }
     return Reflect.construct(target, args, self);
@@ -2287,6 +2288,8 @@ pub struct Engine {
     /// FETCH-01: Fetch-domain document guard installed on Chrome.
     /// Bundle mode refuses to browse without it (fail-closed).
     fetch_guard_installed: bool,
+    /// Stopped sends that an answer has already spoken of.
+    sends_told: u64,
     /// W4: consent hold mode to re-arm after a cold (re)launch.
     consent_hold_memory: crate::consent_hold::HoldMemory,
     /// Host of the current page, tracked from the live main-frame URL.
@@ -2402,6 +2405,7 @@ impl Engine {
             secrets_vault_fingerprint: None,
             doc_gen: 0,
             fetch_guard_installed: false,
+            sends_told: 0,
             consent_hold_memory: Default::default(),
             current_host: None,
             current_url: None,
@@ -3229,6 +3233,9 @@ impl Engine {
             }
             (_, outcome) => outcome,
         };
+        if sends_before.is_some_and(|before| self.sends_blocked() == before) && outcome.is_ok() {
+            self.let_page_send();
+        }
         // Whatever the page answered, it tried to change something that no
         // person approved. The request never left the browser.
         let outcome = match sends_before {
@@ -3236,8 +3243,16 @@ impl Engine {
                 "SEND_NOT_APPROVED",
                 "The page tried to send something that the permission does not name; it was stopped",
             )),
-            _ => outcome,
+            // One that an earlier action caused, but later than its answer.
+            _ => outcome.map(|mut ok| {
+                let late = self.sends_blocked().saturating_sub(self.sends_told);
+                if let (true, Some(o)) = (late > 0, ok.data.as_object_mut()) {
+                    o.insert("sendsStoppedSinceLastAnswer".into(), json!(late));
+                }
+                ok
+            }),
         };
+        self.sends_told = self.sends_blocked();
         if protected {
             let blocked = outcome
                 .as_ref()
@@ -3258,6 +3273,20 @@ impl Engine {
             }
         }
         outcome
+    }
+
+    /// Gives the page two turns of its own loop after an action. A request it
+    /// makes in them is seen before the action is called a success. One that
+    /// comes later is stopped too, and the next answer names it.
+    fn let_page_send(&mut self) {
+        if let Some(chrome) = self.chrome.as_mut() {
+            let _ = chrome.call(
+                "Runtime.evaluate",
+                json!({"expression": "new Promise(r => setTimeout(() => setTimeout(r, 0), 0))",
+                       "awaitPromise": true, "returnByValue": true}),
+                500,
+            );
+        }
     }
 
     fn sends_blocked(&self) -> u64 {
@@ -4478,7 +4507,16 @@ impl Engine {
     /// never browses unguarded. Non-bundle mode pays nothing.
     fn ensure_fetch_guard(&mut self, timeout_ms: u64) -> Result<(), EngineError> {
         let Some(bundle_id) = self.bundle_id.clone() else {
-            return Ok(());
+            // No permission: every page may be read, none may send.
+            if self.fetch_guard_installed {
+                return Ok(());
+            }
+            return self.install_guards(
+                std::sync::Arc::new(|_| true),
+                std::sync::Arc::new(crate::bundle::send_allowed_unsigned),
+                Value::Null,
+                timeout_ms,
+            );
         };
         if let Some(chrome) = self.chrome.as_ref() {
             if !chrome.has_egress_gate() || chrome.egress_bundle_id() != Some(bundle_id.as_str()) {
@@ -4490,6 +4528,7 @@ impl Engine {
                 self.current_url = None;
                 self.current_loader_id = None;
                 self.fetch_guard_installed = false;
+                self.sends_told = 0;
                 if let Some(mut chrome) = self.chrome.take() {
                     chrome.close();
                 }
@@ -4508,6 +4547,34 @@ impl Engine {
             self.bundle_id.clone(),
             self.bundle_origin_pin.clone(),
         );
+        // The signed manifest cannot change during the session.
+        let rules = manifest.clone();
+        let sockets: Vec<&str> = manifest
+            .chunks
+            .iter()
+            .flat_map(|c| c.sends.iter().flatten())
+            .filter_map(|s| s.strip_prefix("ws:"))
+            .collect();
+        self.install_guards(
+            guard,
+            std::sync::Arc::new(move |method, url| {
+                crate::bundle::send_allowed(&rules, method, url)
+            }),
+            json!(sockets),
+            timeout_ms,
+        )
+    }
+
+    /// Pauses every request before it leaves: `guard` says which address may
+    /// load, `sends` which request may change something. `sockets` lists the
+    /// web socket paths, or is null for sockets to this machine only.
+    fn install_guards(
+        &mut self,
+        guard: crate::cdp::FetchGuard,
+        sends: crate::cdp::SendGuard,
+        sockets: Value,
+        timeout_ms: u64,
+    ) -> Result<(), EngineError> {
         let chrome = self
             .chrome
             .as_mut()
@@ -4523,21 +4590,11 @@ impl Engine {
                     .map(str::to_string)
             });
         chrome.set_fetch_guard(guard, main_frame_id);
-        // The signed manifest cannot change during the session.
-        let rules = manifest.clone();
-        chrome.set_send_guard(std::sync::Arc::new(move |method, url| {
-            crate::bundle::send_allowed(&rules, method, url)
-        }));
-        let sockets: Vec<&str> = manifest
-            .chunks
-            .iter()
-            .flat_map(|c| c.sends.iter().flatten())
-            .filter_map(|s| s.strip_prefix("ws:"))
-            .collect();
+        chrome.set_send_guard(sends);
         chrome
             .call(
                 "Page.addScriptToEvaluateOnNewDocument",
-                json!({"source": format!("({JS_NO_SOCKETS})({});", json!(sockets)),
+                json!({"source": format!("({JS_NO_SOCKETS})({sockets});"),
                        "runImmediately": true}),
                 timeout_ms,
             )
@@ -4833,6 +4890,7 @@ impl Engine {
         self.current_host = None;
         self.current_url = None;
         self.current_loader_id = None;
+        self.sends_told = 0;
         self.fetch_guard_installed = false;
         if let Some(mut chrome) = self.chrome.take() {
             chrome.close();

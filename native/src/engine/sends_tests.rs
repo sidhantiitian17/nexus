@@ -75,6 +75,26 @@ fn session(dir: &std::path::Path, port: u16) -> Engine {
     e
 }
 
+/// The action is refused, or on a slow machine the next answer says that
+/// something was stopped. Never silence.
+fn stopped(go: &mut impl FnMut(Value) -> Value, op: Value) {
+    let r = go(op.clone());
+    if r["ok"] == false {
+        assert_eq!(r["error"]["code"], "SEND_NOT_APPROVED", "{op}: {r}");
+        assert_eq!(r["error"]["retryable"], false, "{r}");
+        return;
+    }
+    for _ in 0..50 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let r = go(json!({"id":"late","op":"observe"}));
+        if r["result"]["sendsStoppedSinceLastAnswer"].as_u64() == Some(1) {
+            eprintln!("late: {op}");
+            return;
+        }
+    }
+    panic!("{op}: neither refused nor reported");
+}
+
 #[test]
 fn no_page_action_places_an_order() {
     // SAFETY: no preconditions.
@@ -95,9 +115,7 @@ fn no_page_action_places_an_order() {
         json!({"id":"5","op":"press","selector":"#submit","key":"Space"}),
         json!({"id":"6","op":"press","selector":"#xhr","key":"Enter"}),
     ] {
-        let r = go(op.clone());
-        assert_eq!(r["error"]["code"], "SEND_NOT_APPROVED", "{op}: {r}");
-        assert_eq!(r["error"]["retryable"], false, "{r}");
+        stopped(&mut go, op);
     }
     // One that the page sends later, while something else is going on.
     go(json!({"id":"7","op":"click","selector":"#late"}));
@@ -121,4 +139,47 @@ fn no_page_action_places_an_order() {
         r["result"]["bundle"]["fetchBlocked"]["sends"].as_u64() >= Some(7),
         "{r}"
     );
+}
+
+/// Without any permission the same holds for every site. Only pages on this
+/// machine itself may send, so that local development needs no signature.
+#[test]
+fn without_a_permission_no_site_gets_an_order() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: Chrome refuses root");
+        return;
+    }
+    let (port, seen) = shop();
+    let mut e = Engine::new();
+    let mut go = |v: Value| e.execute(&v);
+    // Chrome sends this name to 127.0.0.1; the rule treats it as a site.
+    let site = format!("http://shop.localhost:{port}/");
+    let r = go(json!({"id":"0","op":"navigate","url":site}));
+    assert_eq!(r["ok"], true, "{r}");
+    for op in [
+        json!({"id":"1","op":"click","selector":"#xhr"}),
+        json!({"id":"2","op":"click","selector":"#beacon"}),
+        json!({"id":"3","op":"click","selector":"#submit"}),
+        json!({"id":"4","op":"press","selector":"#q","key":"Enter"}),
+        json!({"id":"5","op":"press","selector":"#xhr","key":"Enter"}),
+    ] {
+        stopped(&mut go, op);
+    }
+    go(json!({"id":"6","op":"click","selector":"#late"}));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    go(json!({"id":"7","op":"click","selector":"#sock"}));
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+    // Reading and moving about still work.
+    let r = go(json!({"id":"8","op":"click","selector":"#plain"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = go(json!({"id":"9","op":"click","selector":"#link"}));
+    assert_eq!(r["ok"], true, "{r}");
+    // A page on this machine may send.
+    let r = go(json!({"id":"10","op":"navigate","url":format!("http://127.0.0.1:{port}/")}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = go(json!({"id":"11","op":"click","selector":"#search"}));
+    assert_eq!(r["ok"], true, "{r}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(*seen.lock().unwrap(), ["GET /other", "POST /search"]);
 }

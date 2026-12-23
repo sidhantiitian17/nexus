@@ -573,6 +573,24 @@ pub fn send_allowed(manifest: &Manifest, method: &str, url: &str) -> bool {
     })
 }
 
+/// The same rule for a session without a permission: a page may be read, and
+/// may send only to this machine itself, by its fixed names. Any other name,
+/// `x.localhost` included, counts as a site.
+pub fn send_allowed_unsigned(method: &str, url: &str) -> bool {
+    if matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        return true;
+    }
+    match url::Url::parse(url)
+        .ok()
+        .and_then(|u| Some(u.host()?.to_owned()))
+    {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 impl Manifest {
     pub fn validate(&self, now: u64) -> Result<(), String> {
         let bad = || "BUNDLE_INVALID".to_string();
