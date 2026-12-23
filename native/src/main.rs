@@ -25,6 +25,8 @@ mod gym_sim;
 mod human_approval;
 mod ide;
 mod ir;
+mod lane;
+mod lane_cli;
 mod latency;
 mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch
@@ -5608,6 +5610,14 @@ fn run_apispec_mode(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // An experiment with its own few flags (docs/LANE.md).
+    if std::env::args_os().nth(1).is_some_and(|a| a == "lane") {
+        let rest: Vec<String> = std::env::args_os()
+            .skip(2)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        return lane_cli::main(&rest);
+    }
     let opts = match parse_args() {
         Ok(o) => o,
         Err((code, msg)) => {

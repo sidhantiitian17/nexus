@@ -1332,6 +1332,8 @@ pub struct Chrome {
     /// What a page may send without a payment signature; see
     /// `bundle::send_allowed`. Set together with the Fetch guard.
     send_guard: Option<SendGuard>,
+    /// While set, page requests of the main frame are kept here and stopped.
+    pub(crate) catch: Option<Vec<Value>>,
     /// Open only while a payment that a person signed is being made.
     paying: bool,
     /// BET1-CONSENT-02: opt-in wire-bound consent hold (consent_hold.rs).
@@ -1725,6 +1727,7 @@ impl Chrome {
             closing: false,
             fetch_guard: None,
             send_guard: None,
+            catch: None,
             paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
@@ -2296,6 +2299,7 @@ impl Chrome {
             closing: false,
             fetch_guard: None,
             send_guard: None,
+            catch: None,
             paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
@@ -2556,6 +2560,11 @@ impl Chrome {
             self.fetch_blocked.last_host = Some(blocked_host_label(&url));
         }
         let in_territory = allow;
+        let caught = allow && is_document && kind.is_none() && self.catch.is_some();
+        if let Some(c) = self.catch.as_mut().filter(|_| caught) {
+            c.push(msg["params"]["request"].clone());
+        }
+        let allow = allow && !caught;
         let allow = allow && !self.send_refused(msg);
         if in_territory && !allow {
             self.fetch_blocked.sends += 1;
@@ -3798,6 +3807,7 @@ mod chrome_discovery_tests {
             closing: false,
             fetch_guard: None,
             send_guard: None,
+            catch: None,
             paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
@@ -3892,6 +3902,7 @@ mod chrome_discovery_tests {
             closing: false,
             fetch_guard: None,
             send_guard: None,
+            catch: None,
             paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
@@ -4060,6 +4071,7 @@ mod chrome_discovery_tests {
             closing: false,
             fetch_guard: None,
             send_guard: None,
+            catch: None,
             paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
@@ -4356,6 +4368,7 @@ mod chrome_discovery_tests {
             closing: false,
             fetch_guard: None,
             send_guard: None,
+            catch: None,
             paying: false,
             main_frame_id: None,
             fetch_blocked: FetchBlocked::default(),
