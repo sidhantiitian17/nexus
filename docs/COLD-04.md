@@ -392,7 +392,7 @@ aane se pehle. Wajah neeche numbers mein hai.
   product speed claim nahi. Ek host par claim ki wording
   usi host tak seemit rahegi (upar wala rule barkarar).
 - Execution clearance: Dot ne saaf kaha exploratory
-  24-run ABBA ka design ready hai, clearance Prashast
+  24-run ABBA ka design ready hai, clearance owner
   directly denge, woh infer nahi kar rahe. Teddy bhi infer
   nahi karega: ABBA abhi execute nahi hua, koi push/
   publish nahi, release gate FAIL barkarar.

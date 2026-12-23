@@ -6,11 +6,11 @@ This directory provides host-owned Linux `systemd` oneshot unit templates for ru
 
 Each operation uses a dedicated, fixed unit file with matching `--grant <op>` and bounded `StandardInput=data` / `StandardInputText={"id":"host","op":"<op>"}`:
 
-- [nexus-host-sandboxProbe.service](file:///home/prashast-sidhant/nexus/worker/deploy/nexus-host-sandboxProbe.service) — default local unit (`PrivateNetwork=yes`, loopback only)
-- [nexus-host-fixtureReplay.service](file:///home/prashast-sidhant/nexus/worker/deploy/nexus-host-fixtureReplay.service) — default local unit (`PrivateNetwork=yes`, loopback only)
-- [nexus-host-benchmark.service](file:///home/prashast-sidhant/nexus/worker/deploy/nexus-host-benchmark.service) — default local unit (`PrivateNetwork=yes`, loopback only)
-- [nexus-host-browserStages.service](file:///home/prashast-sidhant/nexus/worker/deploy/nexus-host-browserStages.service) — fixed local unit for staged browser lifecycle verification (`PrivateNetwork=yes`, loopback only; supported in `worker/protocol.js` and `worker/ops.js`)
-- [nexus-host-publicReplay.service](file:///home/prashast-sidhant/nexus/worker/deploy/nexus-host-publicReplay.service) — separate unit, **disabled by default** (`ConditionPathExists=/etc/nexus-host/public-replay-egress.policy`, `IPAddressDeny=any`) until an independently enforced outbound restriction to the fixed `example.com` HTTPS endpoint (including DNS) is configured and confirmed
+- [nexus-host-sandboxProbe.service](nexus-host-sandboxProbe.service) — default local unit (`PrivateNetwork=yes`, loopback only)
+- [nexus-host-fixtureReplay.service](nexus-host-fixtureReplay.service) — default local unit (`PrivateNetwork=yes`, loopback only)
+- [nexus-host-benchmark.service](nexus-host-benchmark.service) — default local unit (`PrivateNetwork=yes`, loopback only)
+- [nexus-host-browserStages.service](nexus-host-browserStages.service) — fixed local unit for staged browser lifecycle verification (`PrivateNetwork=yes`, loopback only; supported in `worker/protocol.js` and `worker/ops.js`)
+- [nexus-host-publicReplay.service](nexus-host-publicReplay.service) — separate unit, **disabled by default** (`ConditionPathExists=/etc/nexus-host/public-replay-egress.policy`, `IPAddressDeny=any`) until an independently enforced outbound restriction to the fixed `example.com` HTTPS endpoint (including DNS) is configured and confirmed
 
 ## Architecture & Trust Boundaries
 
