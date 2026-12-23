@@ -20,6 +20,10 @@ Every command has the full path `/usr/local/bin/nexus`. If you have an older `ne
 
 Never paste the token into a chat or an agent.
 
+## Newer version
+Stop the engine with `Ctrl+C`, run the two lines of step 1 again from the new folder, and open Claude Code again.
+Key, token, Claude Code entry and paper money stay as they are.
+
 ## Every trading day
 1. After 9:15 check the prices: `/usr/local/bin/nexus trade live-check --symbols IDEA,YESBANK`
 2. Start the engine and leave its window open: `nexus-paper-run live`
@@ -35,7 +39,9 @@ Practice money and live-price money are kept apart.
 To see a sale at the stop, practise on a falling day: `SCENARIO=slow_bleed SPEED=10 nexus-paper-run practice`.
 
 ## Known limits
-- The Upstox message layout has not been tried against Upstox itself. The engine refuses to start when its check fails.
-- Charges other than brokerage and the square-off fee are sample values.
+- Upstox prices came in on a real day (23 December 2026), but no buy or sale has been tried on them yet. The engine
+  refuses to start when its price check fails.
+- Charge rates are from Upstox's public page of the same day, not from a contract note. A money life that has started
+  keeps the rates it started with.
 - A program running as your own user can still show you false text or change your own files.
   See HUMAN-APPROVAL.md. A separate Linux user for the agent is the stronger setup.
