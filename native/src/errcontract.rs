@@ -234,7 +234,7 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
         "SEND_NOT_APPROVED" => spec(
             false,
             "human_approval",
-            "To pay, use pay_preview and pay. For another form, the person must approve a permission that names its path in `sends`.",
+            "To pay, use pay_preview and pay. For another form, start with a permission that the person approved and that names its path in `sends`.",
         ),
         "BUNDLE_BUDGET_EXCEEDED" => spec(
             false,

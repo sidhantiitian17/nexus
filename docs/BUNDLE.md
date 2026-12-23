@@ -52,6 +52,12 @@ page ki har request jo GET, HEAD ya OPTIONS nahi hai, browser se nikalne se pehl
 Ruki hui request par `click`/`press` `SEND_NOT_APPROVED` deta hai; ping ka `fetchBlocked.sends` ginti deta hai.
 Web socket bhi page ko tabhi milta hai jab `sends` mein `ws:/path` ho. Test: `engine/sends_tests.rs`.
 
+Bina `--bundle` wale session mein bhi yahi rok hai. Har site padhi ja sakti hai, click aur scroll chalta hai,
+par GET, HEAD aur OPTIONS ke alawa request sirf isi machine ko ja sakti hai (`localhost`, `127.x`, `::1`).
+Login ya search form ke liye us site ki permission chahiye. Action page ke do turn ruk kar jawab deta hai; jo
+request uske baad ruke, agla jawab use `sendsStoppedSinceLastAnswer` mein ginta hai. Naap (23 Dec 2026, local
+page, median, n=75): click 23.7 se 29.4 ms, halka page 33.9 se 37.3 ms, 60 file wala page 97 se 125 ms.
+
 Yeh rule kya nahi pakadta: site jo GET par hi order le le; worker ya dusre origin ke frame ke andar ka web
 socket; `sends` mein insaan ka diya hua path jo asal mein order karta ho; signed payment ke dauraan page ki
 baaki requests; aur `--bundle` ke bina chala session, jis par yeh rule lagta hi nahi.
@@ -359,7 +365,7 @@ fmt/clippy clean, native **658 pass** (lib 78 + main 540 + supervisor 40,
 - Guarded worker requests Nexus ke CDP pump (op execution) ke dauraan
   answer hote hain; agent idle ho toh background worker fetch agle op
   tak paused reh sakta hai (existing Fetch-guard architecture).
-- Popup guard bundle mode tak seemit hai; non-bundle mode mein
+- Popup ka address sirf bundle mode mein jaancha jaata hai; non-bundle mode mein
   popup pehle jaisa khulta hai (wahan koi declared territory hi
   nahi hai). Declared popup khula rehta hai aur agent use drive
   nahi karta — uske andar ki foreign navigation block + close hoti
