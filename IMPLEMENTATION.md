@@ -2,7 +2,7 @@
 
 Use the Phase 4 section of README.md and bench/PHASE4.md. The optional
 timer setting is fixed at launch. No arbitrary Chrome flags are accepted.
-The first reverse patch restores Phase 4, then Phase 3 before the frozen A/B/C chain.
+The first reverse patch restores Phase 3 before the frozen A/B/C chain.
 scripts/stage-phase4.sh verifies the measured digest and packages files
 for review. Only the existing host deployment mechanism installs them.
 

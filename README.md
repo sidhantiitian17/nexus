@@ -1,66 +1,57 @@
 # Nexus Browser Runtime
 
-A native Rust terminal browser for deterministic workflows over private
-Chrome DevTools Protocol pipes. Start with [AGENTS.md](AGENTS.md),
-[progress](PROGRESS.md) and [open tasks](TASKS.md).
+## MCP (Model Context Protocol)
 
-## Fresh checkout
-
-Linux x86-64 and Google Chrome at `/opt/google/chrome/chrome` are required
-for browser execution. Install a C compiler, linker and common build tools.
-Use the project-local Rust installer below on a new machine. The first
-build fetches the locked dependencies. No host deployment is needed.
-
-```bash
-bash scripts/rust-toolchain.sh
-bash scripts/native-build.sh --locked
-bash scripts/native-test.sh
-bash scripts/build-abc.sh --check
-printf '%s\n' '{"op":"ping"}' | bin/nexus --jsonl
-bin/nexus --sandbox-probe
-```
-
-For the optional Node 20+ oracle, run `npm ci --ignore-scripts`, followed
-by `npm run test:unit`, `npm run test:worker` and `npm run test:e2e`.
-Python benchmark clients use Python 3.11+ and tiktoken. Install tiktoken
-in a virtual environment before running them. The initial tokenizer setup
-requires network access. Stock Browse comparison requires separate research
-dependencies. See [UPSTREAM.md](UPSTREAM.md) for the pinned revision.
-
-
-## Phase 5 development interface
-
-A version 1 recipe binds booleans, integers or strings to instruction fields.
-Use only non-secret values. Save the recipe and returned digest in your own
-project file. In a new process send the same compile request with the
-expected digest to rebuild the session-local plan under current grants.
-Compiled instructions are never loaded as untrusted bytecode.
+`bin/nexus --mcp` serves MCP over stdio (newline-delimited JSON-RPC 2.0,
+protocol `2025-06-18`), so Claude Code, Codex or any MCP client can drive
+Nexus. It is only a face: every `tools/call` becomes the same JSONL command
+and runs through the same engine path, so validation, bundle gates, grants,
+the Chromium sandbox and refusals are identical to `--jsonl` (refusals are
+recorded in the same decision step log when that is switched on).
 
 ```json
-{"op":"compile","recipe":{"version":1,"bindings":{"offset":1000},"steps":[{"op":"at","us":{"var":"offset"}}]}}
+{
+  "mcpServers": {
+    "nexus": { "command": "bin/nexus", "args": ["--mcp"] }
+  }
+}
 ```
 
-Use the returned digest in the following commands in the same JSONL session.
-
-```json
-{"op":"invoke","digest":"<digest>"}
-{"op":"subscribe","digest":"<digest>","event":{"kind":"deadline","afterUs":5000}}
-{"op":"listen","digest":"<digest>"}
-{"op":"unsubscribe","digest":"<digest>"}
-{"op":"forget","digest":"<digest>"}
-```
-
-Up to 16 plans may be cached per process. Text and mutation subscriptions
-use browser events during an explicit listen. Deadline offsets start at
-listen. Health and completed subscriptions react to successful top-level
-commands. Reactions do not recurse. Use separate processes for independent
-concurrent sessions. Only read-only waits may use `retryWait` with 1–3 attempts.
-
-The opt-in fixture health request uses a destination-bound encrypted
-in-memory capability. `{"op":"revokeFixture"}` drops that grant for the
-session. There is no credential import, external API discovery or model
-provider connection in this build. See [verification](bench/PHASE5.md)
-and [remaining work](TASKS.md).
+- Tools (fixed allowlist, 1:1 with JSONL ops): `ping navigate discover click
+  fill press extract wait assert observe replay compile invoke spend api reset
+  pay_preview pay pay_status pay_reconcile workflow program latency
+  deadline_compile deadline_run deadline_arm deadline_status deadline_cancel
+  consent_preview consent_send consent_arm consent_hold consent_held
+  consent_release consent_deny`.
+- Consent approval is **human-only** on every face, JSONL included:
+  `consent_approve` answers `CONSENT_HUMAN_ONLY` and is never executed. The
+  person approves with a root command that asks for their password
+  (`sudo -k nexus approve ...`, see `docs/HUMAN-APPROVAL.md`), either one held
+  request or a whole bounded run before it starts. Paper trading uses the same
+  approval: setup in `docs/PAPER-RUN-SETUP.md`, rules in `docs/TRADE-RUN.md`.
+  `tools/list` gives each one's JSON Schema, and the server enforces it before
+  anything runs: unknown arguments, a wrong JSON type (e.g. `"ttlMs":"5"`) or a
+  missing required argument is `-32602` and never executes. No tool can set
+  `op`, `id`, `path` or any grant.
+- Grants are launch flags only, e.g. `"args": ["--mcp", "--bundle", "<id>"]`
+  or `["--mcp", "--fixture-api"]`. Without them `spend`/`api` come back as
+  `isError: true` with `BUNDLE_NOT_ALLOWED` / `ACCESS_DENIED`. `pay` and the
+  other `pay_*` tools are refused with `BUNDLE_NOT_ALLOWED` without `--bundle`
+  (same engine guard as JSONL), and `pay` also needs a signed mandate.
+- `subscribe`, `unsubscribe`, `listen` and `forget` are deliberately not
+  exposed yet. `listen` blocks until its event fires, and this server handles
+  one request at a time, so it would stall every other tool; doing it properly
+  needs MCP notifications on a separate push path plus cancellation. Use them
+  over `--jsonl` for now.
+- Chrome starts lazily on the first browser tool; `initialize`, `tools/list`
+  and `ping` work without Chrome.
+- Tool results: `content[0].text` is the compact JSONL reply; `isError` is true
+  when the reply has `ok:false`. Protocol errors carry the Nexus error contract
+  (`code`, `message`, `retryable`, `details.nextStep`) in `error.data`.
+- Input lines are capped at 1 MiB; an oversize line gets an error and the stream
+  keeps going. Tool replies use the same 512 KiB cap as JSONL output: an
+  oversize reply becomes `isError: true` with `OUTPUT_TOO_LARGE`, never a
+  truncated payload. Nothing but protocol messages is written to stdout.
 
 ## Phase 4 controls
 
@@ -268,6 +259,14 @@ printf '%s\n' \
   '{"id":"7","op":"exit"}' \
 | ./bin/nexus --jsonl
 ```
+
+In `extract`, `mode:"text"` and `mode:"structured"` traverse nested open shadow
+roots (declarative or attached) and slotted content once in rendered order,
+bounded by depth and node caps (`truncated:true` if a cap is hit). Hidden nodes,
+non-visible carriers (`script`/`style`/`noscript`/`template`), attribute values,
+and input values (including passwords) are excluded. Subtrees without open
+shadow roots keep the existing fast path unchanged. Closed shadow roots and
+cross-origin frames remain unreadable and are not included in extraction output.
 
 ### 3. Deterministic Parameterized Replay
 

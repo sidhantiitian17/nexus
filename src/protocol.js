@@ -180,12 +180,16 @@ export function validateCommand(rawCmd) {
         : typeof rawCmd.attr === 'string'
           ? rawCmd.attr
           : 'text';
-      if (!['text', 'value', 'html'].includes(mode)) {
-        throw new NexusError(ErrorCode.MALFORMED_INPUT, 'extract mode must be text, value, or html');
+      if (!['text', 'value', 'html', 'structured'].includes(mode)) {
+        throw new NexusError(ErrorCode.MALFORMED_INPUT, 'extract mode must be text, value, html, or structured');
       }
       const maxBytes = rawCmd.maxBytes !== undefined ? Number(rawCmd.maxBytes) : 4096;
       if (!Number.isFinite(maxBytes) || maxBytes < 16 || maxBytes > 65536) {
         throw new NexusError(ErrorCode.MALFORMED_INPUT, 'extract maxBytes must be between 16 and 65536');
+      }
+      const maxRows = rawCmd.maxRows !== undefined ? Number(rawCmd.maxRows) : 200;
+      if (!Number.isFinite(maxRows) || maxRows < 1 || maxRows > 1000) {
+        throw new NexusError(ErrorCode.MALFORMED_INPUT, 'extract maxRows must be between 1 and 1000');
       }
       return {
         id,
@@ -193,13 +197,14 @@ export function validateCommand(rawCmd) {
         target: normalizeTarget(rawCmd.target ?? rawCmd.ref ?? rawCmd.selector),
         mode,
         maxBytes: Math.floor(maxBytes),
+        maxRows: Math.floor(maxRows),
         timeoutMs,
       };
     }
 
     case 'wait': {
       const event = typeof rawCmd.event === 'string' ? rawCmd.event.trim() : 'selector';
-      if (!['selector', 'text', 'load', 'domcontentloaded', 'networkidle', 'dom_change'].includes(event)) {
+      if (!['selector', 'text', 'load', 'domcontentloaded', 'networkidle', 'dom_change', 'settled'].includes(event)) {
         throw new NexusError(ErrorCode.MALFORMED_INPUT, `Unsupported wait event "${event}"`);
       }
       const hasTarget = rawCmd.target !== undefined || rawCmd.ref !== undefined || rawCmd.selector !== undefined;
@@ -212,6 +217,13 @@ export function validateCommand(rawCmd) {
       if (event === 'text' && !text) {
         throw new NexusError(ErrorCode.MALFORMED_INPUT, 'wait event "text" requires "text"');
       }
+      let quietMs;
+      if (rawCmd.quietMs !== undefined) {
+        if (!Number.isInteger(rawCmd.quietMs) || rawCmd.quietMs < 10 || rawCmd.quietMs > 5000) {
+          throw new NexusError(ErrorCode.MALFORMED_INPUT, 'quietMs must be an integer between 10 and 5000');
+        }
+        quietMs = rawCmd.quietMs;
+      }
       return {
         id,
         op: 'wait',
@@ -219,6 +231,7 @@ export function validateCommand(rawCmd) {
         target,
         text,
         state,
+        quietMs,
         timeoutMs,
       };
     }
@@ -378,7 +391,7 @@ export function parseInteractiveInput(line) {
       throw new NexusError(ErrorCode.MALFORMED_INPUT, 'Usage: press [target] <key>');
     case 'extract':
       if (args.length < 1) {
-        throw new NexusError(ErrorCode.MALFORMED_INPUT, 'Usage: extract <target> [text|value|html]');
+        throw new NexusError(ErrorCode.MALFORMED_INPUT, 'Usage: extract <target> [text|value|html|structured]');
       }
       return { op: 'extract', target: args[0], mode: args[1] || 'text' };
     case 'wait': {

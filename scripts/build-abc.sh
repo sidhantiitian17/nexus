@@ -13,7 +13,6 @@ for variant in A B C; do
   tree="$temp/$variant"
   mkdir "$tree"
   cp -R native/{Cargo.toml,Cargo.lock,src,vendor} "$tree/"
-  patch -s --batch --fuzz=0 -R -d "$tree" -p1 < bench/variants/phase4-to-phase5.patch
   patch -s --batch --fuzz=0 -R -d "$tree/src" -p1 < bench/variants/phase3-to-phase4.patch
   patch -s --batch --fuzz=0 -R -d "$tree/src" -p1 < bench/variants/c-to-phase3.patch
   if [[ "$variant" != C ]]; then

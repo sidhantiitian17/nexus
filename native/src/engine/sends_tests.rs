@@ -1,0 +1,124 @@
+//! No purchase and no order through an ordinary page action: real Chrome, a
+//! local shop, and a permission that allows click and press.
+
+use super::*;
+use crate::bundle::{append_bundle, Bundle, Chunk, Manifest};
+use std::io::{Read as _, Write as _};
+use std::sync::{Arc, Mutex};
+
+const PAGE: &str = r##"<!doctype html><title>Shop</title>
+<button id=xhr onclick="fetch('/order',{method:'POST',body:'qty=1'})">Learn more</button>
+<button id=beacon onclick="navigator.sendBeacon('/order','qty=1')">Next</button>
+<button id=late onclick="setTimeout(()=>fetch('/order',{method:'PUT'}),300)">Later</button>
+<button id=sock onclick="try{new WebSocket('ws://'+location.host+'/order')}catch(e){document.title='refused'}">Live</button>
+<form id=f method=post action=/order><input id=q name=q value=1><button id=submit>Help</button></form>
+<button id=search onclick="fetch('/search',{method:'POST',body:'x'}).then(()=>document.title='found')">Search</button>
+<button id=plain onclick="document.title='plain'">Plain</button>
+<a id=link href=/other>Other page</a>"##;
+
+/// Serves the shop and lists every request line except the page's own.
+fn shop() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for mut s in listener.incoming().flatten() {
+            let log = log.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let line = head.lines().next().unwrap_or("").to_string();
+                let line = line.trim_end_matches(" HTTP/1.1").to_string();
+                if !line.is_empty() && line != "GET /" && line != "GET /favicon.ico" {
+                    log.lock().unwrap().push(line);
+                }
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\
+                     Connection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                );
+            });
+        }
+    });
+    (port, seen)
+}
+
+fn session(dir: &std::path::Path, port: u16) -> Engine {
+    let store = dir.join("bundles.jsonl");
+    let now = crate::bundle::now_unix();
+    let manifest = Manifest {
+        task: "Look around".into(),
+        currency: None,
+        expires_unix: now + 600,
+        chunks: vec![Chunk {
+            title: "Shop".into(),
+            sites: vec!["127.0.0.1".into()],
+            actions: ["navigate", "click", "press", "extract"]
+                .map(String::from)
+                .to_vec(),
+            budget_minor: None,
+            observe_fields: None,
+            sends: Some(vec!["/search".into()]),
+        }],
+    };
+    let mut b = Bundle::declare(manifest, now).unwrap();
+    b.approve_for(&store, now).unwrap();
+    append_bundle(&store, &b).unwrap();
+    let mut e = Engine::new();
+    e.bundle_id = Some(b.id.clone());
+    e.bundle_path = store;
+    let r = e.execute(&json!({"id":"0","op":"navigate","url":format!("http://127.0.0.1:{port}/")}));
+    assert_eq!(r["ok"], true, "{r}");
+    e
+}
+
+#[test]
+fn no_page_action_places_an_order() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: Chrome refuses root");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (port, seen) = shop();
+    let mut e = session(dir.path(), port);
+    let mut go = |v: Value| e.execute(&v);
+    // The label says nothing about buying; the rule does not read it.
+    for op in [
+        json!({"id":"1","op":"click","selector":"#xhr"}),
+        json!({"id":"2","op":"click","selector":"#beacon"}),
+        json!({"id":"3","op":"click","selector":"#submit"}),
+        json!({"id":"4","op":"press","selector":"#q","key":"Enter"}),
+        json!({"id":"5","op":"press","selector":"#submit","key":"Space"}),
+        json!({"id":"6","op":"press","selector":"#xhr","key":"Enter"}),
+    ] {
+        let r = go(op.clone());
+        assert_eq!(r["error"]["code"], "SEND_NOT_APPROVED", "{op}: {r}");
+        assert_eq!(r["error"]["retryable"], false, "{r}");
+    }
+    // One that the page sends later, while something else is going on.
+    go(json!({"id":"7","op":"click","selector":"#late"}));
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    go(json!({"id":"8","op":"click","selector":"#sock"}));
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+
+    // What the person allowed, and what sends nothing, still works.
+    let r = go(json!({"id":"9","op":"click","selector":"#plain"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = go(json!({"id":"10","op":"click","selector":"#search"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = go(json!({"id":"11","op":"click","selector":"#link"}));
+    assert_eq!(r["ok"], true, "{r}");
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut got = seen.lock().unwrap().clone();
+    got.sort();
+    assert_eq!(got, ["GET /other", "POST /search"]);
+    let r = e.execute(&json!({"id":"12","op":"ping"}));
+    assert!(
+        r["result"]["bundle"]["fetchBlocked"]["sends"].as_u64() >= Some(7),
+        "{r}"
+    );
+}

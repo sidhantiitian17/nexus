@@ -1,6 +1,9 @@
 // Nexus compatibility layer. No caller-supplied source enters a declaration.
 #[path = "../vendor/browse/src/scripts.rs"]
 #[allow(dead_code)]
+// Vendored upstream file, pinned byte-exact by vendor/browse/SHA256SUMS;
+// rustfmt must not reformat it or the checksum gate breaks.
+#[rustfmt::skip]
 mod upstream;
 use std::sync::LazyLock;
 

@@ -13,6 +13,28 @@ function hasUrlUserinfo(rawUrl, parsed) {
   );
 }
 
+/**
+ * Sensitive-field predicate, shared by plain-fill refusal in both JS
+ * drivers. Mirrors the native engine: password type, or an autocomplete
+ * token of current-password / new-password / one-time-code. Plain fill
+ * must refuse these; the secretRef path is the only way in.
+ * @param {{ type?: unknown, autocomplete?: unknown } | null | undefined} attrs
+ * @returns {boolean}
+ */
+export function isSensitiveField(attrs) {
+  if (!attrs || typeof attrs !== 'object') return false;
+  const type = typeof attrs.type === 'string' ? attrs.type.trim().toLowerCase() : '';
+  if (type === 'password') return true;
+  const ac = typeof attrs.autocomplete === 'string' ? attrs.autocomplete.trim().toLowerCase() : '';
+  if (!ac) return false;
+  const tokens = ac.split(/\s+/);
+  return (
+    tokens.includes('current-password') ||
+    tokens.includes('new-password') ||
+    tokens.includes('one-time-code')
+  );
+}
+
 function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -239,14 +261,22 @@ export function redactSensitiveText(rawText, secrets = [], options = {}) {
  * optionally collapses whitespace, and bounds output to maxBytes.
  * @param {unknown} raw
  * @param {number} [maxBytes]
- * @param {{ collapseWhitespace?: boolean }} [options]
+ * @param {{ collapseWhitespace?: boolean, preserveLines?: boolean }} [options]
  */
 export function sanitizePageText(raw, maxBytes = 4096, options = {}) {
   const str = typeof raw === 'string' ? raw : String(raw ?? '');
   // Strip C0/C1 control characters except \t (0x09) and \n (0x0A)
   let cleaned = str.replace(/[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g, '');
   if (options.collapseWhitespace) {
-    cleaned = cleaned.replace(/\s+/g, ' ').trim();
+    if (options.preserveLines) {
+      cleaned = cleaned
+        .split('\n')
+        .map((line) => line.replace(/\s+/g, ' ').trim())
+        .filter((line) => line.length > 0)
+        .join('\n');
+    } else {
+      cleaned = cleaned.replace(/\s+/g, ' ').trim();
+    }
   }
   const bounded = truncateUtf8(cleaned, maxBytes);
   return {

@@ -4,10 +4,17 @@ set -eu
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 ROOT_DIR=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd -P)
 LOCAL_BIN="$ROOT_DIR/.nexus/runtime/target/release/nexus"
+INSTALLED_BIN="${NEXUS_PREFIX:-$HOME/.local}/lib/nexus/current/bin/nexus"
 TRUSTED_BIN="/opt/nexus-host/nexus"
 
 if [ -x "$LOCAL_BIN" ]; then
   exec "$LOCAL_BIN" "$@"
+fi
+
+# Agent43: one-command install (scripts/install.sh) ka binary,
+# source checkout build na ho toh bhi mile.
+if [ -x "$INSTALLED_BIN" ]; then
+  exec "$INSTALLED_BIN" "$@"
 fi
 
 if [ -x "$TRUSTED_BIN" ]; then

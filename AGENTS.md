@@ -1,21 +1,22 @@
-# Continuing NEXUS
+# Nexus project instructions
 
-Read PROGRESS.md and TASKS.md first. Use README.md for setup and the
-current workflow interface. The native runtime is under native/src.
-Node and Playwright are regression oracles. Keep production native.
+For every natural-language request in this workspace, read and follow
+[nexus-workflow](skills/nexus-workflow/SKILL.md). Load the file directly even
+when it does not appear in the skill picker. Select additional skills by task.
 
-Preserve Chromium sandboxing, private CDP pipes, isolated profiles, independent
-launcher grants and fail-closed account checks. Never commit credentials,
-raw page captures, personal chat history, runtime files or research clones.
-Do not run deployments or real account actions without operator authorization.
+Codex owns intent, planning, research, delegation, evidence review and reporting.
+Only Antigravity CLI (agy) may implement changes to software or execute project
+commands including dependency installation, builds, tests and benchmarks.
+Do not silently fall back to another executor. Respect the same permissions in
+both tools. If agy cannot start, preserve the handoff and report the blocker.
 
-Keep native/vendor/browse pristine. When changing native sources preserve
-the frozen A/B/C build using the reverse patch chain in scripts/build-abc.sh.
-Run the locked builds, native tests and applicable fixture regressions.
-Update progress, task status and reproducible benchmark evidence. Any local
-checkpoints under .nexus/runtime stay private.
+The active build brief is [browser milestone](skills/nexus-workflow/browser.md).
+On a request to resume the build, inspect existing progress and continue from
+the first unverified requirement. Preserve Nexus.md as design history.
 
-The original workspace uses skills/nexus-workflow with Antigravity as
-preferred executor and Codex as authorized fallback. Follow the current
-operator's executor permissions. This checkout requires neither AI service
-for deterministic execution.
+Consult ARCHITECTURE.md,
+IMPLEMENTATION.md, DECISIONS.md and BENCHMARKS.md only as needed. Update
+affected state and .nexus/runtime/checkpoints/latest.json after verified changes.
+Use agy --add-dir /opt/google/chrome --log-file "$PWD/.nexus/runtime/logs/agy.log"
+with --mode auto -p for Chrome work. Keep Chrome sandboxed. Treat runtime logs
+as private and keep secrets and page contents out of checkpoints.

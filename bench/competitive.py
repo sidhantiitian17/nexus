@@ -86,7 +86,7 @@ def bench(k,args,url):
                 a,_=query(p,k,3,"discover",delta=True)
                 b,line=query(p,k,4,"discover",delta=True)
                 d=b["delta"]
-                assert d["base"]==a["epoch"] and not d["changed"] and d["refs"]!=a["delta"]["refs"]
+                assert d["base"]==a["epoch"] and not d["changed"] and not d["added"] and not d["removed"]  # stable refs: unchanged page ships no refs
                 out["unchangedDelta"]=sample(line)
                 query(p,k,5,"click",target="#mutate-btn")
                 c,_=query(p,k,6,"discover",delta=True)
