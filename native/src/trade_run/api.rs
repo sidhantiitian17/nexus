@@ -227,6 +227,12 @@ impl Engine {
                 let bars: Vec<_> = (s.bars[from..].iter())
                     .map(|b| json!([b.minute_ms, b.open, b.high, b.low, b.close, b.volume]))
                     .collect();
+                let days: Vec<_> = (self.market.days(&k.symbol).iter().rev().take(5).rev())
+                    .map(|b| {
+                        let day = ist(b.minute_ms).map_or(0, |d| d.0);
+                        json!([text::iso(day), b.open, b.high, b.low, b.close, b.volume])
+                    })
+                    .collect();
                 Some(json!({
                     "symbol": k.symbol, "ltpPaise": s.last.price_paise, "ltpAtMs": s.last.ts_ms,
                     "ageMs": self.clock.saturating_sub(s.last.ts_ms),
@@ -234,6 +240,9 @@ impl Engine {
                     "tickPaise": i.tick_paise, "lot": i.lot,
                     "lowerCircuit": i.lower_circuit_paise, "upperCircuit": i.upper_circuit_paise,
                     "maxQty": k.max_qty, "bars1m": bars,
+                    "dayFiguresFrom": if s.whole_day { "exchange, since the open" } else {
+                        "only what Nexus has seen since it started" },
+                    "earlierDays": days,
                 }))
             })
             .collect();
@@ -290,7 +299,12 @@ impl Engine {
         let digest = snap.digest(sha256);
         let mut fields = Map::new();
         let mut names: Vec<String> = account.map(|(n, _)| format!("ACCOUNT.{n}")).into();
-        const FIELDS: [&str; 14] = [
+        const FIELDS: [&str; 19] = [
+            "prev_close",
+            "daily_closes",
+            "daily_highs",
+            "daily_lows",
+            "daily_volumes",
             "ltp",
             "day_open",
             "day_high",

@@ -13,6 +13,9 @@ One money life runs across days: tomorrow starts with what today ends with.
 
 How the work goes:
 - trade_market: live state, the stocks this money can buy, 1-minute bars.
+- dayFiguresFrom in trade_market says whether open, high, low and volume cover the whole day. If they are only \
+what Nexus has seen, do not call them the day's open or high, and do not compare volumes. In the running minute \
+the volume is a low count.
 - trade_snapshot: freezes prices and gives a digest and the field names you may cite.
 - For each stock write a CalcIr: a small graph that computes qty, limit and stop (and target) from snapshot fields.
 - trade_check: Nexus recomputes everything. If it lists mistakes, redo the work and check again until it is clean. \

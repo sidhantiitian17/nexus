@@ -24,6 +24,7 @@ use crate::tradecore::floor::{
 use crate::tradecore::grant::{self, Approval, ApprovalVerifier, RunGrant, RunPlan, UsedRuns};
 use crate::tradecore::replay;
 use crate::tradecore::types::{Digest, Instrument, OrderIntent, Refusal, Side, Tick};
+use crate::upstox_live::candles::Candle;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -629,6 +630,19 @@ impl Engine {
         self.run(Some(t), started);
         self.sell_leftovers();
         self.flush();
+    }
+
+    /// Exchange candles fill the charts. They never set the last price, so no
+    /// order, stop or limit can come from one.
+    pub fn on_candles(&mut self, list: &[Candle]) {
+        let Some(day) = self.day else { return };
+        for c in list
+            .iter()
+            .filter(|c| self.instruments.contains_key(&c.symbol))
+        {
+            self.market.take_candle(c, day, self.clock);
+        }
+        self.market.merge_candles();
     }
 
     /// Moves time forward. Every skipped second still gets its timer, so exits

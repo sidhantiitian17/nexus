@@ -12,6 +12,7 @@ use super::text;
 use crate::feed::FeedTick;
 use crate::tradecore::exec::session::ist;
 use crate::tradecore::types::{Instrument, Tick};
+use crate::upstox_live::candles::Candle;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -155,6 +156,16 @@ impl Recording {
         }
     }
 
+    fn check(&mut self, done: Result<(), String>) {
+        if let Err(why) = done {
+            self.off = true;
+            self.file = None;
+            self.notes.push_back(format!(
+                "RECORDING RUK GAYI: {why}. Trading par asar nahi, par aage ka din save nahi hoga."
+            ));
+        }
+    }
+
     fn keep(&mut self, at: u64, got: &Result<FeedTick, String>) -> Result<(), String> {
         let row = match got {
             Ok(t) => {
@@ -177,6 +188,10 @@ impl Recording {
                 format!("E,{at},{code}\n")
             }
         };
+        self.write(at, &row)
+    }
+
+    fn write(&mut self, at: u64, row: &str) -> Result<(), String> {
         let day = ist(at).ok_or("samay galat hai")?.0;
         if self.file.as_ref().is_none_or(|f| f.day != day) {
             let list = self.inner.instruments();
@@ -186,7 +201,7 @@ impl Recording {
                 self.dir.join(format!("{}.{EXT}", text::iso(day))).display()
             ));
         }
-        self.file.as_mut().map_or(Ok(()), |f| f.write(&row))
+        self.file.as_mut().map_or(Ok(()), |f| f.write(row))
     }
 }
 
@@ -196,15 +211,31 @@ impl TickInput for Recording {
         let at = self.inner.now_ms();
         self.held = Some(at);
         if !self.off {
-            if let Err(why) = self.keep(at, &got) {
-                self.off = true;
-                self.file = None;
-                self.notes.push_back(format!(
-                    "RECORDING RUK GAYI: {why}. Trading par asar nahi, par aage ka din save nahi hoga."
-                ));
-            }
+            let done = self.keep(at, &got);
+            self.check(done);
         }
         Some(got)
+    }
+    fn candles(&mut self) -> Vec<Candle> {
+        let list = self.inner.candles();
+        if list.is_empty() {
+            return list;
+        }
+        let at = self.inner.now_ms();
+        self.held = Some(at);
+        let mut rows = String::new();
+        for c in &list {
+            let kind = if c.daily { 'D' } else { 'M' };
+            rows += &format!(
+                "C,{at},{},{kind},{},{},{},{},{},{}\n",
+                c.symbol, c.start_ms, c.open, c.high, c.low, c.close, c.volume
+            );
+        }
+        if !self.off {
+            let done = self.write(at, &rows);
+            self.check(done);
+        }
+        list
     }
     fn instruments(&self) -> Vec<Instrument> {
         self.inner.instruments()
@@ -225,9 +256,14 @@ impl TickInput for Recording {
 
 // --------------------------------------------------------------- reading
 
+enum Item {
+    Feed(Result<FeedTick, String>),
+    Candle(Candle),
+}
+
 struct Event {
     at: u64,
-    item: Result<FeedTick, String>,
+    item: Item,
 }
 
 struct DayData {
@@ -275,17 +311,33 @@ fn parse_row(line: &str, out: &mut DayData) -> Option<()> {
             let symbol = name(symbol).filter(|s| out.list.contains_key(s))?;
             out.events.push(Event {
                 at: n(at)?,
-                item: Ok(FeedTick {
+                item: Item::Feed(Ok(FeedTick {
                     symbol,
                     price_minor: n(price)?,
                     volume: n(volume)?,
                     exchange_ts_ms: n(ts)?,
-                }),
+                })),
+            });
+        }
+        ["C", at, symbol, kind @ ("D" | "M"), start, open, high, low, close, volume] => {
+            let c = Candle {
+                symbol: name(symbol).filter(|s| out.list.contains_key(s))?,
+                daily: kind == "D",
+                start_ms: n(start)?,
+                open: n(open)?,
+                high: n(high)?,
+                low: n(low)?,
+                close: n(close)?,
+                volume: n(volume)?,
+            };
+            out.events.push(Event {
+                at: n(at)?,
+                item: Item::Candle(c),
             });
         }
         ["E", at, code] => out.events.push(Event {
             at: n(at)?,
-            item: Err(code.to_string()),
+            item: Item::Feed(Err(code.to_string())),
         }),
         _ => return None,
     }
@@ -346,6 +398,8 @@ pub struct Recorded {
     events: std::iter::Peekable<std::vec::IntoIter<Event>>,
     list: Vec<Instrument>,
     before: Vec<Tick>,
+    /// Candles from before a restart point, handed out first.
+    early: Vec<Candle>,
     speed: Speed,
     start_ms: u64,
     started: Instant,
@@ -371,25 +425,37 @@ impl Recorded {
         if list.is_empty() {
             return Err("TRADE_SOURCE_EMPTY".into());
         }
-        let mut before = Vec::new();
+        let (mut before, mut early) = (Vec::new(), Vec::new());
         let mut rest = Vec::new();
         for mut e in data.events {
             e.at = moved(e.at);
-            if let Ok(t) = &mut e.item {
-                t.exchange_ts_ms = moved(t.exchange_ts_ms);
-                if !wanted(&t.symbol) {
-                    continue;
+            let keep = match &mut e.item {
+                Item::Feed(Ok(t)) => {
+                    t.exchange_ts_ms = moved(t.exchange_ts_ms);
+                    wanted(&t.symbol)
                 }
+                Item::Feed(Err(_)) => true,
+                Item::Candle(c) => {
+                    c.start_ms = moved(c.start_ms);
+                    wanted(&c.symbol)
+                }
+            };
+            if !keep {
+                continue;
             }
             if e.at > after_ms {
                 rest.push(e);
-            } else if let Ok(t) = e.item {
-                before.push(Tick {
+                continue;
+            }
+            match e.item {
+                Item::Feed(Ok(t)) => before.push(Tick {
                     symbol: t.symbol,
                     price_paise: t.price_minor,
                     volume: t.volume,
                     ts_ms: t.exchange_ts_ms,
-                });
+                }),
+                Item::Feed(Err(_)) => {}
+                Item::Candle(c) => early.push(c),
             }
         }
         let start_ms = after_ms.max(rest.first().map_or(0, |e| e.at));
@@ -397,6 +463,7 @@ impl Recorded {
             events: rest.into_iter().peekable(),
             list,
             before,
+            early,
             speed,
             start_ms,
             started: Instant::now(),
@@ -419,7 +486,26 @@ impl TickInput for Recorded {
             }
         }
         self.now = self.now.max(due);
-        self.events.next().map(|e| e.item)
+        // `candles` takes these, at the clock just set.
+        self.events
+            .next_if(|e| matches!(e.item, Item::Feed(_)))
+            .and_then(|e| match e.item {
+                Item::Feed(got) => Some(got),
+                Item::Candle(_) => None,
+            })
+    }
+    fn candles(&mut self) -> Vec<Candle> {
+        let mut out = std::mem::take(&mut self.early);
+        let now = self.now;
+        while let Some(e) = self
+            .events
+            .next_if(|e| e.at <= now && matches!(e.item, Item::Candle(_)))
+        {
+            if let Item::Candle(c) = e.item {
+                out.push(c);
+            }
+        }
+        out
     }
     fn instruments(&self) -> Vec<Instrument> {
         self.list.clone()
@@ -464,12 +550,13 @@ pub fn summary(state_dir: &Path) -> String {
         let (mut faults, mut last, mut quiet) = (0u64, None::<u64>, 0u64);
         for e in &day.events {
             match &e.item {
-                Ok(t) => {
+                Item::Candle(_) => {}
+                Item::Feed(Ok(t)) => {
                     *per.entry(t.symbol.as_str()).or_default() += 1;
                     quiet = quiet.max(last.map_or(0, |l| e.at - l));
                     last = Some(e.at);
                 }
-                Err(_) => faults += 1,
+                Item::Feed(Err(_)) => faults += 1,
             }
         }
         let at = |e: Option<&Event>| e.map_or("?".into(), |e| text::clock(e.at));

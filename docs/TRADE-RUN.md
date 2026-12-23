@@ -82,6 +82,24 @@ word, like a changed number, makes `pending::decode` refuse.
 The journals show damage and edits. They do not stop a program of the same user
 from rewriting a whole file with fresh hashes.
 
+## Price history
+
+With Upstox prices the engine asks for today's 1-minute candles at the start and
+once a minute, and for the last 30 or so daily candles once a day
+(`upstox_live/candles.rs`, two more read-only GET paths).
+
+- `trade_market` then shows the exchange's own open, high, low and volume of the
+  day, and `dayFiguresFrom` says so. Without history it says that the figures
+  cover only what Nexus has seen since it started.
+- A finished minute is taken from the exchange, because ticks name only the last
+  quantity and their sum is too low. The running minute is still a low count.
+- New snapshot fields: `prev_close`, `daily_closes`, `daily_highs`, `daily_lows`,
+  `daily_volumes`, oldest day first.
+- A candle never sets the last price, so no order, stop or limit comes from one.
+- If history cannot be fetched, one line says why and trading goes on as before.
+- Candles are written to the recorded day too, so a replay sees the same charts.
+  A version from before this cannot read such a file.
+
 ## Recorded days
 
 A live run writes every tick and every data fault to

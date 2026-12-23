@@ -19,8 +19,12 @@ const SOCKET_DOMAIN: &str = "upstox.com";
 pub(super) const PATH_AUTHORIZE: &str = "/v3/feed/market-data-feed/authorize";
 pub(super) const PATH_QUOTES: &str = "/v3/market-quote/quotes";
 pub(super) const PATH_SEARCH: &str = "/v2/instruments/search";
+pub(super) const PATH_MINUTES: &str = "/v3/historical-candle/intraday/{key}/minutes/1";
+pub(super) const PATH_DAYS: &str = "/v3/historical-candle/{key}/days/1/{to}/{from}";
 /// Every API request this module can make. `api_get` refuses anything else.
-pub(super) const API_ENDPOINTS: [(&str, &str); 3] = [
+pub(super) const API_ENDPOINTS: [(&str, &str); 5] = [
+    ("GET", PATH_MINUTES),
+    ("GET", PATH_DAYS),
     ("GET", PATH_AUTHORIZE),
     ("GET", PATH_QUOTES),
     ("GET", PATH_SEARCH),
@@ -168,7 +172,8 @@ impl Net {
     }
 
     /// The only function that sends the token, and the only one that talks to
-    /// the API. The host is a constant and the path must be on the list.
+    /// the API. The host is a constant and the path must be on the list. A name
+    /// in braces fills its place in the path; the rest become the query.
     pub fn api_get(
         &self,
         path: &str,
@@ -181,6 +186,19 @@ impl Net {
         }
         let deadline = Instant::now() + self.timeout;
         let mut target = path.to_string();
+        let (parts, query): (Vec<_>, Vec<_>) = query.iter().partition(|(k, _)| k.starts_with('{'));
+        for (k, v) in parts {
+            let mut value = String::new();
+            percent_encode(v, &mut value);
+            // A dot could climb out of its place in the path.
+            if value.is_empty() || value.contains('.') || !target.contains(k) {
+                return Err("UPSTOX_ENDPOINT_REFUSED".into());
+            }
+            target = target.replacen(k, &value, 1);
+        }
+        if target.contains('{') {
+            return Err("UPSTOX_ENDPOINT_REFUSED".into());
+        }
         for (i, (k, v)) in query.iter().enumerate() {
             target.push(if i == 0 { '?' } else { '&' });
             target.push_str(k);

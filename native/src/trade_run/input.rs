@@ -4,6 +4,7 @@ use crate::feed::FeedTick;
 use crate::tradecore::exec::session::ist;
 use crate::tradecore::replay::{self, Row, ScenarioKind, ScenarioSpec, TickSource};
 use crate::tradecore::types::{Instrument, Tick};
+use crate::upstox_live::candles::Candle;
 use crate::upstox_live::{self, UpstoxConfig, UpstoxLive};
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -19,6 +20,10 @@ pub trait TickInput {
     }
     /// Ticks from before the restart point, for charts only.
     fn history(&mut self) -> Vec<Tick> {
+        Vec::new()
+    }
+    /// Price history from the exchange that is new since the last call.
+    fn candles(&mut self) -> Vec<Candle> {
         Vec::new()
     }
     /// Something the person should read, once.
@@ -247,6 +252,12 @@ impl TickInput for Upstox {
     fn now_ms(&mut self) -> u64 {
         self.clock.now_ms()
     }
+    fn candles(&mut self) -> Vec<Candle> {
+        self.live.candles()
+    }
+    fn note(&mut self) -> Option<String> {
+        self.live.note()
+    }
 }
 
 /// Live prices, read only. The message layout is not confirmed by a page we
@@ -260,6 +271,7 @@ pub fn upstox(symbols: &[String]) -> Result<Box<dyn TickInput>, String> {
         return Err(format!("UPSTOX_CHECK_FAILED: {}", check.lines.join("; ")));
     }
     let live = UpstoxLive::connect(symbols, UpstoxConfig::from_vault(&dir)?)?;
+    live.watch_candles()?;
     Ok(Box::new(Upstox {
         live,
         clock: LiveClock::start(),

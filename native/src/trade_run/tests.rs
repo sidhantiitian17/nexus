@@ -11,6 +11,7 @@ use crate::tradecore::floor::Status;
 use crate::tradecore::grant;
 use crate::tradecore::replay::{generate, Scenario, ScenarioKind, ScenarioSpec};
 use crate::tradecore::types::{Side, Tick};
+use crate::upstox_live::candles::Candle;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 
@@ -1247,6 +1248,7 @@ struct LikeLive {
     next: Option<Tick>,
     list: Vec<crate::tradecore::types::Instrument>,
     now: u64,
+    told: u64,
 }
 
 impl input::TickInput for LikeLive {
@@ -1274,6 +1276,29 @@ impl input::TickInput for LikeLive {
     }
     fn ended(&self) -> bool {
         self.next.is_none()
+    }
+    /// The running and the finished minute of the first stock, now and then.
+    fn candles(&mut self) -> Vec<Candle> {
+        let minute = self.now / 60_000;
+        if minute == self.told {
+            return Vec::new();
+        }
+        self.told = minute;
+        let row = |start: u64, daily: bool| Candle {
+            symbol: self.list[0].symbol.clone(),
+            daily,
+            start_ms: start,
+            open: 4_800,
+            high: 4_800 + minute % 7,
+            low: 4_790,
+            close: 4_800,
+            volume: 9_000,
+        };
+        vec![
+            row(minute * 60_000 - 86_400_000 * 2, true),
+            row((minute - 1) * 60_000, false),
+            row(minute * 60_000, false),
+        ]
     }
 }
 
@@ -1304,6 +1329,11 @@ fn one_day(dir: &Path, person: &Person, source: &mut dyn TickInput) -> Engine {
             }
             _ => e.on_clock(source.now_ms()),
         }
+        let history = source.candles();
+        if !history.is_empty() {
+            e.on_clock(source.now_ms());
+            e.on_candles(&history);
+        }
     }
     e
 }
@@ -1323,6 +1353,7 @@ fn a_recorded_day_gives_byte_identical_orders_and_fills() {
         let mut live = record::Recording::new(
             Box::new(LikeLive {
                 now: s.ticks[0].ts_ms,
+                told: 0,
                 next: ticks.next(),
                 ticks,
                 list: s.instruments.clone(),
@@ -1338,5 +1369,13 @@ fn a_recorded_day_gives_byte_identical_orders_and_fills() {
         let journal = |d: &Path| std::fs::read_to_string(d.join("venue.journal")).unwrap();
         assert_eq!(journal(&a), journal(&b), "{kind:?}");
         assert_eq!(first.floor.cash(), second.floor.cash());
+        // The charts agree too, and they hold the exchange's figures.
+        let chart = |e: &Engine| format!("{:?}", e.market);
+        assert_eq!(chart(&first), chart(&second));
+        let view = ask(&mut { second }, json!({"op": "trade_market"}));
+        let s = &view["stocks"][0];
+        assert_eq!(s["dayFiguresFrom"], "exchange, since the open");
+        assert_eq!(s["earlierDays"][0][0], "2026-12-21");
+        assert_eq!(view["stocks"][1]["earlierDays"], json!([]));
     }
 }

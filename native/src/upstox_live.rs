@@ -1,4 +1,4 @@
-//! Upstox live quotes, READ ONLY: last price, quantity and time.
+//! Upstox live quotes, READ ONLY: last price, quantity and time, and candles.
 //!
 //! Flow: instrument search and quote (tick size, lot, circuit limits), then
 //! the feed address from the API, then a WebSocket in the smallest mode.
@@ -7,6 +7,7 @@
 
 #![allow(dead_code)] // wired in by the paper runner
 
+pub mod candles;
 mod proto;
 #[cfg(test)]
 mod tests;
@@ -14,6 +15,7 @@ mod wire;
 
 use crate::feed::FeedTick;
 use crate::tradecore::types::Instrument;
+use candles::Candle;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -131,6 +133,8 @@ struct State {
     fresh: HashSet<String>,
     last: HashMap<String, FeedTick>,
     cap: usize,
+    candles: Vec<Candle>,
+    notes: VecDeque<String>,
 }
 
 impl State {
@@ -152,6 +156,8 @@ impl State {
             fresh: HashSet::new(),
             last: HashMap::new(),
             cap,
+            candles: Vec::new(),
+            notes: VecDeque::new(),
         }
     }
 
@@ -242,6 +248,9 @@ pub struct UpstoxLive {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
+/// How often today's candles are asked for again.
+const CANDLES_EVERY: Duration = Duration::from_secs(65);
+
 impl std::fmt::Debug for UpstoxLive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UpstoxLive")
@@ -319,6 +328,29 @@ impl UpstoxLive {
             let woken = self.ctx.shared.wake.wait_timeout(st, left);
             st = woken.unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    /// Starts fetching price history beside the feed.
+    pub fn watch_candles(&self) -> Result<(), String> {
+        self.watch_candles_every(CANDLES_EVERY)
+    }
+
+    fn watch_candles_every(&self, every: Duration) -> Result<(), String> {
+        let ctx = self.ctx.clone();
+        std::thread::Builder::new()
+            .name("upstox-candles".into())
+            .spawn(move || ctx.watch_candles(every))
+            .map(|_| ())
+            .map_err(|_| "UPSTOX_THREAD".into())
+    }
+
+    /// Candles that are new or have changed since the last call.
+    pub fn candles(&self) -> Vec<Candle> {
+        std::mem::take(&mut self.ctx.shared.lock().candles)
+    }
+
+    pub fn note(&self) -> Option<String> {
+        self.ctx.shared.lock().notes.pop_front()
     }
 
     pub fn instruments(&self) -> Vec<Instrument> {

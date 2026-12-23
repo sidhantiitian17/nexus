@@ -2,7 +2,7 @@
 
 `native/src/upstox_live.rs` reads last price, last quantity and trade time for
 NSE or BSE equities from an Upstox account. It cannot place, change or see
-orders: only three GET paths can be sent, and a test fails if the source names
+orders: only five GET paths can be sent, and a test fails if the source names
 any other kind of endpoint.
 
 **Status: tested against a fake server only. It has never spoken to Upstox.**
@@ -37,6 +37,8 @@ Read on 2026-12-22 from Upstox's public pages under
 | REST limits 50/s, 500/min, 2,000/30 min; 429 when passed | `rate-limiting` | Documented |
 | Circuit limits, `last_price`, `prev_close_price`: `GET /v3/market-quote/quotes` | `get-full-market-quote-v3` | Documented |
 | Key, tick size, lot: `GET /v2/instruments/search` | `instrument-search` | Documented |
+| Today's minutes: `GET /v3/historical-candle/intraday/:key/minutes/1`; earlier days: `GET /v3/historical-candle/:key/days/1/:to/:from`; rows of time, open, high, low, close, volume, open interest | `v3/get-intra-day-candle-data`, `v3/get-historical-candle-data` | Documented. Tried on a fake server only |
+| The analytics token covers Historical Data | `analytics-token/` | Documented as a category |
 | Status names such as `NORMAL_OPEN` | `appendix/market-status` | Names documented, numbers not |
 
 ## Not confirmed
@@ -60,6 +62,9 @@ feed that gives 20 unreadable frames and no tick stops with
 close with the JSON quote, whose fields are documented by name. `Health.layout`
 stays `Unchecked` or turns `Doubtful` until that close matches; a run should
 start only on `Confirmed`.
+
+- **When a minute's candle is final.** The docs do not say. It is asked for 5 s
+  after the minute, and a later change replaces it.
 
 ## Behaviour
 

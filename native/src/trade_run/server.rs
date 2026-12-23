@@ -131,6 +131,11 @@ pub fn drive(
             }
             None => e.on_clock(source.now_ms()),
         }
+        let history = source.candles();
+        if !history.is_empty() {
+            e.on_clock(source.now_ms());
+            e.on_candles(&history);
+        }
         e.notes.drain(..).for_each(|n| say(&n));
         while let Some(n) = source.note() {
             say(&n);

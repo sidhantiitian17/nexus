@@ -16,7 +16,7 @@ mod record;
 mod server;
 #[cfg(test)]
 mod tests;
-mod text;
+pub(crate) mod text;
 mod venue;
 
 use crate::tradecore::exec::session::ist;

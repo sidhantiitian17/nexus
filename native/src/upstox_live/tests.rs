@@ -937,6 +937,18 @@ fn only_listed_paths_can_be_sent() {
         assert_eq!(got, Err("UPSTOX_ENDPOINT_REFUSED".into()), "{path}");
     }
     assert_eq!(rig.api().opened.load(Ordering::SeqCst), 0);
+    // Every place in a path must be filled, and with one plain name.
+    for parts in [
+        &[][..],
+        &[("{key}", "..")],
+        &[("{key}", "")],
+        &[("{key}", KEY), ("{to}", "x")],
+        &[("{other}", KEY)],
+    ] {
+        let got = net.api_get(wire::PATH_MINUTES, parts, &cfg.token, &stop);
+        assert_eq!(got, Err("UPSTOX_ENDPOINT_REFUSED".into()), "{parts:?}");
+    }
+    assert_eq!(rig.api().opened.load(Ordering::SeqCst), 0);
     // A symbol cannot smuggle a second parameter or header.
     let query = [("query", "A&b=1\r\nX: y|z")];
     net.api_get(wire::PATH_SEARCH, &query, &cfg.token, &stop)
@@ -953,6 +965,7 @@ fn the_source_names_no_account_or_order_endpoint() {
         include_str!("../upstox_live.rs"),
         include_str!("wire.rs"),
         include_str!("proto.rs"),
+        include_str!("candles.rs"),
     ];
     let all = files.concat();
     let lower = all.to_ascii_lowercase();
@@ -1072,4 +1085,117 @@ fn the_vault_entry_is_bound_to_the_api_host() {
         assert!(UpstoxConfig::new(bad.into()).is_err(), "{bad:?}");
     }
     assert_eq!(base64(b"any carnal pleas"), "YW55IGNhcm5hbCBwbGVhcw==");
+}
+
+/// Candle replies for today and for earlier days; anything else goes on.
+fn with_candles(
+    minutes: impl Fn(usize) -> (&'static str, Value) + Send + Sync + 'static,
+) -> Handler {
+    let (go_on, n) = (grant(GOOD_URI), AtomicUsize::new(0));
+    Box::new(move |s, head, hit| {
+        if head.starts_with("GET /v3/historical-candle/intraday/NSE_EQ%7CINE002A01018/minutes/1 ") {
+            let (status, body) = minutes(n.fetch_add(1, Ordering::SeqCst));
+            answer(s, status, "", &body.to_string());
+        } else if head.starts_with("GET /v3/historical-candle/NSE_EQ%7CINE002A01018/days/1/20") {
+            let row = json!([
+                "2025-01-01T00:00:00+05:30",
+                53.1,
+                53.95,
+                51.6,
+                52.05,
+                235519861,
+                0
+            ]);
+            answer(
+                s,
+                "200 OK",
+                "",
+                &json!({"data":{"candles":[row]}}).to_string(),
+            );
+        } else {
+            go_on(s, head, hit);
+        }
+    })
+}
+
+fn wait_note(live: &UpstoxLive) -> String {
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        if let Some(n) = live.note() {
+            return n;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no note");
+}
+
+#[test]
+fn history_comes_once_and_then_only_what_changed() {
+    let rig = Rig::new(
+        with_candles(|_| {
+            let rows = json!([
+                ["2025-01-02T09:16:00+05:30", 10.8, 10.9, 10.7, 10.85, 500, 0],
+                ["2025-01-02T09:15:00+05:30", 10.75, 10.8, 10.7, 10.8, 900, 0],
+            ]);
+            (
+                "200 OK",
+                json!({"status":"success","data":{"candles": rows}}),
+            )
+        }),
+        |s, _| hold(s),
+    );
+    let live = UpstoxLive::connect(&one(), rig.cfg()).unwrap();
+    live.watch_candles_every(Duration::from_millis(20)).unwrap();
+    assert_eq!(wait_note(&live), "Asli purane bhaav mil gaye: 1 stock.");
+    let got = live.candles();
+    assert_eq!(got.len(), 3);
+    assert!(got[0].daily && got[0].close == 5_205 && got[0].volume == 235_519_861);
+    // 2 January 2025, 09:15 IST; sorted, although the newest came first.
+    assert_eq!((got[1].start_ms, got[1].open), (1_735_789_500_000, 1_075));
+    assert_eq!(got[2].start_ms - got[1].start_ms, 60_000);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(live.candles(), []);
+    let text = rig.api().text();
+    assert_eq!(
+        text.matches("/days/1/").count(),
+        1,
+        "earlier days once a day"
+    );
+}
+
+#[test]
+fn trouble_with_history_is_said_once_and_never_touches_the_prices() {
+    let odd = |row: Value| {
+        let body = json!({"data":{"candles":[row]}});
+        candles::parse(&body, "RELIANCE", false).unwrap_err()
+    };
+    for row in [
+        json!(["2025-01-02T09:15:00+00:00", 1.0, 1.0, 1.0, 1.0, 5, 0]),
+        json!(["2025-02-30T09:15:00+05:30", 1.0, 1.0, 1.0, 1.0, 5, 0]),
+        json!(["2025-01-02T09:15:00+05:30", 1.0, 0.9, 1.0, 1.0, 5, 0]),
+        json!(["2025-01-02T09:15:00+05:30", 1.0, 1.0, 1.0, 1.0, -5, 0]),
+        json!(["2025-01-02T09:15:00+05:30", 1.0, 1.0]),
+    ] {
+        assert_eq!(odd(row), "UPSTOX_CANDLE_BAD");
+    }
+    for (status, code) in [
+        ("403 Forbidden", "UPSTOX_TOKEN_REFUSED"),
+        ("500 Oops", "UPSTOX_HTTP"),
+    ] {
+        let rig = Rig::new(with_candles(move |_| (status, json!({}))), |s, _| {
+            put(s, &frame(0x82, &quote(KEY, 1420.5, TS, 7)));
+            hold(s);
+        });
+        let mut live = UpstoxLive::connect(&one(), rig.cfg()).unwrap();
+        live.watch_candles_every(Duration::from_millis(20)).unwrap();
+        let said = wait_note(&live);
+        assert!(said.contains(code) && !said.contains(CANARY), "{said}");
+        until(&mut live, |t| t.is_ok());
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(live.note(), None);
+        assert_eq!(live.health().stopped, None);
+        let asked = rig.api().text().matches("/minutes/1 ").count();
+        // A refused token is not tried again; a server error is.
+        assert_eq!(asked == 1, status.starts_with("403"), "{asked}");
+    }
 }
