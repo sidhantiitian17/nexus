@@ -132,15 +132,16 @@ pub fn classify_op(canonical: &str) -> EffectClass {
         // armed send; fail one held request): repeating converges to the
         // same end state and can never put bytes on the wire, so they are
         // allowed, but keyed so a resubmitted replay is still detected.
-        "navigate" | "fill" | "pay_reconcile" | "deadline_cancel" | "consent_deny" => {
+        "navigate" | "fill" | "scroll" | "pay_reconcile" | "deadline_cancel" | "consent_deny" => {
             EffectClass::IdempotentWrite
         }
         // deadline_run fires the compiled request at the deadline;
         // consent_send puts the approved bytes on the wire. Both are
         // effects that must never repeat on a replay. deadline_arm schedules
         // a send; consent_release lets a held request through.
-        "click" | "press" | "spend" | "pay" | "deadline_run" | "consent_send" | "deadline_arm"
-        | "consent_release" => EffectClass::NonIdempotent,
+        // A choice, a file or a drop often submits by itself.
+        "click" | "press" | "select" | "upload" | "drag" | "spend" | "pay" | "deadline_run"
+        | "consent_send" | "deadline_arm" | "consent_release" => EffectClass::NonIdempotent,
         "api" => EffectClass::UnknownEffect,
         // consent_approve mints an approval and consent_arm opens a GET
         // hold window: a replay script must never grant its own consent.
@@ -793,7 +794,7 @@ mod tests {
 
     #[test]
     fn classify_covers_all_supported_engine_ops() {
-        // engine.rs::is_supported_op table (34 ops incl. exit), each
+        // engine.rs::is_supported_op table (38 ops incl. exit), each
         // classified once.
         let table = [
             ("ping", EffectClass::ReadOnly),
@@ -804,6 +805,10 @@ mod tests {
             ("click", EffectClass::NonIdempotent),
             ("fill", EffectClass::IdempotentWrite),
             ("press", EffectClass::NonIdempotent),
+            ("select", EffectClass::NonIdempotent),
+            ("upload", EffectClass::NonIdempotent),
+            ("drag", EffectClass::NonIdempotent),
+            ("scroll", EffectClass::IdempotentWrite),
             ("extract", EffectClass::ReadOnly),
             ("wait", EffectClass::ReadOnly),
             ("assert", EffectClass::ReadOnly),
@@ -831,7 +836,7 @@ mod tests {
             ("consent_release", EffectClass::NonIdempotent),
             ("consent_deny", EffectClass::IdempotentWrite),
         ];
-        assert_eq!(table.len(), 34);
+        assert_eq!(table.len(), 38);
         for (op, class) in table {
             assert_eq!(classify_op(op), class, "op {op}");
         }

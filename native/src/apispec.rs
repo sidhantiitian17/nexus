@@ -223,6 +223,13 @@ const STEP_FIELDS: &[(&str, &[&str])] = &[
     ("click", &["id", "op", "target", "timeoutMs"]),
     ("press", &["id", "op", "target", "key", "timeoutMs"]),
     (
+        "select",
+        &["id", "op", "target", "value", "label", "timeoutMs"],
+    ),
+    ("upload", &["id", "op", "target", "file", "timeoutMs"]),
+    ("drag", &["id", "op", "target", "to", "by", "timeoutMs"]),
+    ("scroll", &["id", "op", "target", "to", "by", "timeoutMs"]),
+    (
         "extract",
         &["id", "op", "target", "mode", "maxBytes", "timeoutMs"],
     ),
@@ -288,7 +295,10 @@ fn check_step_shape(step: &Value, allow_snapshot: bool) -> Result<String, String
     if obj.contains_key("snapshot") && (op != "discover" || !allow_snapshot) {
         return Err(format!("snapshot only allowed on discover step, not {op}"));
     }
-    let target_required = matches!(op, "fill" | "click" | "extract" | "assert");
+    let target_required = matches!(
+        op,
+        "fill" | "click" | "extract" | "assert" | "select" | "upload" | "drag"
+    );
     match obj.get("target") {
         None if target_required => return Err(format!("{op}: target required")),
         Some(Value::String(s)) if !s.is_empty() && !s.contains("{{") && !s.contains("${") => {}
@@ -347,6 +357,27 @@ fn check_step_shape(step: &Value, allow_snapshot: bool) -> Result<String, String
                 }
             } else if !obj.get("value").is_some_and(Value::is_string) {
                 return Err(err("fill: value must be a string"));
+            }
+        }
+        "select" | "upload" | "drag" | "scroll" => {
+            if let Some((_, m)) = crate::engine::validate_replay_step(step) {
+                return Err(m);
+            }
+            // What is chosen may be a parameter. Which file, and where a thing
+            // goes, are part of the recorded flow.
+            if op != "select" {
+                for f in ["file", "to", "by"] {
+                    let mut found = Vec::new();
+                    if let Some(v) = obj.get(f) {
+                        scan_value_placeholders(v, &mut found)?;
+                    }
+                    if !found.is_empty() {
+                        return Err(format!("{op}: {f} must be literal (no param)"));
+                    }
+                }
+            }
+            if op == "drag" && obj.get("to").is_some_and(|t| !t.is_string()) {
+                return Err(err("drag: to must be a string ref/#id"));
             }
         }
         "press" => match obj.get("key") {
@@ -879,7 +910,13 @@ pub fn compile(input: &Value) -> Result<Value, String> {
         };
         let in_discover = page_maps.by_sel.contains_key(&sel);
         let in_observed = page_maps.observed.contains_key(&sel);
-        if matches!(op.as_str(), "fill" | "click" | "press") && !in_discover {
+        if matches!(
+            op.as_str(),
+            "fill" | "click" | "press" | "select" | "upload" | "drag" | "scroll"
+        ) && !in_discover
+            // What is dragged or scrolled is often no control.
+            && !(in_observed && matches!(op.as_str(), "drag" | "scroll"))
+        {
             return Err(format!("{op}: target {target} not in page {page} discover"));
         }
         if in_discover
@@ -887,7 +924,7 @@ pub fn compile(input: &Value) -> Result<Value, String> {
                 .get("disabled")
                 .and_then(Value::as_bool)
                 == Some(true)
-            && matches!(op.as_str(), "fill" | "click")
+            && matches!(op.as_str(), "fill" | "click" | "select" | "upload" | "drag")
         {
             return Err(format!("target disabled in discover snapshot: {sel}"));
         }
@@ -967,6 +1004,19 @@ pub fn compile(input: &Value) -> Result<Value, String> {
                     ret["asserted"] = json!(true);
                 }
             }
+        }
+        if let Some(to) = s.get("to").and_then(Value::as_str).filter(|_| op == "drag") {
+            let known = page_maps
+                .ref_to_sel
+                .get(to)
+                .or_else(|| page_maps.raw_to_sel.get(to))
+                .cloned()
+                .or_else(|| {
+                    let known = page_maps.by_sel.contains_key(to);
+                    (known || page_maps.observed.contains_key(to)).then(|| to.to_string())
+                })
+                .ok_or_else(|| format!("drag: to {to} not in page {page} discover"))?;
+            s["to"] = json!(known);
         }
         s["target"] = json!(sel);
         steps.push(s);
@@ -2211,6 +2261,46 @@ mod tests {
                 validate_params(&t, &good).is_err(),
                 "hand-edited {name} must reject"
             );
+        }
+    }
+
+    #[test]
+    fn page_actions_compile_only_on_recorded_controls() {
+        let build = |step: Value| {
+            let mut i = input();
+            i["discover"]["elements"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"ref":"e9","id":"city","tag":"select","type":null,"disabled":false}));
+            i["discover"]["observed"] = json!([
+                {"id":"card","tag":"li","text":"one"},{"id":"bin","tag":"div","text":"bin"}]);
+            i["flow"].as_array_mut().unwrap().insert(2, step);
+            compile(&i)
+        };
+        let spec = build(json!({"id":"s","op":"select","target":"e9","label":"{{city}}"})).unwrap();
+        assert_eq!(spec["replay"][2]["target"], "#city", "{spec}");
+        assert!(spec["params"].to_string().contains("city"), "{spec}");
+        let spec = build(json!({"id":"s","op":"drag","target":"#card","to":"#bin"})).unwrap();
+        assert_eq!(spec["replay"][2]["to"], "#bin", "{spec}");
+        for good in [
+            json!({"id":"s","op":"upload","target":"#city","file":"cv"}),
+            json!({"id":"s","op":"scroll","to":"bottom"}),
+            json!({"id":"s","op":"scroll","target":"#card"}),
+        ] {
+            build(good.clone()).unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            json!({"id":"s","op":"select","target":"#ghost","label":"x"}),
+            json!({"id":"s","op":"select","target":"#card","label":"x"}),
+            json!({"id":"s","op":"select","target":"e9"}),
+            json!({"id":"s","op":"upload","target":"#city","file":"{{f}}"}),
+            json!({"id":"s","op":"upload","target":"#city","file":"cv","extra":1}),
+            json!({"id":"s","op":"drag","target":"#card","to":"#ghost"}),
+            json!({"id":"s","op":"drag","target":"#card","to":{"selector":"#bin"}}),
+            json!({"id":"s","op":"drag","target":"#card","by":{"x":"{{x}}"}}),
+            json!({"id":"s","op":"scroll","to":"{{where}}"}),
+        ] {
+            assert!(build(bad.clone()).is_err(), "{bad}");
         }
     }
 }

@@ -48,6 +48,7 @@ impl Engine {
         self.observer_ready = false;
         self.helpers_ready = false;
         self.form_ready = false;
+        self.upload_stage = None;
 
         let Some(chrome) = self.chrome.as_mut() else {
             return Err(EngineError::new(
@@ -633,6 +634,7 @@ mod tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
         let mut bundle = Bundle::declare(manifest, now).unwrap();

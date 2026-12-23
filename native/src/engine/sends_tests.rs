@@ -62,6 +62,7 @@ fn session(dir: &std::path::Path, port: u16) -> Engine {
             budget_minor: None,
             observe_fields: None,
             sends: Some(vec!["/search".into()]),
+            files: None,
         }],
     };
     let mut b = Bundle::declare(manifest, now).unwrap();

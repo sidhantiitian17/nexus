@@ -421,6 +421,8 @@ Options:
 
 Interactive commands:
   open <url> | discover | click <target> | fill <target> <value> | press [target] <key>
+  select <target> <option text> | upload <target> <file name in the permission>
+  drag <target> <target> | scroll <target|top|bottom|left|right>
   extract <target> [text|value|html] | wait <selector|text|load|networkidle|settled> [arg] [ms]
   assert <target> <equals|contains|matches|visible> [expected] | ping | reset | exit
 ";
@@ -1464,6 +1466,18 @@ fn compact_result(op: Option<&str>, result: &Value) -> Value {
             }
             Value::Object(out)
         }
+        Some(op @ ("select" | "upload" | "drag" | "scroll")) => {
+            let keep: &[&str] = match op {
+                "select" => &["selected", "changed", "confirmed", "navigated"],
+                "upload" => &["uploaded", "confirmed", "files", "navigated"],
+                "drag" => &["dragged", "confirmed", "changed", "navigated"],
+                _ => &["moved", "inView", "y", "atStart", "atEnd"],
+            };
+            let kept = keep
+                .iter()
+                .filter_map(|k| Some((k.to_string(), obj.get(*k)?.clone())));
+            Value::Object(kept.collect())
+        }
         Some("press") => json!({
             "pressed": obj.get("pressed").cloned().unwrap_or(Value::Null)
         }),
@@ -1838,6 +1852,14 @@ fn terse_result(op: Option<&str>, result: &Value) -> Value {
             }
             Value::Object(out)
         }
+        Some("select") => json!({ "s": terse_bool(obj.get("selected")),
+                                  "c": terse_bool(obj.get("confirmed")) }),
+        Some("upload") => json!({ "up": terse_bool(obj.get("uploaded")),
+                                  "c": terse_bool(obj.get("confirmed")) }),
+        Some("drag") => json!({ "dr": terse_bool(obj.get("dragged")),
+                                "c": terse_bool(obj.get("confirmed")) }),
+        Some("scroll") => json!({ "m": terse_bool(obj.get("moved")),
+                                  "end": terse_bool(obj.get("atEnd")) }),
         Some("press") => json!({ "p": obj.get("pressed").cloned().unwrap_or(Value::Null) }),
         Some("extract") => {
             let mut out = Map::new();
@@ -2023,6 +2045,40 @@ fn parse_interactive_input(line: &str) -> Result<Option<Value>, (String, String)
             }
             json!({ "op": "fill", "target": args[0], "value": args[1..].join(" ") })
         }
+        "select" | "upload" | "drag" => {
+            if args.len() < 2 {
+                return Err((
+                    "MALFORMED_INPUT".to_string(),
+                    format!(
+                        "Usage: {cmd} <target> {}",
+                        match cmd.as_str() {
+                            "select" => "<visible option text>",
+                            "upload" => "<file name in the permission>",
+                            _ => "<target to drop on>",
+                        }
+                    ),
+                ));
+            }
+            match cmd.as_str() {
+                "select" => {
+                    json!({ "op": "select", "target": args[0], "label": args[1..].join(" ") })
+                }
+                "upload" => json!({ "op": "upload", "target": args[0], "file": args[1] }),
+                _ => json!({ "op": "drag", "target": args[0], "to": args[1] }),
+            }
+        }
+        "scroll" => match args {
+            [] => {
+                return Err((
+                    "MALFORMED_INPUT".to_string(),
+                    "Usage: scroll <target|top|bottom|left|right>".to_string(),
+                ))
+            }
+            [to, ..] if matches!(to.as_str(), "top" | "bottom" | "left" | "right") => {
+                json!({ "op": "scroll", "to": to })
+            }
+            [target, ..] => json!({ "op": "scroll", "target": target }),
+        },
         "press" => {
             if args.len() == 1 {
                 json!({ "op": "press", "key": args[0] })
@@ -7058,6 +7114,7 @@ mod tests {
                 budget_minor: None,
                 observe_fields: None,
                 sends: None,
+                files: None,
             }],
         };
 
@@ -7252,6 +7309,57 @@ mod tests {
         let els = out["result"]["elements"].as_array().unwrap();
         assert_eq!(els[0]["label"], json!("Enter value 0"));
         assert_eq!(els[1]["label"], json!("Enter value 1"));
+    }
+
+    #[test]
+    fn typed_page_actions_parse_and_answer_shortly() {
+        for (line, op) in [
+            (
+                "select #city New Delhi",
+                json!({"op":"select","target":"#city","label":"New Delhi"}),
+            ),
+            (
+                "upload e4 cv",
+                json!({"op":"upload","target":"e4","file":"cv"}),
+            ),
+            (
+                "drag e1 #bin",
+                json!({"op":"drag","target":"e1","to":"#bin"}),
+            ),
+            ("scroll bottom", json!({"op":"scroll","to":"bottom"})),
+            ("scroll e7", json!({"op":"scroll","target":"e7"})),
+        ] {
+            assert_eq!(parse_interactive_input(line).unwrap(), Some(op), "{line}");
+        }
+        for line in ["select #city", "upload e4", "drag e1", "scroll"] {
+            assert!(parse_interactive_input(line).is_err(), "{line}");
+        }
+        for (op, result, short) in [
+            (
+                "select",
+                json!({"selected":true,"confirmed":true,"url":"https://x"}),
+                json!({"s":1,"c":1}),
+            ),
+            (
+                "upload",
+                json!({"uploaded":true,"confirmed":false,"bytes":9}),
+                json!({"up":1,"c":0}),
+            ),
+            (
+                "drag",
+                json!({"dragged":true,"confirmed":true}),
+                json!({"dr":1,"c":1}),
+            ),
+            (
+                "scroll",
+                json!({"moved":false,"atEnd":true,"y":9}),
+                json!({"m":0,"end":1}),
+            ),
+        ] {
+            let reply = json!({"id":"1","op":op,"ok":true,"modelCalls":0,"result":result});
+            assert_eq!(terse_response(&reply)["r"], short, "{op}");
+            assert_eq!(compact_response(&reply)["ok"], true, "{op}");
+        }
     }
 
     #[test]

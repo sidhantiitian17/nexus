@@ -108,6 +108,64 @@ const TOOLS: &[Tool] = &[
         required: &["key"],
     },
     Tool {
+        name: "select",
+        op: "select",
+        description: "Choose in a dropdown by option value or visible label. A refusal lists the \
+                      options.",
+        props: &[
+            TARGET,
+            REF,
+            SELECTOR,
+            ("value", "", "Option value, or a list for a multiple choice"),
+            ("label", "", "Visible option text, or a list; use instead of value"),
+            TIMEOUT,
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "upload",
+        op: "upload",
+        description: "Put a file into a file field. Only files that the approved permission lists, \
+                      by their name there; never a path.",
+        props: &[
+            TARGET,
+            REF,
+            SELECTOR,
+            ("file", "", "File name in the permission, or a list of names"),
+            TIMEOUT,
+        ],
+        required: &["file"],
+    },
+    Tool {
+        name: "drag",
+        op: "drag",
+        description: "Drag an element onto another one, or by a distance. Fails if nothing changed.",
+        props: &[
+            TARGET,
+            REF,
+            SELECTOR,
+            ("to", "", "Where to drop it: ref, CSS selector or target object"),
+            ("by", "object", "Or a distance in pixels: {x, y}"),
+            TIMEOUT,
+        ],
+        required: &[],
+    },
+    Tool {
+        name: "scroll",
+        op: "scroll",
+        description: "Scroll an element into view, or the page or a scrolling part to an end or by \
+                      a distance. Says whether the end is reached.",
+        props: &[
+            TARGET,
+            REF,
+            SELECTOR,
+            ("to", "string", "top | bottom | left | right"),
+            ("by", "object", "Or a distance in pixels: {x, y}"),
+            TIMEOUT,
+        ],
+        required: &[],
+    },
+    Tool {
         name: "extract",
         op: "extract",
         description: "Extract text/value/attr/structured data from the page or an element.",
@@ -1102,7 +1160,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         for want in [
             "ping", "navigate", "discover", "click", "fill", "press", "extract", "wait", "assert",
-            "observe", "replay", "compile", "invoke",
+            "observe", "replay", "compile", "invoke", "select", "upload", "drag", "scroll",
         ] {
             assert!(names.contains(&want), "missing tool {want}");
         }

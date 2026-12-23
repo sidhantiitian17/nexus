@@ -59,8 +59,8 @@ request uske baad ruke, agla jawab use `sendsStoppedSinceLastAnswer` mein ginta 
 page, median, n=75): click 23.7 se 29.4 ms, halka page 33.9 se 37.3 ms, 60 file wala page 97 se 125 ms.
 
 Yeh rule kya nahi pakadta: site jo GET par hi order le le; worker ya dusre origin ke frame ke andar ka web
-socket; `sends` mein insaan ka diya hua path jo asal mein order karta ho; signed payment ke dauraan page ki
-baaki requests; aur `--bundle` ke bina chala session, jis par yeh rule lagta hi nahi.
+socket; `sends` mein insaan ka diya hua path jo asal mein order karta ho; aur signed payment ke dauraan page ki
+baaki requests.
 
 Rules jo infrastructure enforce karta hai:
 
@@ -71,6 +71,8 @@ Rules jo infrastructure enforce karta hai:
 - Bundle id = manifest ke SHA-256 ka pehla 64 bit, sirf naam; sign poore hash par — jo approve kiya, wahi chalega;
   manifest badla toh naya bundle, nayi approval.
 - Approvals-per-task structurally 1 hai: dusri approval error hai.
+- `select`, `upload`, `drag`, `scroll` alag alag actions hain; `upload` ko chunk ke `files` (naam, path, sha256) chahiye.
+  Details: [PAGE-ACTIONS.md](PAGE-ACTIONS.md).
 - Expiry hadd: `expiresUnix` ab se 30 din se aage hai toh declare
   refuse (`BUNDLE_EXPIRY_TOO_FAR`) — ek approval saalon tak zinda nahi.
 - Storage `$NEXUS_HOME/bundles.jsonl`, 0600/0700, symlink refuse, corrupt

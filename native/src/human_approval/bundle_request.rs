@@ -88,6 +88,10 @@ impl BundleRequest {
             if let Some(sends) = &c.sends {
                 let _ = writeln!(o, "     send data to {}", sends.join(", "));
             }
+            for f in c.files.iter().flatten() {
+                let _ = writeln!(o, "     give the site your file {}", f.path);
+                let _ = writeln!(o, "       only with the content sha256 {}", f.sha256);
+            }
             if let Some(g) = &c.observe_fields {
                 let names: Vec<_> = g.fields.iter().map(|f| f.as_str()).collect();
                 let _ = writeln!(
