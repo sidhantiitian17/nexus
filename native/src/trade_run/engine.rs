@@ -32,9 +32,21 @@ use std::time::Instant;
 
 pub type VerifierLoader = Box<dyn Fn() -> Result<Box<dyn ApprovalVerifier>, String>>;
 
-/// Known NSE holidays. INCOMPLETE: only dates fixed by law or custom. On any
-/// other holiday a live feed simply sends no ticks.
-const HOLIDAYS: [(u32, u32, u32); 2] = [(2026, 12, 25), (2027, 1, 26)];
+/// Weekdays on which NSE is closed, from its list for 2027 as a newspaper and
+/// a broker printed it on 22 December 2026. The exchange can change it.
+const HOLIDAYS: [(u32, u32, u32); 11] = [
+    (2026, 12, 25),
+    (2027, 1, 26),
+    (2027, 3, 10),
+    (2027, 3, 22),
+    (2027, 3, 26),
+    (2027, 4, 14),
+    (2027, 4, 15),
+    (2027, 4, 19),
+    (2027, 5, 17),
+    (2027, 6, 16),
+    (2027, 10, 29),
+];
 const RESCUE_BPS: u64 = FloorPolicy::DEFAULT_RESCUE_BPS;
 const MAX_EXIT_ORDERS: u64 = 5;
 const TIMER_MS: u64 = 1_000;

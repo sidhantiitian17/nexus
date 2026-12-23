@@ -235,17 +235,17 @@ fn profit_then_loss_is_measured_from_the_original_capital() {
 #[test]
 fn charges_round_up_and_match_a_hand_calculation() {
     let t = table();
-    // Rs 1,000: brokerage 100, exchange 2.97, SEBI 0.1, stamp 3, GST on 104.
-    assert_eq!(t.order_charge(Side::Buy, 100_000), Ok(100 + 3 + 1 + 3 + 19));
+    // Rs 1,000: brokerage 100, exchange 3.07, SEBI 0.1, stamp 3, GST on 105.
+    assert_eq!(t.order_charge(Side::Buy, 100_000), Ok(100 + 4 + 1 + 3 + 19));
     // The sell pays STT 25 and no stamp duty.
     assert_eq!(
         t.order_charge(Side::Sell, 100_000),
-        Ok(100 + 3 + 1 + 25 + 19)
+        Ok(100 + 4 + 1 + 25 + 19)
     );
     // Rs 1,00,000: 10 bps would be Rs 100, so the flat Rs 20 applies.
     assert_eq!(
         t.order_charge(Side::Buy, 10_000_000),
-        Ok(2_000 + 297 + 10 + 300 + 416)
+        Ok(2_000 + 307 + 10 + 300 + 418)
     );
     assert_eq!(t.order_charge(Side::Buy, 0), Ok(0));
     assert_eq!(t.squareoff_fee(), Ok(8_850));

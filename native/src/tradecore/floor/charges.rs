@@ -54,22 +54,23 @@ pub struct ChargeTable {
 }
 
 impl ChargeTable {
-    /// SAMPLE VALUES, NOT VERIFIED. Recheck every line against the broker's
-    /// published table before trusting a result. Brokerage and the square-off
-    /// fee come from the project brief; all the others are assumptions.
+    /// NSE intraday shares at Upstox, read on 23 December 2026 from its public
+    /// page upstox.com/brokerage-charges. Not compared with a real contract
+    /// note. BSE charges differ by share group. A money life that has started
+    /// keeps the rates it started with.
     pub fn paper_intraday_default() -> Self {
         Self {
             brokerage_flat_paise: 2_000,
-            brokerage_rate: 10_000,     // 10 bps
-            stt_buy_rate: 0,            // assumption
-            stt_sell_rate: 2_500,       // assumption: 0.025%, sell side
-            exchange_rate: 297,         // assumption: 0.00297%
-            sebi_rate: 10,              // assumption: Rs 10 per crore
-            stamp_buy_rate: 300,        // assumption: 0.003%, buy side
-            stamp_sell_rate: 0,         // assumption
+            brokerage_rate: 10_000, // 10 bps
+            stt_buy_rate: 0,        // none on an intraday buy
+            stt_sell_rate: 2_500,   // 0.025%, sell side
+            exchange_rate: 307,     // 0.00307%, NSE, from 1 March 2026
+            sebi_rate: 10,          // Rs 10 per crore
+            stamp_buy_rate: 300,    // 0.003%, buy side
+            stamp_sell_rate: 0,
             gst_rate: 1_800_000,        // 18%
             squareoff_fee_paise: 7_500, // plus GST
-            exit_order_fixed_paise: 0,  // assumption: none on intraday
+            exit_order_fixed_paise: 0,  // no DP charge on intraday
             charge_each_fill: false,
         }
     }

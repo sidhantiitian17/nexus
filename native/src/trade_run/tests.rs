@@ -1218,3 +1218,24 @@ fn target_closing_time_and_kill_are_named_in_the_report() {
         assert_eq!(why(&start(&at, &person, &s)), got);
     }
 }
+
+/// 2027 has ten closed weekdays. After them the list must be renewed.
+#[test]
+fn the_market_is_closed_on_every_listed_holiday() {
+    use crate::tradecore::exec::session::Phase;
+    let (dir, person) = (tempfile::tempdir().unwrap(), Person::new());
+    let s = scenario(ScenarioKind::CalmTrend, 1, DAY, 4_800);
+    let e = start(&dir.path().join("t"), &person, &s);
+    let noon = |day: u64| day * 86_400_000 + 12 * 3_600_000 - 19_800_000;
+    // 1 January 2027 is day 20819, a Friday.
+    let closed: Vec<u64> = (20_819..20_819 + 365)
+        .filter(|d| (d + 3) % 7 < 5 && e.session.phase(noon(*d)) != Phase::Entry)
+        .map(|d| d - 20_818)
+        .collect();
+    assert_eq!(closed, [26, 69, 81, 85, 104, 105, 109, 137, 167, 302]);
+    assert_ne!(
+        e.session.phase(noon(20_812)),
+        Phase::Entry,
+        "25 December 2026"
+    );
+}

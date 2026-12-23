@@ -82,10 +82,11 @@ from rewriting a whole file with fresh hashes.
 
 ## Known limits
 
-- The charge table holds sample values. Check it against the broker's list.
 - Paper fills are a model: at most 10% of a tick's volume, never on the tick that
   caused the order, no order book.
-- The holiday list has only 25 Dec 2026 and 26 Jan 2027.
+- The holiday list ends with 2027 and has no special sessions, like Muhurat
+  trading. The charge rates were read from Upstox's public page on 23 December
+  2026 and not compared with a real contract note.
 - A CSV has no exchange facts, so lot 1, the usual tick size and a 20% band round
   the first price are assumed. One file holds one day; it is replayed on the date
   of the practice day.
