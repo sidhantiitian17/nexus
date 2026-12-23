@@ -13,7 +13,7 @@ against what the page claims.
 | `oracle.mjs` | Deterministic oracle client; drives Nexus, checks every stage, emits verdict JSON. |
 | `run.sh` | Full local verification on one machine: build, provision, local JSONL run + loopback bridge run, summary. |
 | `make-bundle.mjs` | Prints the staged permission-bundle manifest (24h expiry, Rs 500 cap). |
-| `verdicts/` | Canary-free verdict JSONs from `run.sh` (timestamped + latest copies). |
+| `verdicts/` | Canary-free verdict JSONs from `run.sh` (timestamped + latest copies). Made on each run, ignored by git. |
 
 ## Quick start (single machine)
 

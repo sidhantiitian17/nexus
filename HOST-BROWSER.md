@@ -4,7 +4,7 @@
 
 Standalone Chrome 158.0.8127.88 passed headless execution as UID 1000.
 The native probe verified six of six renderers with NoNewPrivs 1 and
-seccomp mode 2. See PROGRESS.md for separate service acceptance.
+seccomp mode 2. Service acceptance is a separate step.
 
 ## Earlier nested execution evidence
 

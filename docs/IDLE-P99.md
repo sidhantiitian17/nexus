@@ -1,6 +1,6 @@
 # IDLE-P99-01 — idle wait precision + stock form median (pre-registration)
 
-Backlog item (TASKS.md): "Idle precision P99, cold navigation and stock
+Backlog item: "Idle precision P99, cold navigation and stock
 form median remain above target. Separate local network timing."
 Cold navigation has since been measured repeatedly (COLD-01,
 PRELAUNCH-01, LATENCY-02/03); this cycle closes the other two with

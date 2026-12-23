@@ -1,9 +1,0 @@
-PASS preflight ok:false 
-PASS code REPLAY_PREFLIGHT_FAILED 
-PASS stepsExecuted 0 0
-PASS invalidSteps 2-9 saare [2, 3, 4, 5, 6, 7, 8, 9]
-PASS witness: ping execute hi nahi hua []
-PASS runtime partial REPLAY_STEP_FAILURES {"code": "REPLAY_STEP_FAILURES", "details": {"failedSteps": [2], "stepsFailed": 1, "stepsSucceeded": 2, "stepsTotal": 3}, "message": "Replay finished with 1 of 
-PASS runtime failedSteps [2] 
-PASS valid spec ok:true 
-8/8 checks pass

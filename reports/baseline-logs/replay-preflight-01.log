@@ -1,9 +1,0 @@
-PASS preflight ok:false 
-PASS code REPLAY_PREFLIGHT_FAILED 
-PASS stepsExecuted 0 0
-PASS invalidSteps 2-8 saare [2, 3, 4, 5, 6, 7, 8]
-PASS witness: ping execute hi nahi hua []
-PASS compact invalidSteps+stepsExecuted bache {"error": {"code": "REPLAY_PREFLIGHT_FAILED", "details": {"invalidSteps": [{"code": "UNSUPPORTED_OP", "message": "Unsupported operation \"bogus-op-xyz\"", "step": 2}, {"code": "MALFORMED_INPUT", "mess
-PASS valid spec chala ok:true 
-PASS runtime partial ab bhi REPLAY_STEP_FAILURES 
-8/8

@@ -14,7 +14,7 @@ The active build brief is [browser milestone](skills/nexus-workflow/browser.md).
 On a request to resume the build, inspect existing progress and continue from
 the first unverified requirement. Preserve Nexus.md as design history.
 
-Read PROGRESS.md and TASKS.md first on resume. Consult ARCHITECTURE.md,
+Consult ARCHITECTURE.md,
 IMPLEMENTATION.md, DECISIONS.md and BENCHMARKS.md only as needed. Update
 affected state and .nexus/runtime/checkpoints/latest.json after verified changes.
 Use agy --add-dir /opt/google/chrome --log-file "$PWD/.nexus/runtime/logs/agy.log"

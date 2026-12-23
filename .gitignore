@@ -28,3 +28,8 @@ nexus-slim.tar.gz
 # Claude Code Stop-hook local state
 .claude/.stop-hook-pass
 .claude/.stop-hook-last.log
+
+# Raw output of proof scripts and the staged gate
+reports/baseline-logs/*
+!reports/baseline-logs/.gitkeep
+staged/verdicts/
