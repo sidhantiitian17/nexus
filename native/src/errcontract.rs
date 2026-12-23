@@ -318,6 +318,62 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "Reconcile the payment state first; never re-pay while the outcome is unknown.",
         ),
         // Caller input: a corrected request is a new request.
+        // nexus app. Nothing was written when one of these comes back.
+        "BLANKS_DO_NOT_MATCH"
+        | "FACT_UNKNOWN"
+        | "FILE_UNKNOWN"
+        | "FORMULA_KEPT"
+        | "LINES_FORGOTTEN"
+        | "LINE_NOT_REPEATABLE"
+        | "NAME_INVALID"
+        | "NOTHING_TO_FILL"
+        | "NO_EMPTY_PLACE"
+        | "PIECES_DO_NOT_MATCH"
+        | "PLACE_UNKNOWN"
+        | "PLAN_INVALID"
+        | "TEXT_NOT_ALLOWED"
+        | "TEXT_TOO_LONG"
+        | "VALUE_NOT_UNDERSTOOD" => spec(
+            false,
+            "correct_input",
+            "Change the input as the message says, then run the same step again.",
+        ),
+        "PERSON_ADDED_WORDS"
+        | "PLAN_IN_USE"
+        | "STEPS_LEFT"
+        | "STEP_NOT_IN_PLAN" => spec(
+            false,
+            "follow_the_plan",
+            "Read the reply, act on the person's words, then go on with the plan.",
+        ),
+        "PERSON_MUST_APPROVE_ELSEWHERE"
+        | "PERSON_SAID_NO" => spec(
+            false,
+            "go_on_without_step",
+            "Finish the job without this step and tell the person in the summary.",
+        ),
+        "AGENT_NOT_FOUND"
+        | "APP_ALREADY_OPEN"
+        | "APP_STORAGE"
+        | "FACT_INVALID"
+        | "FILE_KIND_UNKNOWN"
+        | "FILE_TOO_BIG"
+        | "FILE_UNREADABLE"
+        | "FORMAT_CHECK_FAILED"
+        | "HOST_NOT_ALLOWED"
+        | "JOB_OVER"
+        | "JOB_RUNNING"
+        | "JOB_UNKNOWN"
+        | "KEY_NEEDED"
+        | "NOTHING_ASKED"
+        | "NOT_APPROVED"
+        | "PATH_NOT_ALLOWED"
+        | "STEP_ALREADY_DONE"
+        | "TOO_MANY_JOBS" => spec(
+            false,
+            "stop_and_tell_person",
+            "Do not try again: end the step or the job and say what stopped it.",
+        ),
         "MALFORMED_INPUT" | "INVALID_URL" | "INVALID_CDP_URL" => spec(
             false,
             "fix_input",
@@ -960,6 +1016,18 @@ mod tests {
         ("engine/warm_reset.rs", include_str!("engine/warm_reset.rs")),
         ("cdp/warm_context.rs", include_str!("cdp/warm_context.rs")),
         ("cpu_cost.rs", include_str!("cpu_cost.rs")),
+        ("app/mod.rs", include_str!("app/mod.rs")),
+        ("app/agent.rs", include_str!("app/agent.rs")),
+        ("app/blanks.rs", include_str!("app/blanks.rs")),
+        ("app/job.rs", include_str!("app/job.rs")),
+        ("app/lines.rs", include_str!("app/lines.rs")),
+        ("app/office.rs", include_str!("app/office.rs")),
+        ("app/package.rs", include_str!("app/package.rs")),
+        ("app/private.rs", include_str!("app/private.rs")),
+        ("app/sheet.rs", include_str!("app/sheet.rs")),
+        ("app/steps.rs", include_str!("app/steps.rs")),
+        ("app/web.rs", include_str!("app/web.rs")),
+        ("app/xml.rs", include_str!("app/xml.rs")),
     ];
 
     /// Env vars and other non-error UPPER_SNAKE literals in those files.
@@ -970,6 +1038,8 @@ mod tests {
         "NX_COLD_ITERS",
         "NX_WARM_ITERS",
         "SUDO_UID",
+        "NEXUS_APP_SOCKET",
+        "NEXUS_APP_KEY",
     ];
 
     /// `"UPPER_SNAKE"` literals (at least one `_`) in `src`.

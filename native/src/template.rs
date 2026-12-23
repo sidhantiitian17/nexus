@@ -899,13 +899,23 @@ const DIST_EXTRA: [u32; 30] = [
 ];
 
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
+    inflate_max(data, usize::MAX)
+}
+
+/// Stops as soon as more than `max` bytes come out: a small file can
+/// otherwise unpack to any size.
+pub fn inflate_max(data: &[u8], max: usize) -> Result<Vec<u8>, String> {
     let mut br = BitReader {
         data,
         pos: 0,
         bit: 0,
     };
     let mut out: Vec<u8> = Vec::new();
+    let too_big = || Err("deflate: had se bada".to_string());
     loop {
+        if out.len() > max {
+            return too_big();
+        }
         let bfinal = br.bits(1)?;
         let btype = br.bits(2)?;
         match btype {
@@ -990,6 +1000,9 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>, String> {
                     )
                 };
                 loop {
+                    if out.len() > max {
+                        return too_big();
+                    }
                     let sym = lit.decode(&mut br)?;
                     match sym {
                         0..=255 => out.push(sym as u8),

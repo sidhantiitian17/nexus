@@ -21,14 +21,14 @@ const INVALID_PARAMS: i64 = -32602;
 const NOT_INITIALIZED: i64 = -32002;
 
 /// JSON type of one tool argument ("" = any JSON value).
-type Prop = (&'static str, &'static str, &'static str);
+pub type Prop = (&'static str, &'static str, &'static str);
 
-struct Tool {
-    name: &'static str,
-    op: &'static str,
-    description: &'static str,
-    props: &'static [Prop],
-    required: &'static [&'static str],
+pub struct Tool {
+    pub name: &'static str,
+    pub op: &'static str,
+    pub description: &'static str,
+    pub props: &'static [Prop],
+    pub required: &'static [&'static str],
 }
 
 const TARGET: Prop = (
@@ -640,6 +640,8 @@ fn instructions() -> String {
 }
 
 pub struct Server<F> {
+    tools: &'static [Tool],
+    instructions: String,
     exec: F,
     initialized: bool,
     seq: u64,
@@ -647,7 +649,14 @@ pub struct Server<F> {
 
 impl<F: FnMut(&Value) -> Value> Server<F> {
     pub fn new(exec: F) -> Self {
+        Self::with_tools(TOOLS, instructions(), exec)
+    }
+
+    /// The same face with another fixed list of tools (`nexus app mcp`).
+    pub fn with_tools(tools: &'static [Tool], instructions: String, exec: F) -> Self {
         Server {
+            tools,
+            instructions,
             exec,
             initialized: false,
             seq: 0,
@@ -733,7 +742,7 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
                         "protocolVersion": PROTOCOL_VERSION,
                         "capabilities": {"tools": {}},
                         "serverInfo": {"name": "nexus", "version": env!("CARGO_PKG_VERSION")},
-                        "instructions": instructions()
+                        "instructions": self.instructions
                     }),
                 ))
             }
@@ -746,7 +755,7 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
             )),
             "tools/list" => Some(rpc_result(
                 reply_id,
-                json!({"tools": TOOLS.iter().map(tool_json).collect::<Vec<_>>()}),
+                json!({"tools": self.tools.iter().map(tool_json).collect::<Vec<_>>()}),
             )),
             "tools/call" => Some(self.call(reply_id, params)),
             _ => Some(rpc_error(
@@ -774,7 +783,7 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
         if HUMAN_ONLY.contains(&name) {
             return rpc_result(id, tool_result(&human_only_reply(name)));
         }
-        let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
+        let Some(tool) = self.tools.iter().find(|t| t.name == name) else {
             let reply =
                 crate::make_error_response(None, None, "UNSUPPORTED_OP", "Unknown tool", None);
             return rpc_result(id, tool_result(&reply));
