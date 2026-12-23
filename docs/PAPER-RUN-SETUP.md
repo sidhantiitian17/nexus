@@ -29,6 +29,10 @@ Never paste the token into a chat or an agent.
 
 Look: `/usr/local/bin/nexus trade ctl status`. Stop: `/usr/local/bin/nexus trade ctl kill`.
 
+The live run records the day by itself, as long as its window stays open. See what is recorded with
+`nexus-paper-run days`, and run a day again on practice money with `nexus-paper-run replay <file>`.
+Recorded prices are for your own use only: do not share the files or put them in a repository.
+
 ## Practice without Upstox
 `nexus-paper-run practice` uses made-up prices and prints the matching `claude mcp add` line.
 Practice money and live-price money are kept apart.

@@ -21,6 +21,10 @@ pub trait TickInput {
     fn history(&mut self) -> Vec<Tick> {
         Vec::new()
     }
+    /// Something the person should read, once.
+    fn note(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// Milliseconds since boot, counting time asleep. Unlike the wall clock it does

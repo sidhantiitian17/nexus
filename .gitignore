@@ -33,3 +33,6 @@ nexus-slim.tar.gz
 reports/baseline-logs/*
 !reports/baseline-logs/.gitkeep
 staged/verdicts/
+
+# Recorded market days: private data, never in the repository
+*.nxday

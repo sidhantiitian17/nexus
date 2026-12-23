@@ -12,6 +12,7 @@ mod market;
 #[allow(dead_code)] // `decode` is called by the root approve command
 pub mod pending;
 mod plan;
+mod record;
 mod server;
 #[cfg(test)]
 mod tests;
@@ -30,13 +31,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 pub const STATE_DIR_ENV: &str = "NEXUS_TRADE_STATE_DIR";
-const LIVE_FLAGS: [&str; 6] = [
+const LIVE_FLAGS: [&str; 7] = [
     "--source",
     "--state-dir",
     "--capital",
     "--max-loss",
     "--symbols",
     "--speed",
+    "--record",
 ];
 const CTL_OPS: [&str; 6] = ["market", "snapshot", "status", "report", "kill", "goal"];
 const MAX_CSV: u64 = 32 * 1024 * 1024;
@@ -119,7 +121,7 @@ enum Source {
 
 fn parse_source(s: &str) -> Result<Source, String> {
     let bad = || {
-        "MALFORMED_INPUT: --source is upstox, replay:<file.csv> or synthetic:<scenario>:<seed>"
+        "MALFORMED_INPUT: --source is upstox, replay:<recorded day or .csv> or synthetic:<scenario>:<seed>"
             .to_string()
     };
     if s == "upstox" {
@@ -159,6 +161,13 @@ fn open_source(
 ) -> Result<Box<dyn TickInput>, String> {
     match s {
         Source::Upstox => input::upstox(only),
+        Source::Csv(path) if record::is_recording(path) => {
+            let r = record::Recorded::open(path, only, practice_day(e), speed, e.clock)?;
+            if r.ended() {
+                return Err("TRADE_DAY_CLOSED: no rows after the last saved time".into());
+            }
+            Ok(Box::new(r))
+        }
         Source::Csv(path) => {
             let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
             if size > MAX_CSV {
@@ -200,6 +209,13 @@ fn live(args: &[String], loader: VerifierLoader) -> Result<(), String> {
     if source == Source::Upstox && speed != Speed::Times(1) {
         return Err("MALFORMED_INPUT: live prices have no speed".into());
     }
+    // A live day cannot be fetched again later; the other sources can.
+    let record = match flag(args, "--record") {
+        None => source == Source::Upstox,
+        Some("on") => true,
+        Some("off") => false,
+        Some(_) => return Err("MALFORMED_INPUT: --record is on or off".into()),
+    };
     let list = flag(args, "--symbols").unwrap_or("");
     let symbols: Vec<String> = (list.split(',').filter(|s| !s.is_empty()))
         .map(str::to_string)
@@ -226,6 +242,9 @@ fn live(args: &[String], loader: VerifierLoader) -> Result<(), String> {
         );
     }
     let mut input = open_source(&source, &e, &symbols, speed)?;
+    if record {
+        input = Box::new(record::Recording::new(input, &dir));
+    }
     let history = input.history();
     e.attach(source_text.into(), input.instruments(), &history)?;
     let requests = server::listen(&dir)?;
@@ -305,17 +324,23 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
         }
         Some("ctl") => Err(format!("trade ctl needs one of: {}", CTL_OPS.join(", "))),
         Some("goal") if args.len() == 1 => Ok(()),
+        Some("days") => {
+            crate::errcontract::check_args(&args[1..], &["--state-dir"]).map_err(|e| e.message)
+        }
         _ => Err("unexpected argument".into()),
     }
 }
 
-/// `nexus trade live|ctl|goal`.
+/// `nexus trade live|ctl|goal|days`.
 pub fn run_cli(args: &[String]) -> ExitCode {
     let done = match args.first().map(String::as_str) {
         Some("goal") => {
             println!("{}", crate::trade_goal::GOAL);
             println!("\nExample:\n{:#}", crate::trade_goal::example());
             Ok(())
+        }
+        Some("days") => {
+            state_dir(flag(args, "--state-dir")).map(|dir| print!("{}", record::summary(&dir)))
         }
         Some("ctl") => state_dir(flag(args, "--state-dir")).map(|dir| {
             let op = format!("trade_{}", args.get(1).map_or("status", String::as_str));

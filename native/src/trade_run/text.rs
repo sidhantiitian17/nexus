@@ -20,8 +20,8 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// `23 Dec 2026` from days since 1970-01-01.
-pub fn date(day: u64) -> String {
+/// (year, month 0 to 11, day of month) from days since 1970-01-01.
+fn parts(day: u64) -> (u64, u64, u64) {
     let z = day + 719_468;
     let (era, doe) = (z / 146_097, z % 146_097);
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -29,8 +29,19 @@ pub fn date(day: u64) -> String {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let month = (mp + 2) % 12;
-    let year = yoe + era * 400 + u64::from(month < 2);
+    (yoe + era * 400 + u64::from(month < 2), month, d)
+}
+
+/// `23 Dec 2026`.
+pub fn date(day: u64) -> String {
+    let (year, month, d) = parts(day);
     format!("{d} {} {year}", MONTHS[month as usize])
+}
+
+/// `2026-12-23`, so that file names sort by date.
+pub fn iso(day: u64) -> String {
+    let (year, month, d) = parts(day);
+    format!("{year:04}-{:02}-{d:02}", month + 1)
 }
 
 pub fn clock(ms: u64) -> String {
@@ -108,6 +119,10 @@ mod tests {
         assert_eq!(
             (date(0), date(59)),
             ("1 Jan 1970".into(), "1 Mar 1970".into())
+        );
+        assert_eq!(
+            (iso(20_810), iso(59)),
+            ("2026-12-23".into(), "1970-03-01".into())
         );
         assert_eq!(rs(-105), "-Rs 1.05");
         assert_eq!(rs(8_000u64), "Rs 80");

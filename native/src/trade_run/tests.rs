@@ -1239,3 +1239,104 @@ fn the_market_is_closed_on_every_listed_holiday() {
         "25 December 2026"
     );
 }
+
+/// Hands out a made-up day the way a live feed does: ticks come a little after
+/// their own stamp, and the engine looks at its clock in between.
+struct LikeLive {
+    ticks: std::vec::IntoIter<Tick>,
+    next: Option<Tick>,
+    list: Vec<crate::tradecore::types::Instrument>,
+    now: u64,
+}
+
+impl input::TickInput for LikeLive {
+    fn poll(&mut self, _: u64) -> Option<Result<crate::feed::FeedTick, String>> {
+        let due = self.next.as_ref()?.ts_ms + 40 + self.next.as_ref()?.ts_ms % 170;
+        if due > self.now + 700 {
+            self.now += 700;
+            return None;
+        }
+        self.now = self.now.max(due);
+        let t = std::mem::replace(&mut self.next, self.ticks.next())?;
+        Some(Ok(crate::feed::FeedTick {
+            symbol: t.symbol,
+            price_minor: t.price_paise,
+            volume: t.volume,
+            exchange_ts_ms: t.ts_ms,
+        }))
+    }
+    fn instruments(&self) -> Vec<crate::tradecore::types::Instrument> {
+        self.list.clone()
+    }
+    fn now_ms(&mut self) -> u64 {
+        self.now += 1;
+        self.now
+    }
+    fn ended(&self) -> bool {
+        self.next.is_none()
+    }
+}
+
+/// One day through the same steps as `server::drive`, with a plan made and
+/// approved after 200 ticks.
+fn one_day(dir: &Path, person: &Person, source: &mut dyn TickInput) -> Engine {
+    prepare(dir).unwrap();
+    let terms = Terms::new(10_000, 8_000, false);
+    let mut e = Engine::open(dir, terms, false, person.loader()).unwrap();
+    e.attach("day".into(), source.instruments(), &[]).unwrap();
+    let mut ticks = 0;
+    while !source.ended() {
+        match source.poll(0) {
+            Some(Ok(t)) => {
+                let tick = Tick {
+                    symbol: t.symbol,
+                    price_paise: t.price_minor,
+                    volume: t.volume,
+                    ts_ms: t.exchange_ts_ms,
+                };
+                let now = source.now_ms();
+                e.on_tick(&tick, now);
+                ticks += 1;
+                if ticks == 200 {
+                    plan(&mut e, 1);
+                    person.approve(&mut e);
+                }
+            }
+            _ => e.on_clock(source.now_ms()),
+        }
+    }
+    e
+}
+
+#[test]
+fn a_recorded_day_gives_byte_identical_orders_and_fills() {
+    for (kind, seed) in [
+        (ScenarioKind::SlowBleed, 3),
+        (ScenarioKind::CalmTrend, 1),
+        (ScenarioKind::Whipsaw, 5),
+    ] {
+        let person = Person::new();
+        let home = tempfile::tempdir().unwrap();
+        let (a, b) = (home.path().join("a"), home.path().join("b"));
+        let s = scenario(kind, seed, DAY, 4_800);
+        let mut ticks = s.ticks.clone().into_iter();
+        let mut live = record::Recording::new(
+            Box::new(LikeLive {
+                now: s.ticks[0].ts_ms,
+                next: ticks.next(),
+                ticks,
+                list: s.instruments.clone(),
+            }),
+            &a,
+        );
+        let first = one_day(&a, &person, &mut live);
+        assert!(orders(&first, true) > 0 && orders(&first, false) > 0);
+        let file = a.join("recordings/2026-12-23.nxday");
+        let mut again = record::Recorded::open(&file, &[], DAY, Speed::Max, 0).unwrap();
+        let second = one_day(&b, &person, &mut again);
+        // The venue journal holds every order, fill, price and time, hash-chained.
+        let journal = |d: &Path| std::fs::read_to_string(d.join("venue.journal")).unwrap();
+        assert_eq!(journal(&a), journal(&b), "{kind:?}");
+        assert_eq!(first.floor.cash(), second.floor.cash());
+    }
+}

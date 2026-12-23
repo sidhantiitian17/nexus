@@ -132,6 +132,9 @@ pub fn drive(
             None => e.on_clock(source.now_ms()),
         }
         e.notes.drain(..).for_each(|n| say(&n));
+        while let Some(n) = source.note() {
+            say(&n);
+        }
         if source.ended() {
             if !ended {
                 ended = true;

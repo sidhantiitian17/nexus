@@ -3899,7 +3899,7 @@ fn validate_trade_args(args: &[String]) -> Result<(), String> {
     match (first, second) {
         (Some("approve"), _) => validate_strict_args(&args[1..], &[], 1),
         (Some("live-check"), _) => validate_strict_args(&args[1..], &["--symbols", "--seconds"], 0),
-        (Some("live" | "ctl" | "goal"), _) => trade_run::validate_args(args),
+        (Some("live" | "ctl" | "goal" | "days"), _) => trade_run::validate_args(args),
         (Some("paper"), Some("demo")) => validate_strict_args(&args[2..], &[], 0),
         (Some("paper"), Some("open" | "status" | "kill")) => {
             require_exact(&args[2..], &[], &[], 2, &[])
@@ -5656,7 +5656,7 @@ fn main() -> ExitCode {
                 )
             } else if matches!(
                 opts.trade_args.first().map(String::as_str),
-                Some("live" | "ctl" | "goal")
+                Some("live" | "ctl" | "goal" | "days")
             ) {
                 trade_run::run_cli(&opts.trade_args)
             } else if opts.trade_args.first().map(String::as_str) == Some("live-check") {

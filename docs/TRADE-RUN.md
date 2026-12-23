@@ -7,7 +7,8 @@ account.
 
     scripts/paper-run.sh                  # practice day, made-up prices
     scripts/paper-run.sh live SYM1,SYM2   # Upstox prices, paper money
-    scripts/paper-run.sh replay day.csv   # one recorded day
+    scripts/paper-run.sh replay FILE      # a recorded day (.nxday) or a CSV
+    scripts/paper-run.sh days             # which live days are recorded
 
 ## What the person is told first
 
@@ -71,6 +72,7 @@ files, and an approval already signed for it does nothing.
 | `venue.journal` | the paper venue's own orders and fills |
 | `engine.sock` | agents talk here, one JSON object per line, at most 256 KiB |
 | `pending/<code>.plan` | the plan to approve |
+| `recordings/<date>.nxday` | live prices of that day, for a replay |
 | `approved/<code>.approval` | `planDigest`, `runId`, `keyId`, `signature` |
 
 `code` is the first 8 hex digits of the `RunPlan` digest. The signature covers
@@ -79,6 +81,27 @@ word, like a changed number, makes `pending::decode` refuse.
 
 The journals show damage and edits. They do not stop a program of the same user
 from rewriting a whole file with fresh hashes.
+
+## Recorded days
+
+A live run writes every tick and every data fault to
+`recordings/<date>.nxday` as they arrive (`trade_run/record.rs`), with the
+engine's own clock reading, tick size, lot and circuit limits. `--record off`
+stops that; `--record on` also records a practice day.
+
+- A replay gives the engine the same ticks at the same clock. The same plan then
+  gives a byte-identical venue journal
+  (`a_recorded_day_gives_byte_identical_orders_and_fills`). An agent asked again
+  can still make another plan.
+- A replay runs on practice money and on the date of the practice day. Times of
+  day stay as they were.
+- A crash loses at most the row being written; a power cut can lose the last
+  seconds, because rows are not forced to disk one by one.
+- If the file cannot be written, passes 512 MB, or the disk has under 256 MB
+  free, recording stops with a line on the screen and trading goes on.
+- A row that cannot be read refuses the whole file, with its line number.
+- Upstox allows keeping its data for private use only, so a recorded day never
+  goes into a repository or to anyone else. `.gitignore` leaves `*.nxday` out.
 
 ## Known limits
 
