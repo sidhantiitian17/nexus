@@ -473,8 +473,8 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "trade_propose",
         op: "trade_propose",
-        description: "PAPER trading: build one plan from certificates, or no trade. Returns the text \
-                      and the command with which the PERSON can approve. Nothing is bought by this.",
+        description: "PAPER trading: build one plan from certificates, or no trade. An empty candidates list means \
+                      no trade and takes a waiting plan back. Returns the text and the command with which the PERSON can approve. Nothing is bought by this.",
         props: &[
             (
                 "candidates",

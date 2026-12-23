@@ -32,6 +32,7 @@ Look: `/usr/local/bin/nexus trade ctl status`. Stop: `/usr/local/bin/nexus trade
 ## Practice without Upstox
 `nexus-paper-run practice` uses made-up prices and prints the matching `claude mcp add` line.
 Practice money and live-price money are kept apart.
+To see a sale at the stop, practise on a falling day: `SCENARIO=slow_bleed SPEED=10 nexus-paper-run practice`.
 
 ## Known limits
 - The Upstox message layout has not been tried against Upstox itself. The engine refuses to start when its check fails.

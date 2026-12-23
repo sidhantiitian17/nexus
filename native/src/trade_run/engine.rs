@@ -16,7 +16,7 @@ use crate::human_approval::sha256;
 use crate::tradecore::calc::{Certificate, Snapshot};
 use crate::tradecore::exec::session::{ist, Phase, Session, CLOSE_MS};
 use crate::tradecore::exec::{
-    Emit, EmitKind, ExecConfig, OrderEvent, Program, Purpose, Reason, RiskGate,
+    Emit, EmitKind, ExecConfig, ExitReason, OrderEvent, Program, Purpose, Reason, RiskGate,
 };
 use crate::tradecore::floor::{
     ChargeTable, FloorBook, FloorPolicy, Mode, Overnight, Status, VenueTruth,
@@ -254,12 +254,26 @@ pub struct Engine {
     pub refused: Option<(Digest, String)>,
     pub reasons: BTreeMap<u32, &'static str>,
     exiting: BTreeSet<u32>,
+    /// Why each leg is being sold, as the report names it.
+    exit_why: BTreeMap<u32, &'static str>,
     dirty: bool,
     pub failed: Option<String>,
     /// Lines for the person's terminal.
     pub notes: Vec<String>,
     /// (decide, save) nanoseconds of each tick that led to an order.
     pub timings: Vec<(u64, u64)>,
+}
+
+/// The report's word for a way out.
+fn exit_word(why: ExitReason) -> &'static str {
+    match why {
+        ExitReason::Stop => "STOP",
+        ExitReason::Target => "TARGET",
+        ExitReason::Rescue => "RESCUE",
+        ExitReason::Kill => "KILL",
+        ExitReason::Flatten => "DAY_END",
+        ExitReason::LateFill => "LATE_FILL",
+    }
 }
 
 /// Floor and grant together. A buy needs both; if the grant refuses, the
@@ -376,6 +390,7 @@ impl Engine {
             refused: None,
             reasons: BTreeMap::new(),
             exiting: BTreeSet::new(),
+            exit_why: BTreeMap::new(),
             dirty: false,
             failed: None,
             notes: Vec::new(),
@@ -813,6 +828,9 @@ impl Engine {
         }
         for d in a.program.decisions() {
             self.reasons.insert(d.leg_id, d.reason.code());
+            if let Reason::ExitSent(why) = d.reason {
+                self.exit_why.insert(d.leg_id, exit_word(why));
+            }
             let leaving = matches!(
                 d.reason,
                 Reason::ExitSent(_) | Reason::ExitCannotFill(_) | Reason::CancelSent
@@ -841,7 +859,11 @@ impl Engine {
             match refused {
                 None => {
                     self.traded.insert(e.intent.symbol.clone());
-                    sends.push((id.clone(), body));
+                    let why = match e.purpose {
+                        Purpose::Entry => "PLAN",
+                        Purpose::Exit => self.exit_why.get(&e.leg_id).copied().unwrap_or(""),
+                    };
+                    sends.push((id.clone(), body, why));
                 }
                 Some(why) => {
                     self.reasons.insert(e.leg_id, why);
@@ -858,7 +880,7 @@ impl Engine {
             let decided = started.elapsed();
             if self.save("act", false).is_err() {
                 // Not on record, so not sent.
-                sends.iter().for_each(|(id, _)| self.not_sent(id));
+                sends.iter().for_each(|(id, ..)| self.not_sent(id));
                 return;
             }
             if !sends.is_empty() && self.timings.len() < MAX_TIMINGS {
@@ -867,8 +889,8 @@ impl Engine {
                 self.timings.push((a as u64, b as u64));
             }
         }
-        for (id, body) in sends {
-            self.send(&id, &body);
+        for (id, body, why) in sends {
+            self.send(&id, &body, why);
         }
         for id in cancels {
             self.cancel(id);
@@ -881,10 +903,10 @@ impl Engine {
         }
     }
 
-    fn send(&mut self, id: &str, body: &[u8]) {
+    fn send(&mut self, id: &str, body: &[u8], why: &str) {
         let clock = self.clock;
         let Some(venue) = &mut self.venue else { return };
-        if let Err(r) = venue.submit(body, clock) {
+        if let Err(r) = venue.submit(body, clock, why) {
             self.not_sent(id);
             if r.code == "TRADE_JOURNAL_IO" {
                 self.fail(r.code.into());
@@ -1061,7 +1083,11 @@ impl Engine {
             };
             self.carry.insert(symbol, row);
             if ok && self.save("act", false).is_ok() {
-                self.send(&order.client_order_id, order_body(&order).as_bytes());
+                self.send(
+                    &order.client_order_id,
+                    order_body(&order).as_bytes(),
+                    "EARLIER_DAY",
+                );
                 let arrived = (self.venue.as_ref())
                     .is_some_and(|v| v.orders().contains_key(&order.client_order_id));
                 if !arrived {
@@ -1121,12 +1147,23 @@ impl Engine {
         self.write_pending()
     }
 
-    pub fn note_no_trade(&mut self) {
+    /// "No trade" is the whole answer, so a plan that still waits is taken
+    /// back with its files. Gives the code of that plan.
+    pub fn note_no_trade(&mut self) -> Option<String> {
         if let Some(d) = self.stats.days.last_mut() {
             d.no_trades += 1;
         }
-        self.dirty = true;
-        self.flush();
+        self.forget_shared();
+        let back = self.pending.take().map(|(plan, _)| plan.code());
+        if let Some(code) = &back {
+            self.refused = None;
+            self.clear_pending_files();
+            self.notes.push(format!(
+                "Plan {code} wapas le liya gaya: ab faisla hai, koi trade nahi. Ise approve mat karo."
+            ));
+        }
+        let _ = self.save_all("no-trade");
+        back
     }
 
     fn clear_pending_files(&self) {
@@ -1268,6 +1305,7 @@ impl Engine {
         self.pending = None;
         self.reasons.clear();
         self.exiting.clear();
+        self.exit_why.clear();
         // On disk before the first step, or the approval could be used twice.
         self.save_all("approved")?;
         self.clear_pending_files();

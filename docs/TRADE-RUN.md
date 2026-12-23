@@ -34,7 +34,14 @@ is charged that fee, and the report shows two answers that are never merged:
 4. The person reads the plan and approves it with their own password. There is
    no approve operation for agents: `TRADE_HUMAN_ONLY`.
 5. A compiled program trades. No model is called from here on.
-6. `trade_status`, `trade_report`; `trade_kill` at any time.
+6. `trade_status`, `trade_report`; `trade_kill` at any time. The report's
+   `fills` list has every buy and sale with its time, price and reason: `STOP`,
+   `TARGET`, `DAY_END`, `RESCUE`, `KILL`, `LATE_FILL` or `EARLIER_DAY`. Orders
+   recorded by an older version say `NOT_RECORDED`.
+
+No trade is a whole answer. When a proposal ends in no trade, or an agent sends
+an empty candidates list, a plan that was still waiting is taken back with its
+files, and an approval already signed for it does nothing.
 
 ## Rules the engine keeps
 
@@ -50,7 +57,7 @@ is charged that fee, and the report shows two answers that are never merged:
 - After a crash the engine continues from its journal. Orders that were at the
   venue are looked up in the venue's own record, never sent again. If the
   approval cannot be checked again, only selling goes on.
-- Only the newest pending plan can be approved. An approval works once.
+- Only the newest pending plan can be approved, and none after a no trade. An approval works once.
 - Buying stops at 14:45, everything is sold from 15:00, the day closes at 15:30
   IST. What could not be sold is sold first thing on the next day, and no new
   plan starts before that.

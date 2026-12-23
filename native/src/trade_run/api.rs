@@ -7,6 +7,7 @@ use super::market::MAX_SNAPSHOT_SYMBOLS;
 use super::pending::hex;
 use super::plan::{self, Plan, PlanCore, PlanLeg};
 use super::text;
+use super::venue::VenueOrder;
 use crate::human_approval::sha256;
 use crate::tradecore::alloc::{
     allocate, filter_universe, AllocPlan, AllocPolicy, Allocation, Candidate, Dropped, Priced,
@@ -24,6 +25,9 @@ const MAX_CERTS: usize = 200;
 const MAX_ITEMS: usize = 64;
 const MAX_DISTANCE_BPS: u64 = 200;
 const MAX_TICK_AGE_MS: u64 = 5_000;
+const WHY_WORDS: &str = "PLAN: a buy of the approved plan. STOP: price fell to the stop. TARGET: price reached \
+    the target. DAY_END: sold before the close. RESCUE: money was near the floor. KILL: someone stopped trading. \
+    LATE_FILL: a buy filled after it was called off. EARLIER_DAY: left from an earlier day.";
 
 #[derive(Debug)]
 pub struct Refused {
@@ -467,12 +471,13 @@ impl Engine {
             .collect();
         match self.allocate(&candidates, &vetoes)? {
             Allocation::NoTrade(n) => {
-                self.note_no_trade();
+                let back = self.note_no_trade();
                 let why = |r: &Refusal| json!({"code": r.code, "why": r.detail});
                 let reasons: Vec<Value> = n.reasons.iter().map(why).collect();
                 Ok(json!({
                     "decision": "no_trade", "paper": true, "reasons": reasons,
-                    "leftOut": dropped(&n.dropped),
+                    "leftOut": dropped(&n.dropped), "withdrawnPlan": back,
+                    "next": "This is the final answer for now. Offer the person no plan and no approve command.",
                     "say": "Aaj/abhi koi trade nahi. Paisa surakshit hai, yeh bhi ek achha faisla hai.",
                 }))
             }
@@ -659,6 +664,25 @@ impl Engine {
         })
     }
 
+    /// Every buy and sale in the order it happened, with its reason.
+    fn fills(&self) -> Vec<Value> {
+        let orders = self.venue.iter().flat_map(|v| v.orders().values());
+        let mut done: Vec<_> = orders.filter(|o| o.cum_qty > 0).collect();
+        // A record from before the fill time was kept has the order time.
+        let at = |o: &VenueOrder| o.filled_ts_ms.max(o.trigger_ts_ms);
+        done.sort_by_key(|o| (at(o), !o.buy));
+        done.iter()
+            .map(|o| {
+                json!({
+                    "at": text::clock(at(o)), "atMs": at(o), "symbol": o.symbol,
+                    "side": if o.buy { "BUY" } else { "SELL" }, "qty": o.cum_qty,
+                    "pricePaise": o.cum_value / o.cum_qty, "limitPaise": o.limit,
+                    "why": if o.why.is_empty() { "NOT_RECORDED" } else { &o.why },
+                })
+            })
+            .collect()
+    }
+
     /// Every number of the paper life so far. The word paper stays in it.
     pub fn report(&self) -> Value {
         let trades = |day: Option<u64>| {
@@ -707,6 +731,8 @@ impl Engine {
                 "priceFloorHeld": f.price_floor_held(), "allChargesFloorHeld": f.all_charges_floor_held(),
             },
             "days": days,
+            "fills": self.fills(),
+            "whyWords": WHY_WORDS,
             "tickToPaperOrder": {
                 "orders": both.len(),
                 "inMemoryNs": {"p50": percentile(&decide, 50), "p99": percentile(&decide, 99)},

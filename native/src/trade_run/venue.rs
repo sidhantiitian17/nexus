@@ -26,6 +26,13 @@ pub struct VenueOrder {
     pub cum_qty: u64,
     pub cum_value: u64,
     pub done: bool,
+    /// Why the order was sent, for the report. Empty in records made before
+    /// this was kept.
+    #[serde(default)]
+    pub why: String,
+    /// When the last part was filled.
+    #[serde(default)]
+    pub filled_ts_ms: u64,
 }
 
 /// `cum_qty` is the order's total; `price_paise` is for the new part.
@@ -85,7 +92,7 @@ impl PaperVenue {
     }
 
     /// Takes the exact order bytes. An id is accepted once, ever.
-    pub fn submit(&mut self, body: &[u8], trigger_ts_ms: u64) -> Result<(), Refusal> {
+    pub fn submit(&mut self, body: &[u8], trigger_ts_ms: u64, why: &str) -> Result<(), Refusal> {
         let order = parse_order(body)
             .ok_or_else(|| Refusal::new("ORDER_BYTES", "the venue cannot read this order"))?;
         let id = order.client_order_id.clone();
@@ -101,6 +108,8 @@ impl PaperVenue {
             cum_qty: 0,
             cum_value: 0,
             done: false,
+            why: why.into(),
+            filled_ts_ms: 0,
         };
         self.matcher.submit(order, trigger_ts_ms)?;
         self.orders.insert(id.clone(), row);
@@ -119,6 +128,7 @@ impl PaperVenue {
                 o.cum_qty += f.qty;
                 o.cum_value += f.qty * f.price_paise;
                 o.done = f.remaining == 0;
+                o.filled_ts_ms = tick.ts_ms;
                 out.push(Fill {
                     id: f.client_order_id,
                     cum_qty: o.cum_qty,

@@ -1031,8 +1031,8 @@ fn the_venue_takes_an_id_once_also_after_a_restart() {
     let of = s.ticks.iter().filter(|t| t.symbol == "SYN001");
     let ticks: Vec<&Tick> = of.collect();
     let mut v = open();
-    v.submit(body.as_bytes(), ticks[0].ts_ms).unwrap();
-    assert!(v.submit(body.as_bytes(), ticks[0].ts_ms).is_err());
+    v.submit(body.as_bytes(), ticks[0].ts_ms, "PLAN").unwrap();
+    assert!(v.submit(body.as_bytes(), ticks[0].ts_ms, "PLAN").is_err());
     v.on_tick(ticks[1]).unwrap();
     let part = v.truth("a-1");
     assert!(part.cum_qty > 0 && !part.done, "{part:?}");
@@ -1045,7 +1045,7 @@ fn the_venue_takes_an_id_once_also_after_a_restart() {
     assert_eq!((v.truth("a-1").cum_qty, v.truth("a-1").done), (190, true));
     drop(v);
     let mut v = open();
-    assert!(v.submit(body.as_bytes(), ticks[30].ts_ms).is_err());
+    assert!(v.submit(body.as_bytes(), ticks[30].ts_ms, "PLAN").is_err());
     assert_eq!(v.truth("never-sent").cum_qty, 0);
 }
 
@@ -1106,4 +1106,115 @@ fn the_root_approve_command_and_the_engine_use_the_same_place() {
     assert!(e.active.is_some(), "{:?}", e.refused);
     assert!(files::read(&user, files::SIGNED, "run", &code, files::MAX_APPROVAL).is_err());
     assert!(e.approve_command().is_none());
+}
+
+/// "No trade" is the whole answer: no plan is left that could be approved.
+#[test]
+fn no_trade_takes_the_waiting_plan_back() {
+    let (dir, person) = (tempfile::tempdir().unwrap(), Person::new());
+    let dir = &dir.path().join("t");
+    let s = scenario(ScenarioKind::CalmTrend, 7, DAY, 4_800);
+    let (open, close) = (s.session.open_ms(), s.session.close_ms());
+    let mut e = start(dir, &person, &s);
+    play(&mut e, &s.ticks, 0, open + 10 * MIN);
+    let p = plan(&mut e, 1);
+    let code = p["code"].as_str().unwrap().to_string();
+    // Signed, but not seen by the engine before the agent changes its mind.
+    let path = e.approval_path().unwrap();
+    let file = serde_json::to_vec(&person.sign(&pending_file(&e))).unwrap();
+    std::fs::write(&path, file).unwrap();
+
+    let r = ask(&mut e, propose_args(&[]));
+    assert_eq!(
+        (&r["decision"], &r["withdrawnPlan"]),
+        (&json!("no_trade"), &json!(code))
+    );
+    e.poll_approval();
+    assert!(e.active.is_none() && e.pending.is_none());
+    assert_eq!(std::fs::read_dir(dir.join("pending")).unwrap().count(), 0);
+    assert!(e
+        .notes
+        .iter()
+        .any(|n| n.contains(&code) && n.contains("wapas")));
+    drop(e);
+    // It does not come back with a restart either.
+    let mut e = start(dir, &person, &s);
+    e.poll_approval();
+    assert!(e.active.is_none() && e.pending.is_none());
+    play(&mut e, &s.ticks, open + 10 * MIN, close);
+    assert_eq!(orders(&e, true), 0);
+}
+
+/// Falling days: the shares go at the stop, and the report says so.
+#[test]
+fn falling_prices_sell_at_the_stop_and_the_report_says_why_and_when() {
+    for (kind, seed) in [
+        (ScenarioKind::SlowBleed, 1),
+        (ScenarioKind::SlowBleed, 2),
+        (ScenarioKind::GapDown, 1),
+        (ScenarioKind::FlashCrash, 1),
+    ] {
+        let (_dir, e) = bad_day(kind, seed);
+        let r = e.report();
+        let list = r["fills"].as_array().unwrap();
+        let side = |w: &str| list.iter().filter(|f| f["side"] == w).collect::<Vec<_>>();
+        let (buys, sells) = (side("BUY"), side("SELL"));
+        assert!(!buys.is_empty() && !sells.is_empty(), "{kind:?}: {list:?}");
+        for f in &sells {
+            assert_eq!(f["why"], "STOP", "{kind:?}: {f}");
+            let own = |b: &&&Value| b["symbol"] == f["symbol"];
+            let buy = buys.iter().find(own).unwrap();
+            assert!(f["atMs"].as_u64() > buy["atMs"].as_u64(), "{f}");
+            assert!(f["pricePaise"].as_u64() < buy["pricePaise"].as_u64(), "{f}");
+            assert!(f["at"].as_str().unwrap().ends_with("IST"), "{f}");
+        }
+        assert!(e.held().is_empty(), "{kind:?}");
+        assert!(e.floor.price_floor_held());
+        books_agree(&e);
+    }
+}
+
+/// Every other way out has its own word too, also after a restart.
+#[test]
+fn target_closing_time_and_kill_are_named_in_the_report() {
+    let why = |e: &Engine| -> Vec<String> {
+        let r = e.report();
+        let list = r["fills"].as_array().unwrap().clone();
+        let sells = list.iter().filter(|f| f["side"] == "SELL");
+        sells.map(|f| f["why"].as_str().unwrap().into()).collect()
+    };
+    let (dir, person) = (tempfile::tempdir().unwrap(), Person::new());
+    let s = scenario(ScenarioKind::DeadFlat, 2, DAY, 2_000);
+    let mut flat = s.ticks.clone();
+    flat.iter_mut().for_each(|t| t.volume = 5_000);
+    let open = s.session.open_ms();
+    for (name, want) in [("kill", "KILL"), ("time", "DAY_END"), ("up", "TARGET")] {
+        let at = dir.path().join(name);
+        let mut e = start(&at, &person, &s);
+        play(&mut e, &flat, 0, open + 5 * MIN);
+        plan(&mut e, 1);
+        person.approve(&mut e);
+        play(&mut e, &flat, open + 5 * MIN, open + 6 * MIN);
+        assert_eq!(e.held().len(), 1);
+        drop(e);
+        let mut e = start(&at, &person, &s);
+        let mut ticks = flat.clone();
+        match name {
+            "kill" => {
+                ask(&mut e, json!({"op": "trade_kill"}));
+            }
+            "up" => ticks
+                .iter_mut()
+                .for_each(|t| t.price_paise = t.price_paise * 104 / 100),
+            _ => {}
+        }
+        play(&mut e, &ticks, open + 6 * MIN, s.session.close_ms());
+        let got = why(&e);
+        assert!(
+            !got.is_empty() && got.iter().all(|w| w == want),
+            "{name}: {got:?}"
+        );
+        drop(e);
+        assert_eq!(why(&start(&at, &person, &s)), got);
+    }
 }
