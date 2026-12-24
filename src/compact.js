@@ -127,7 +127,11 @@ function compactResult(op, result) {
       return { exited: Boolean(result.exited) };
 
     case 'reset':
-      return { reset: Boolean(result.reset) };
+      return {
+        reset: Boolean(result.reset),
+        clearedOrigins: Number(result.clearedOrigins) || 0,
+        cookiesCleared: Boolean(result.cookiesCleared),
+      };
 
     case 'navigate': {
       const out = {

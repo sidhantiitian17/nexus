@@ -12,6 +12,15 @@ fn ms(t: Instant) -> f64 {
 }
 
 impl Chrome {
+    /// The driven context's cookie jar, read back: Ok only when it is empty.
+    pub(crate) fn cookie_jar_is_empty(&mut self, timeout_ms: u64) -> Result<(), String> {
+        let all = self.call("Network.getAllCookies", json!({}), timeout_ms)?;
+        match all.get("cookies").and_then(Value::as_array) {
+            Some(c) if c.is_empty() => Ok(()),
+            _ => Err("RESET_COOKIES_REMAIN".to_string()),
+        }
+    }
+
     /// Replace the driven page with a blank target in a brand-new
     /// BrowserContext and tear down every earlier lease: all created
     /// contexts are disposed (their whole storage partition goes) and

@@ -7,6 +7,7 @@ use super::files::{self, User};
 use super::host::{self, Invoker};
 use super::keys::KeyStore;
 use super::payment_request::{self, PaymentRequest};
+use super::standing::{self, StandingRequest};
 use super::{exact_code, plan_json, short_code, text, RunApprovalFile, SigningKey};
 use crate::bundle::misleading;
 use crate::strategy::ApprovalRequest;
@@ -17,7 +18,7 @@ use std::io::{self, BufRead, Read as _, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: sudo -k nexus approve init|run <file>|consent <code>|strategy <code>|bundle <code>|payment <code>\n       sudo -k nexus trade approve <code>";
+const USAGE: &str = "usage: sudo -k nexus approve init|run <file>|consent <code>|strategy <code>|bundle <code>|payment <code>|yes <code>\n       sudo -k nexus trade approve <code>";
 /// More than this no one reads, and the important lines scroll away.
 const MAX_LINES: usize = 300;
 const MAX_TEXT: usize = 32 << 10;
@@ -117,6 +118,7 @@ pub(super) enum Kind<'a> {
     Strategy,
     Bundle,
     Payment,
+    Standing,
 }
 
 /// Reads one request, asks, signs and hands the approval over. The checks of
@@ -216,6 +218,17 @@ pub(super) fn approve_one(
             let signed = r.sign(key, now_ms() / 1000, &nonce()?);
             hand_over(user, payment_request::KIND, &code, &signed)
         }
+        Kind::Standing => {
+            let r = StandingRequest::decode(&pending(standing::KIND)?, now_ms() / 1000)?;
+            let code = same_code(typed, &r.digest()?)?;
+            let ask = Ask {
+                limits: r.human_text(),
+                claim: String::new(),
+                code: code.clone(),
+            };
+            confirm(&ask, &who.warnings, input, out)?;
+            hand_over(user, standing::KIND, &code, &r.sign(key, now_ms() / 1000)?)
+        }
     }
 }
 
@@ -300,6 +313,7 @@ pub fn run_approve_mode(args: &[String]) -> ExitCode {
         ["strategy", code] => with_person(&Kind::Strategy, code),
         ["bundle", code] => with_person(&Kind::Bundle, code),
         ["payment", code] => with_person(&Kind::Payment, code),
+        ["yes", code] => with_person(&Kind::Standing, code),
         _ => usage(),
     }
 }

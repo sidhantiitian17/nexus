@@ -271,15 +271,18 @@ cross-origin frames remain unreadable and are not included in extraction output.
 ### 3. Deterministic Parameterized Replay
 
 ```bash
-./bin/nexus replay ./examples/search-replay.jsonl --params-file ./examples/params.json
+./bin/nexus replay ./examples/search-replay.jsonl --allow-unsigned --params-file ./examples/params.json
 ```
+
+Replay needs a signed spec by default ([docs/API-SPEC.md](docs/API-SPEC.md)).
+`--allow-unsigned` is the exception for a file you wrote on this machine.
 
 ### 4. Opt-in Compact Output (`--compact`)
 
 Pass `--compact` in `--jsonl` or `replay` mode to emit compact JSON output:
 
 ```bash
-./bin/nexus replay ./examples/search-replay.jsonl --params-file ./examples/params.json --compact
+./bin/nexus replay ./examples/search-replay.jsonl --allow-unsigned --params-file ./examples/params.json --compact
 ```
 
 Or with JSONL streaming:

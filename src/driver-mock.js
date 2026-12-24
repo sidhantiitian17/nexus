@@ -672,7 +672,9 @@ export class MockBrowserDriver {
     this.epoch += 1;
     this.url = 'about:blank';
     this.elements.clear();
-    return { data: { reset: true, epoch: this.epoch }, dispatchMs: 0, confirmMs: 0 };
+    return { data: { reset: true, epoch: this.epoch, browserRunning: false,
+      clearedOrigins: 0, cookiesCleared: false, cacheCleared: false },
+      dispatchMs: 0, confirmMs: 0 };
   }
 
   async close() {

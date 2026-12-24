@@ -64,7 +64,9 @@ fn paint(enabled: bool, code: &str, text: &str) -> String {
 
 // ---------------------------------------------------------------- help
 
-pub const TOPICS: [&str; 6] = ["root", "parallel", "bundle", "install", "errors", "status"];
+pub const TOPICS: [&str; 7] = [
+    "root", "ops", "parallel", "bundle", "install", "errors", "status",
+];
 
 /// `nexus --help` today is one ~90-line wall (main.rs HELP_TEXT) with no
 /// parallel/install/uninstall. Root help = task groups + where to go deep;
@@ -72,6 +74,7 @@ pub const TOPICS: [&str; 6] = ["root", "parallel", "bundle", "install", "errors"
 pub fn render_help(topic: &str) -> Result<String, String> {
     match topic {
         "root" => Ok(ROOT_HELP.to_string()),
+        "ops" => Ok(OPS_HELP.to_string()),
         "parallel" => Ok(PARALLEL_HELP.to_string()),
         "bundle" => Ok(BUNDLE_HELP.to_string()),
         "install" => Ok(INSTALL_HELP.to_string()),
@@ -105,9 +108,35 @@ Install:
   nexus --version      Version jaancho (install ke baad ka smoke test)
   help install         Ek-command install / uninstall ka tareeka
 
-Gehrai ke liye:  nexus help <parallel|bundle|install|errors|status>
+Gehrai ke liye:  nexus help <ops|parallel|bundle|install|errors|status>
                  nexus <command> --help   (help kabhi execute nahi karta)
 Exit codes: 0 ok - 1 fail/refuse - 2 galat istemal - 130 roka gaya
+";
+
+const OPS_HELP: &str = "\
+nexus ops - blind agent contract: page dekho, ref se kaam karo
+
+  JSONL mein pehle {\"op\":\"help\"} bhejo: yahi contract machine
+  roop mein milega, browser khule bina.
+
+  navigate {url}        Page kholo
+  discover              Elements ki list: har ek ka ref (e1, e2...),
+                        label, tag, type, disabled, sensitive flag.
+                        Id ho ya na ho, ref hi pehchan hai.
+  click {target:ref}    Button/link dabao (bina-id wizard button bhi)
+  fill {target:ref, value}       Aam field bharo
+  fill {target:ref, secretRef}   sensitive:true field (password/code)
+                        sirf aise bharega; plain value refuse hoga.
+                        Secret pehle insaan rakhta hai:
+                        nexus secret put --id <id> --host <host>
+  extract {target:ref}  Text padho    observe  Sirf badlaav dekho
+  wait / assert / press / reset / ping / exit
+
+  Niyam: har click/step ke baad rediscover karo - purane ref naye
+  page/step par stale ho sakte hain, galat element par kaam kabhi
+  nahi hoga (fail-closed). Wizard = discover, Next ka ref click,
+  rediscover, dohrao. Login = username value se, password
+  secretRef se, phir submit ka ref click.
 ";
 
 const PARALLEL_HELP: &str = "\
@@ -532,6 +561,18 @@ mod tests {
         ] {
             assert!(h.contains(needle), "missing {needle}");
         }
+    }
+
+    #[test]
+    fn ops_help_teaches_blind_contract() {
+        // BLIND-WIZARD-LOGIN-01: blind agent ko discover->ref,
+        // secretRef login aur har step par rediscover product se
+        // hi milna chahiye (sealed blind login/wizard 0/5+0/5).
+        let h = render_help("ops").unwrap();
+        for needle in ["discover", "ref", "secretRef", "rediscover", "sensitive"] {
+            assert!(h.contains(needle), "ops help missing {needle}");
+        }
+        assert!(render_help("root").unwrap().contains("ops"));
     }
 
     #[test]

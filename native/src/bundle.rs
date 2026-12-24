@@ -1406,18 +1406,90 @@ fn legal_transition(prev: &Bundle, next: &Bundle) -> bool {
         })
 }
 
+/// BUNDLE-IO-01 (blind rerun 2026-12-24): a full /tmp made worker
+/// bundle provisioning fail as `BUNDLE_CORRUPT`, hiding ENOSPC and
+/// sending the operator to repair a healthy bundle. I/O failures
+/// on the bundle store now surface their `io::ErrorKind` as a
+/// distinct finite code; genuine content corruption (unparseable
+/// or non-UTF8 snapshot, tampered history, symlinked store) stays
+/// `BUNDLE_CORRUPT`. Codes are static literals only — no path,
+/// errno string or value can leak through them. Fail-closed is
+/// unchanged: every code here still refuses the operation.
+pub const BUNDLE_IO_CODES: &[&str] = &[
+    "BUNDLE_IO_STORAGE_FULL",
+    "BUNDLE_IO_QUOTA_EXCEEDED",
+    "BUNDLE_IO_PERMISSION_DENIED",
+    "BUNDLE_IO_READ_ONLY_FILESYSTEM",
+    "BUNDLE_IO_NOT_FOUND",
+    "BUNDLE_IO_ALREADY_EXISTS",
+    "BUNDLE_IO_NOT_A_DIRECTORY",
+    "BUNDLE_IO_IS_A_DIRECTORY",
+    "BUNDLE_IO_TOO_MANY_OPEN_FILES",
+    "BUNDLE_IO_FILE_TOO_LARGE",
+    "BUNDLE_IO_INVALID_FILENAME",
+    "BUNDLE_IO_FILESYSTEM_LOOP",
+    "BUNDLE_IO_INPUT_OUTPUT_ERROR",
+    "BUNDLE_IO_INTERRUPTED",
+    "BUNDLE_IO_OTHER",
+];
+
+pub fn bundle_io_error_code(e: &std::io::Error) -> &'static str {
+    use std::io::ErrorKind::*;
+    // These kinds exist at runtime but their ErrorKind variants
+    // are still unstable to name; match the errno instead.
+    match e.raw_os_error() {
+        Some(libc::EMFILE) | Some(libc::ENFILE) => return "BUNDLE_IO_TOO_MANY_OPEN_FILES",
+        Some(libc::ELOOP) => return "BUNDLE_IO_FILESYSTEM_LOOP",
+        Some(libc::EIO) => return "BUNDLE_IO_INPUT_OUTPUT_ERROR",
+        _ => {}
+    }
+    match e.kind() {
+        StorageFull => "BUNDLE_IO_STORAGE_FULL",
+        QuotaExceeded => "BUNDLE_IO_QUOTA_EXCEEDED",
+        PermissionDenied => "BUNDLE_IO_PERMISSION_DENIED",
+        ReadOnlyFilesystem => "BUNDLE_IO_READ_ONLY_FILESYSTEM",
+        NotFound => "BUNDLE_IO_NOT_FOUND",
+        AlreadyExists => "BUNDLE_IO_ALREADY_EXISTS",
+        NotADirectory => "BUNDLE_IO_NOT_A_DIRECTORY",
+        IsADirectory => "BUNDLE_IO_IS_A_DIRECTORY",
+        FileTooLarge => "BUNDLE_IO_FILE_TOO_LARGE",
+        InvalidFilename => "BUNDLE_IO_INVALID_FILENAME",
+        Interrupted => "BUNDLE_IO_INTERRUPTED",
+        // Non-UTF8 store content is corruption, not an I/O kind.
+        InvalidData => "BUNDLE_CORRUPT",
+        _ => "BUNDLE_IO_OTHER",
+    }
+}
+
+/// Map a bundle-store error string back to a static code for
+/// call sites whose error code must be `&'static str` (parallel
+/// `PErr`, bridge validation). Unknown strings fail closed as
+/// `BUNDLE_CORRUPT` rather than being echoed.
+pub fn static_bundle_error_code(code: &str) -> &'static str {
+    if let Some(found) = BUNDLE_IO_CODES.iter().find(|c| **c == code) {
+        return found;
+    }
+    "BUNDLE_CORRUPT"
+}
+
 /// Load latest snapshot per bundle id. Corrupt line fails closed.
 pub fn load_bundles(path: &Path) -> Result<Vec<Bundle>, String> {
     match std::fs::symlink_metadata(path) {
         Ok(md) => {
-            if md.file_type().is_symlink() || !md.is_file() {
+            if md.file_type().is_symlink() {
+                return Err("BUNDLE_CORRUPT".to_string());
+            }
+            if md.is_dir() {
+                return Err("BUNDLE_IO_IS_A_DIRECTORY".to_string());
+            }
+            if !md.is_file() {
                 return Err("BUNDLE_CORRUPT".to_string());
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(_) => return Err("BUNDLE_CORRUPT".to_string()),
+        Err(e) => return Err(bundle_io_error_code(&e).to_string()),
     }
-    let raw = std::fs::read_to_string(path).map_err(|_| "BUNDLE_CORRUPT".to_string())?;
+    let raw = std::fs::read_to_string(path).map_err(|e| bundle_io_error_code(&e).to_string())?;
     let mut out: Vec<Bundle> = Vec::new();
     for line in raw.lines() {
         if line.trim().is_empty() {
@@ -1527,16 +1599,14 @@ fn ensure_parent_private(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             match std::fs::symlink_metadata(parent) {
-                Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
-                    return Err("BUNDLE_CORRUPT".to_string())
-                }
+                Ok(md) if md.file_type().is_symlink() => return Err("BUNDLE_CORRUPT".to_string()),
+                Ok(md) if !md.is_dir() => return Err("BUNDLE_IO_NOT_A_DIRECTORY".to_string()),
                 Ok(_) => {}
-                Err(_) => {
-                    std::fs::create_dir_all(parent).map_err(|_| "BUNDLE_CORRUPT".to_string())?
-                }
+                Err(_) => std::fs::create_dir_all(parent)
+                    .map_err(|e| bundle_io_error_code(&e).to_string())?,
             }
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                .map_err(|_| "BUNDLE_CORRUPT".to_string())?;
+                .map_err(|e| bundle_io_error_code(&e).to_string())?;
         }
     }
     Ok(())
@@ -1554,16 +1624,17 @@ pub fn append_bundle(path: &Path, bundle: &Bundle) -> Result<(), String> {
         .create(true)
         .append(true)
         .open(path)
-        .map_err(|_| "BUNDLE_CORRUPT".to_string())?;
+        .map_err(|e| bundle_io_error_code(&e).to_string())?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|_| "BUNDLE_CORRUPT".to_string())?;
+        .map_err(|e| bundle_io_error_code(&e).to_string())?;
     let line = serde_json::to_string(bundle).map_err(|_| "BUNDLE_CORRUPT".to_string())?;
     // Single write of line+newline: writeln! split them, and a
     // kill between the writes tore the snapshot (same class as
     // the A12 ledger brick).
     file.write_all(format!("{line}\n").as_bytes())
-        .map_err(|_| "BUNDLE_CORRUPT".to_string())?;
-    file.sync_all().map_err(|_| "BUNDLE_CORRUPT".to_string())?;
+        .map_err(|e| bundle_io_error_code(&e).to_string())?;
+    file.sync_all()
+        .map_err(|e| bundle_io_error_code(&e).to_string())?;
     Ok(())
 }
 
@@ -1582,12 +1653,12 @@ pub fn with_locked_bundles<T>(
         .write(true)
         .truncate(false)
         .open(&lock_path)
-        .map_err(|_| "BUNDLE_CORRUPT".to_string())?;
+        .map_err(|e| bundle_io_error_code(&e).to_string())?;
     std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|_| "BUNDLE_CORRUPT".to_string())?;
+        .map_err(|e| bundle_io_error_code(&e).to_string())?;
     // SAFETY: fd valid for lock_file lifetime; flock releases on close.
     if unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err("BUNDLE_CORRUPT".to_string());
+        return Err(bundle_io_error_code(&std::io::Error::last_os_error()).to_string());
     }
     let result = (|| {
         let mut bundles = load_bundles(path)?;
@@ -2513,6 +2584,120 @@ mod tests {
         );
         assert!(text.contains("maxObserves: 2"), "{text}");
         assert!(text.contains("maxBytes: 100"), "{text}");
+    }
+
+    // BUNDLE-IO-01 (blind rerun 2026-12-24): a full /tmp made
+    // worker bundle provisioning fail as BUNDLE_CORRUPT, hiding
+    // ENOSPC. I/O failures must surface their kind distinctly;
+    // genuine content corruption stays BUNDLE_CORRUPT.
+    #[test]
+    fn append_bundle_parent_is_file_surfaces_io_kind_not_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").unwrap();
+        let path = blocker.join("bundles.jsonl");
+        let b = Bundle::declare(manifest(), 1_000_000).unwrap();
+        assert_eq!(
+            append_bundle(&path, &b).unwrap_err(),
+            "BUNDLE_IO_NOT_A_DIRECTORY".to_string()
+        );
+    }
+
+    #[test]
+    fn load_bundles_directory_path_surfaces_io_kind_not_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_bundles(dir.path()).unwrap_err(),
+            "BUNDLE_IO_IS_A_DIRECTORY".to_string()
+        );
+    }
+
+    #[test]
+    fn genuine_corruption_stays_bundle_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unparseable content.
+        let path = dir.path().join("bundles.jsonl");
+        std::fs::write(&path, "{not valid json\n").unwrap();
+        assert_eq!(
+            load_bundles(&path).unwrap_err(),
+            "BUNDLE_CORRUPT".to_string()
+        );
+        // Non-UTF8 content is corruption, not an I/O kind.
+        std::fs::write(&path, [0xff, 0xfe, b'\n']).unwrap();
+        assert_eq!(
+            load_bundles(&path).unwrap_err(),
+            "BUNDLE_CORRUPT".to_string()
+        );
+        // Symlinked store: tamper shape, stays corrupt on append.
+        let target = dir.path().join("target.jsonl");
+        std::fs::write(&target, b"").unwrap();
+        let link = dir.path().join("link.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let b = Bundle::declare(manifest(), 1_000_000).unwrap();
+        assert_eq!(
+            append_bundle(&link, &b).unwrap_err(),
+            "BUNDLE_CORRUPT".to_string()
+        );
+        assert_eq!(
+            load_bundles(&link).unwrap_err(),
+            "BUNDLE_CORRUPT".to_string()
+        );
+    }
+
+    #[test]
+    fn bundle_io_error_code_surfaces_kind() {
+        // Real errnos, incl. the ENOSPC that started this.
+        for (errno, code) in [
+            (libc::ENOSPC, "BUNDLE_IO_STORAGE_FULL"),
+            (libc::EDQUOT, "BUNDLE_IO_QUOTA_EXCEEDED"),
+            (libc::EACCES, "BUNDLE_IO_PERMISSION_DENIED"),
+            (libc::EPERM, "BUNDLE_IO_PERMISSION_DENIED"),
+            (libc::EROFS, "BUNDLE_IO_READ_ONLY_FILESYSTEM"),
+            (libc::ENOENT, "BUNDLE_IO_NOT_FOUND"),
+            (libc::EEXIST, "BUNDLE_IO_ALREADY_EXISTS"),
+            (libc::ENOTDIR, "BUNDLE_IO_NOT_A_DIRECTORY"),
+            (libc::EISDIR, "BUNDLE_IO_IS_A_DIRECTORY"),
+            (libc::EMFILE, "BUNDLE_IO_TOO_MANY_OPEN_FILES"),
+            (libc::ENFILE, "BUNDLE_IO_TOO_MANY_OPEN_FILES"),
+            (libc::EFBIG, "BUNDLE_IO_FILE_TOO_LARGE"),
+            (libc::ENAMETOOLONG, "BUNDLE_IO_INVALID_FILENAME"),
+            (libc::ELOOP, "BUNDLE_IO_FILESYSTEM_LOOP"),
+            (libc::EIO, "BUNDLE_IO_INPUT_OUTPUT_ERROR"),
+            (libc::EINTR, "BUNDLE_IO_INTERRUPTED"),
+        ] {
+            let e = std::io::Error::from_raw_os_error(errno);
+            assert_eq!(bundle_io_error_code(&e), code, "errno {errno}");
+            assert!(BUNDLE_IO_CODES.contains(&code), "{code} unlisted");
+        }
+        // Synthetic kind-only errors map the same way.
+        assert_eq!(
+            bundle_io_error_code(&std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            "BUNDLE_IO_STORAGE_FULL"
+        );
+        // InvalidData is corrupt content; unknown kinds stay finite.
+        assert_eq!(
+            bundle_io_error_code(&std::io::Error::from(std::io::ErrorKind::InvalidData)),
+            "BUNDLE_CORRUPT"
+        );
+        assert_eq!(
+            bundle_io_error_code(&std::io::Error::from_raw_os_error(9999)),
+            "BUNDLE_IO_OTHER"
+        );
+        // Static mapping: known codes pass, anything else fails
+        // closed as corrupt and is never echoed.
+        for code in BUNDLE_IO_CODES {
+            assert_eq!(static_bundle_error_code(code), *code);
+            assert!(!code.contains('/'), "{code} must be path-free");
+            // Every emitted code has an errcontract entry.
+            let s = crate::errcontract::error_contract_for(code)
+                .unwrap_or_else(|| panic!("{code} unmapped in errcontract"));
+            assert!(!s.retryable, "{code} must not be blind-retryable");
+        }
+        assert_eq!(static_bundle_error_code("BUNDLE_CORRUPT"), "BUNDLE_CORRUPT");
+        assert_eq!(
+            static_bundle_error_code("/tmp/secret/path"),
+            "BUNDLE_CORRUPT"
+        );
     }
 }
 

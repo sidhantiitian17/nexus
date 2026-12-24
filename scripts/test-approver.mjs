@@ -5,7 +5,7 @@
 // and `init` needs root to put it there.
 //
 //   init <key file> <user>   as root: new key pair, private half for <user>
-//   sign <kind> <code>       as that user: signs the waiting bundle or payment
+//   sign <kind> <code>       as that user: signs the waiting bundle, payment or yes
 //
 // Never run `init` on a real machine: whoever can read the key file can then
 // approve everything. It refuses where an approver already exists.
@@ -45,7 +45,7 @@ function init(file, user) {
   execFileSync('chown', [user, file]);
 }
 
-// The bytes of human_approval/{bundle,payment}_request.rs, written a second time on
+// The bytes of human_approval/{bundle_request,payment_request,standing}.rs, written a second time on
 // purpose: a silent change of the format breaks the tests that use this.
 const u64 = (n) => {
   const b = Buffer.alloc(8);
@@ -60,7 +60,7 @@ const num = (n) => Buffer.concat([Buffer.from('u'), u64(n)]);
 const sha256 = (s) => crypto.createHash('sha256').update(s).digest();
 
 function sign(kind, code) {
-  if (!['bundle', 'payment'].includes(kind) || !/^[0-9a-f]{8}$/.test(code)) fail('bad code');
+  if (!['bundle', 'payment', 'yes'].includes(kind) || !/^[0-9a-f]{8}$/.test(code)) fail('bad code');
   const key = crypto.createPrivateKey(fs.readFileSync(process.env.NEXUS_TEST_APPROVER_KEY));
   const base = path.join(os.userInfo().homedir, '.nexus/approvals');
   const name = `${kind}-${code}.json`;
@@ -77,6 +77,14 @@ function sign(kind, code) {
       num(at),
     );
     answer = { approvedUnix: at, human: { store: asked.store, keyId: id, signature } };
+  } else if (kind === 'yes') {
+    const signature = put(
+      bytes('nexus.standing.approval.v1'),
+      bytes(asked.home),
+      bytes(sha256(JSON.stringify(asked.what))),
+      num(at),
+    );
+    answer = { approvedUnix: at, keyId: id, signature };
   } else {
     const { what, action, revision, bundle, ttlSecs } = asked.what;
     if (what !== 'pay') fail('only payments');

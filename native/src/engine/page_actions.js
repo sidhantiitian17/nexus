@@ -29,6 +29,13 @@ function(act, arg) {
     if (el.nodeType !== 1 || !el.isConnected) return 'detached';
     if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') return 'disabled';
     for (let n = el; n; n = up(n)) if (n.matches('[inert]')) return 'disabled';
+    // An open modal dialog makes the rest of its document inert, with no attribute.
+    const modals = Array.from(el.ownerDocument.querySelectorAll('dialog:modal'));
+    if (modals.length) {
+      let n = el;
+      while (n && !modals.some(function(m) { return m.contains(n); })) n = n.getRootNode().host || null;
+      if (!n) return 'disabled';
+    }
     if (!el.getClientRects().length ||
         el.ownerDocument.defaultView.getComputedStyle(el).visibility !== 'visible') return 'hidden';
     return null;

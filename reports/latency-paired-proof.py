@@ -24,8 +24,8 @@ from pathlib import Path
 
 BIN_SRC = Path(os.environ.get(
     "NEXUS_BIN",
-    os.path.expanduser(
-        "~/workspace/project-incoming/reports/cargo-target-native/release/nexus")))
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")))
 BIN_SHA = hashlib.sha256(BIN_SRC.read_bytes()).hexdigest()
 ROOT = Path("/tmp/latency-paired-proof")
 shutil.rmtree(ROOT, ignore_errors=True)

@@ -1,5 +1,7 @@
+mod adblock;
 mod apispec;
 mod artifact;
+mod avatar;
 mod bridge;
 mod browse;
 mod bundle;
@@ -33,6 +35,7 @@ mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch
 mod mandate;
 mod mcp;
+mod module;
 mod moli;
 mod ocr;
 #[allow(dead_code)] // OUTBOX-01 transactional outbox, not yet wired into dispatch
@@ -55,6 +58,9 @@ mod secret;
 mod stacks;
 mod stateauth;
 mod strategy;
+#[allow(dead_code)]
+// TATKAL-01 protocol library; CLI wires plan/simulate/status, executor wiring pending
+mod tatkal;
 mod template;
 mod tender;
 #[allow(dead_code)]
@@ -67,6 +73,7 @@ mod trade_goal;
 mod trade_run;
 mod trade_setup;
 mod tradecore;
+mod trust;
 mod upstox_live;
 mod worker;
 mod workflow;
@@ -113,6 +120,11 @@ enum Mode {
     Defence,
     Decision,
     Approve,
+    Module,
+    Library,
+    Trust,
+    Tatkal,
+    Avatar,
     Help,
     Version,
 }
@@ -124,7 +136,12 @@ struct CliOpts {
     replay_file: Option<String>,
     replay_idempotency_key: Option<String>,
     replay_dry_run: bool,
+    replay_spec: Option<String>,
+    replay_spec_pubkey: Option<String>,
+    replay_allow_unsigned: bool,
+    replay_spec_revocations: Option<String>,
     params: Map<String, Value>,
+    params_seen: bool,
     worker_grant: Option<String>,
     fixture_api: bool,
     mcp: bool,
@@ -156,6 +173,12 @@ struct CliOpts {
     defence_args: Vec<String>,
     decision_args: Vec<String>,
     approve_args: Vec<String>,
+    module_args: Vec<String>,
+    library_args: Vec<String>,
+    trust_args: Vec<String>,
+    tatkal_args: Vec<String>,
+    avatar_args: Vec<String>,
+    avatar_hud: bool,
     bundle_id: Option<String>,
     bundle_origin: Option<String>,
     help_topic: Option<String>,
@@ -332,8 +355,9 @@ Nexus Native Browser Runtime CLI
 Usage:
   nexus [options]                     Interactive REPL (TTY) or JSONL stream (piped stdin)
   nexus --jsonl [options]             Strict JSONL request/response streaming on stdin/stdout
+  nexus --jsonl --avatar-hud          Wahi stream + stderr par avatar HUD, side mein har op ki asal linein
   nexus --interactive [options]       Force interactive line prompt mode
-  nexus replay <file.jsonl> [options] Deterministic parameterized batch replay (stop on failure)
+  nexus replay <file.jsonl> [options] Deterministic parameterized batch replay (stop on failure; --spec binds it to an api-spec)
   nexus --worker <grant>              Run restricted host worker over fd 3/4
   nexus --sandbox-probe               Run browser sandbox diagnostics
   nexus bridge --profile <name> --bundle <id> [--headed]  Authenticated JSONL bridge to this machine's profile
@@ -377,7 +401,9 @@ Usage:
   nexus design demo [outdir] | rules   Premium design workflow: niyam machine-readable, UI change ms mein
   nexus ide demo [outdir]        Vibe-coder demo: spec -> app -> gates -> change, numbers ke saath
   nexus bundle status --id <id>                 Budget envelope: spent/remaining/approvals
-  nexus api-spec <input.json> [--emit-replay <file.jsonl>] [--check-params <json>]  Website-to-API spec compile + replay
+  nexus api-spec <input.json> [--emit-replay <file.jsonl>] [--check-params <json>] [--sign-key <keyfile>] [--spec-ttl-secs <secs>] [--library]  Website-to-API spec compile + replay (signed with --sign-key; --spec-ttl-secs expiry stamp, hash/signature-bound; --library = library-bound, sign key lazmi, default 30-day expiry, ttl max 90 din (7776000s) cap)
+  nexus api-spec --gen-sign-key <keyfile>  Ed25519 sign key banao (0600, overwrite refuse; signerPubkey print hota hai, private kabhi nahi)
+  nexus api-spec --make-revocations <input.json> --sign-key <keyfile>  Signed spec revocation list banao (input: revokedSpecSha256/revokedSignerPubkeys/ttlSecs, max 90 din)
   nexus docgen demo [outdir] | gen <docx|xlsx|pptx> <input.json> <output> | bench  Local document generation (network nahi)
   nexus secret put --id <id> --host <host>      Secret-blind vault: value stdin se (kabhi argv nahi), host-bound
   nexus secret list                             Sirf metadata (id/host/field), value kabhi nahi
@@ -387,6 +413,26 @@ Usage:
   nexus decision export --out <file> | train-local | predict --prev-op <op> --prev-ok <true|false>
   nexus decision gate --candidate <metrics.json> | rollback | train-plan   Gate parkhe tabhi naya model; Kaggle batch plan private, delete-after-run
   nexus decision identity init|show|join-request|approve --request <hex>|install-cert --cert <hex>   Login key: ek user, multiple device, shared secret kabhi nahi
+  nexus avatar show [--state idle|listening|thinking|speaking|happy|error] [--color red|blue|green|yellow] [--eyes film|wrath|arena] [--mood calm|alert|angry|smirk] [--aggression on|off] [--hacker] [--hud] [--hud-line <asal work line>] [--json]   Laal-hood ASCII character, rang user badal sakta hai (NEXUS_AVATAR_COLOR bhi)
+  nexus avatar speak --text <text> [--fps N] [--duration-ms N]   Text se lip-sync frames (JSON)
+  nexus avatar wav --file <voice.wav> [--fps N]   Awaaz ke amplitude se lip-sync frames (JSON)
+  nexus avatar play --text <text> [--fps N] [--color <rang>] [--no-hacker]   Terminal mein hacker-feel animation, munh shabd-sync, CPU na ke barabar
+  nexus avatar idle [--duration-ms N] [--fps N] [--json]   Chup baithe saans/sway motion, hoodie/chehra jeevant, CPU na ke barabar
+  nexus module validate|preview <file> | install <file> | list | inspect <id>   Declarative module packet jaanch/preview/install (code execute nahi hota)
+  nexus module verify <id>|--file <file> | enable|disable|remove <id> | kill-switch   Fake-data verify; kill-switch sab module band
+  nexus module export <id> --out <file> --consent --preview-hash <hash>   Contribution export sirf consent + preview-hash match par
+  nexus module example-ticket --out <file>   India timed-ticket example packet (live booking nahi)
+  nexus module consent grant --accept-free-library | revoke | status   Free workflow library consent pehle, kabhi bhi wapas
+  nexus module record-success <id> --outcome success|failure|unknown|stopped_for_user   Sirf verified success receipt
+  nexus module auto-contribute <id>   Consent + success + privacy gate par free workflow local library mein
+  nexus library list|search <term>|install <id>|proof <id>   Local module library: khojo, install, privacy proof
+  nexus trust check <url> [--brand <brand>] [--action browse|login|payment|otp|card|submit]   Phishing/fraud jaanch; unknown = not_verified
+  nexus trust compare --file <offers.json>   Price comparison; sasta not_verified recommended nahi hoga
+  nexus trust registry list|add <origin> --confirm|remove <origin>   Apna trusted origin, explicit confirm par
+  nexus trust override grant <origin> --action <action> --expires-at <unix> --confirm|list|revoke <origin> --action <action>
+  nexus tatkal plan --file <plan.json> [--approve --confirm]   Predeclared Tatkal plan jaanch/approve (live booking nahi, berth guarantee nahi)
+  nexus tatkal simulate [--users N] [--berths N] [--seed N]   10AM contention simulation: Nexus policy vs naive retry-all
+  nexus tatkal status --plan-id <id>   Stored plan state; crash ke baad unknown = pehle reconcile
   nexus decision sync status|enable --target kaggle|drive|disable|bundle --out <file>|merge --out <file> --bundle <file>...|upload --bundle <file>   Relevant logs hi, signed bundle, upload sirf marzi+connect par
 
 Options:
@@ -412,6 +458,24 @@ Options:
   --idempotency-key <key>  Replay-level idempotency key (replay mode only;
                            effect steps derive per-step keys from it)
   --dry-run                Replay preflight only, execute 0 steps (replay mode)
+  --spec <spec.json>       Replay only: verify replay steps and whole spec
+                           (replaySha256 + specSha256) before executing; fail-closed
+  --spec-pubkey <64hex>    Replay only, requires --spec: pin the Ed25519 signer
+                           (signed spec + matching pin hi chalega; fail-closed)
+  --allow-unsigned         Replay only, explicit local-dev opt-out: bina
+                           signature/pin/expiry chalega, result mein
+                           unsignedDev:true; library-bound spec par refuse.
+                           Default (bina flag) replay fail-closed hai:
+                           signature + pin + expiry teeno lazmi
+  --spec-revocations <file> Replay only, requires --spec + --spec-pubkey;
+                           library-bound spec ke liye required hai:
+                           signed fresh revocation list check; library
+                           par list 7 din se purani (stale) refuse,
+                           fresh (age <= 7 din) lazmi; library spec
+                           ki remaining expiry 90 din (7776000s) cap
+                           se zyada ho toh bhi refuse; revoked
+                           spec/signer, tampered/stale/wrong-key list
+                           sab fail-closed, --allow-unsigned waive nahi karta
   --worker <grant>         Execute restricted worker with grant token
   --sandbox-probe          Probe sandbox capabilities and print diagnostics
   --listen <addr>          Bridge listen address (default 127.0.0.1:47631, loopback only)
@@ -420,7 +484,7 @@ Options:
   --trust-peer <ip>        Bridge: trust this private overlay peer (repeatable,
                            needs --allow-non-loopback; no token transfer)
   --help, -h               Show this help text
-  nexus help [topic]       Chhoti task-grouped help (parallel|bundle|install|errors|status)
+  nexus help [topic]       Chhoti task-grouped help (ops|parallel|bundle|install|errors|status)
   --version, -V            Show version
 
 Interactive commands:
@@ -507,9 +571,14 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut mode: Option<Mode> = None;
     let mut compact = false;
     let mut terse = false;
+    let mut avatar_hud = false;
     let mut replay_file: Option<String> = None;
     let mut replay_idempotency_key: Option<String> = None;
     let mut replay_dry_run = false;
+    let mut replay_spec: Option<String> = None;
+    let mut replay_spec_pubkey: Option<String> = None;
+    let mut replay_allow_unsigned = false;
+    let mut replay_spec_revocations: Option<String> = None;
     let mut params = Map::new();
     let mut config = protection::Config::default();
     let mut precision = false;
@@ -558,6 +627,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut defence_args: Vec<String> = Vec::new();
     let mut decision_args: Vec<String> = Vec::new();
     let mut approve_args: Vec<String> = Vec::new();
+    let mut module_args: Vec<String> = Vec::new();
+    let mut library_args: Vec<String> = Vec::new();
+    let mut trust_args: Vec<String> = Vec::new();
+    let mut tatkal_args: Vec<String> = Vec::new();
+    let mut avatar_args: Vec<String> = Vec::new();
     let mut bundle_id: Option<String> = None;
     let mut bundle_origin: Option<String> = None;
     let mut worker_grant: Option<String> = None;
@@ -692,6 +766,31 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "decision" if mode.is_none() => {
                 mode = Some(Mode::Decision);
                 decision_args = args[i + 1..].to_vec();
+                break;
+            }
+            "module" if mode.is_none() => {
+                mode = Some(Mode::Module);
+                module_args = args[i + 1..].to_vec();
+                break;
+            }
+            "library" if mode.is_none() => {
+                mode = Some(Mode::Library);
+                library_args = args[i + 1..].to_vec();
+                break;
+            }
+            "trust" if mode.is_none() => {
+                mode = Some(Mode::Trust);
+                trust_args = args[i + 1..].to_vec();
+                break;
+            }
+            "tatkal" if mode.is_none() => {
+                mode = Some(Mode::Tatkal);
+                tatkal_args = args[i + 1..].to_vec();
+                break;
+            }
+            "avatar" if mode.is_none() => {
+                mode = Some(Mode::Avatar);
+                avatar_args = args[i + 1..].to_vec();
                 break;
             }
             "--allow-non-loopback" => {
@@ -849,6 +948,13 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
                 }
                 terse = true;
             }
+            // AVATAR-22: asal kaam se judaa HUD (stderr).
+            "--avatar-hud" => {
+                if !seen_singletons.insert("--avatar-hud") {
+                    return Err(dup("--avatar-hud"));
+                }
+                avatar_hud = true;
+            }
             "--sandbox-probe" => set_mode(&mut mode, Mode::SandboxProbe)?,
             "--worker" => {
                 if !seen_singletons.insert("--worker") {
@@ -917,6 +1023,51 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
                     return Err(dup("--dry-run"));
                 }
                 replay_dry_run = true;
+            }
+            "--spec" => {
+                if !seen_singletons.insert("--spec") {
+                    return Err(dup("--spec"));
+                }
+                i += 1;
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with('-') {
+                    return Err((
+                        "MALFORMED_INPUT".to_string(),
+                        "Missing spec file path for --spec".to_string(),
+                    ));
+                }
+                replay_spec = Some(args[i].clone());
+            }
+            "--allow-unsigned" => {
+                if !seen_singletons.insert("--allow-unsigned") {
+                    return Err(dup("--allow-unsigned"));
+                }
+                replay_allow_unsigned = true;
+            }
+            "--spec-pubkey" => {
+                if !seen_singletons.insert("--spec-pubkey") {
+                    return Err(dup("--spec-pubkey"));
+                }
+                i += 1;
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with('-') {
+                    return Err((
+                        "MALFORMED_INPUT".to_string(),
+                        "Missing signer pubkey for --spec-pubkey".to_string(),
+                    ));
+                }
+                replay_spec_pubkey = Some(args[i].clone());
+            }
+            "--spec-revocations" => {
+                if !seen_singletons.insert("--spec-revocations") {
+                    return Err(dup("--spec-revocations"));
+                }
+                i += 1;
+                if i >= args.len() || args[i].is_empty() || args[i].starts_with('-') {
+                    return Err((
+                        "MALFORMED_INPUT".to_string(),
+                        "Missing revocation list path for --spec-revocations".to_string(),
+                    ));
+                }
+                replay_spec_revocations = Some(args[i].clone());
             }
             "replay" if replay_file.is_none() && mode.is_none() => {
                 mode = Some(Mode::Replay);
@@ -1111,6 +1262,10 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         for (present, flag) in [
             (replay_idempotency_key.is_some(), "--idempotency-key"),
             (replay_dry_run, "--dry-run"),
+            (replay_spec.is_some(), "--spec"),
+            (replay_spec_pubkey.is_some(), "--spec-pubkey"),
+            (replay_allow_unsigned, "--allow-unsigned"),
+            (replay_spec_revocations.is_some(), "--spec-revocations"),
         ] {
             if present {
                 return Err((
@@ -1119,6 +1274,20 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
                 ));
             }
         }
+    }
+    // APISPEC-07: pin bina --spec ke meaningless hai — chup-chaap
+    // ignore hua toh chalane wala samjhega signature check hua.
+    if !info_mode && replay_spec_revocations.is_some() && replay_spec.is_none() {
+        return Err((
+            "MALFORMED_INPUT".to_string(),
+            "--spec-revocations requires --spec <spec.json>".to_string(),
+        ));
+    }
+    if !info_mode && replay_spec_pubkey.is_some() && replay_spec.is_none() {
+        return Err((
+            "MALFORMED_INPUT".to_string(),
+            "--spec-pubkey requires --spec <spec.json>".to_string(),
+        ));
     }
     // CLI-STRICT-04: bridge-only flags bridge ke bahar refuse —
     // pehle --jsonl --listen/--allow-non-loopback chup-chaap
@@ -1172,7 +1341,12 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         replay_file,
         replay_idempotency_key,
         replay_dry_run,
+        replay_spec,
+        replay_spec_pubkey,
+        replay_allow_unsigned,
+        replay_spec_revocations,
         params,
+        params_seen,
         schedule_args,
         ledger_args,
         bundle_args,
@@ -1191,6 +1365,12 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         defence_args,
         decision_args,
         approve_args,
+        module_args,
+        library_args,
+        trust_args,
+        tatkal_args,
+        avatar_args,
+        avatar_hud,
         bundle_id,
         bundle_origin,
         worker_grant,
@@ -1269,6 +1449,10 @@ fn compact_error(err: &Value) -> Value {
             "nextStep",
             "runningAsRoot",
             "phase",
+            "specBound",
+            "libraryBound",
+            "unsignedDev",
+            "specExpiresAtUnix",
         ];
         let mut kept = Map::new();
         for key in PRESERVED_KEYS {
@@ -1319,6 +1503,9 @@ fn compact_discover_element(el: &Value) -> Value {
     }
     if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
         item.insert("disabled".to_string(), Value::Bool(true));
+    }
+    if obj.get("sensitive").and_then(|v| v.as_bool()) == Some(true) {
+        item.insert("sensitive".to_string(), Value::Bool(true));
     }
     Value::Object(item)
 }
@@ -1382,6 +1569,25 @@ fn compact_replay_result(result: &Value) -> Value {
             .cloned()
             .unwrap_or_else(|| json!(steps.len())),
     );
+    // APISPEC-05/06/07/08 binding + signature + expiry evidence
+    // survives compaction.
+    for key in [
+        "specBound",
+        "libraryBound",
+        "unsignedDev",
+        "replaySha256",
+        "specSha256",
+        "specSigned",
+        "signerPubkey",
+        "specExpiresAtUnix",
+        "revocationsChecked",
+        "revocationIssuedAtUnix",
+        "revocationExpiresAtUnix",
+    ] {
+        if let Some(v) = result.get(key) {
+            out.insert(key.to_string(), v.clone());
+        }
+    }
     out.insert("extractions".to_string(), Value::Array(extractions));
     if !failures.is_empty() {
         out.insert("failures".to_string(), Value::Array(failures));
@@ -1404,7 +1610,9 @@ fn compact_result(op: Option<&str>, result: &Value) -> Value {
             "exited": obj.get("exited").and_then(|v| v.as_bool()).unwrap_or(false)
         }),
         Some("reset") => json!({
-            "reset": obj.get("reset").and_then(|v| v.as_bool()).unwrap_or(false)
+            "reset": obj.get("reset").and_then(|v| v.as_bool()).unwrap_or(false),
+            "clearedOrigins": obj.get("clearedOrigins").and_then(|v| v.as_u64()).unwrap_or(0),
+            "cookiesCleared": obj.get("cookiesCleared").and_then(|v| v.as_bool()).unwrap_or(false)
         }),
         Some("navigate") => {
             let mut out = Map::new();
@@ -1628,6 +1836,9 @@ fn terse_discover_element(el: &Value) -> Value {
     if obj.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
         extras.insert("d".to_string(), json!(1));
     }
+    if obj.get("sensitive").and_then(|v| v.as_bool()) == Some(true) {
+        extras.insert("s".to_string(), json!(1));
+    }
     match obj.get("valuePreview") {
         Some(Value::String(s)) if !s.is_empty() => {
             extras.insert("v".to_string(), Value::String(s.clone()));
@@ -1659,6 +1870,30 @@ fn terse_replay_result(result: &Value) -> Value {
     }
     if let Some(v) = obj.get("stepsCompleted") {
         out.insert("sc".to_string(), v.clone());
+    }
+    if obj.get("specBound").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("sb".to_string(), json!(1));
+    }
+    if obj.get("specSigned").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("ss".to_string(), json!(1));
+    }
+    // APISPEC-08: se:1 = spec carries a (verified, unexpired)
+    // expiresAtUnix; the value itself stays in full/compact output.
+    if obj.get("unsignedDev").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("ud".to_string(), json!(1));
+    }
+    if obj.get("libraryBound").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("lb".to_string(), json!(1));
+    }
+    if obj.get("revocationsChecked").and_then(|v| v.as_bool()) == Some(true) {
+        out.insert("rv".to_string(), json!(1));
+    }
+    if obj
+        .get("specExpiresAtUnix")
+        .and_then(|v| v.as_i64())
+        .is_some_and(|v| v > 0)
+    {
+        out.insert("se".to_string(), json!(1));
     }
     let extractions: Vec<Value> = obj
         .get("extractions")
@@ -1798,7 +2033,10 @@ fn terse_result(op: Option<&str>, result: &Value) -> Value {
             "h": terse_bool(obj.get("healthy"))
         }),
         Some("exit") => json!({ "x": terse_bool(obj.get("exited")) }),
-        Some("reset") => json!({ "r": terse_bool(obj.get("reset")) }),
+        Some("reset") => json!({
+            "r": terse_bool(obj.get("reset")),
+            "co": obj.get("clearedOrigins").and_then(|v| v.as_u64()).unwrap_or(0)
+        }),
         Some("navigate") => {
             let mut out = Map::new();
             out.insert(
@@ -3215,6 +3453,7 @@ fn run_stream_mode(
     interactive: bool,
     compact: bool,
     terse: bool,
+    avatar_hud: bool,
     term_flag: &AtomicBool,
 ) -> ExitCode {
     let mut out = io::stdout().lock();
@@ -3225,6 +3464,14 @@ fn run_stream_mode(
     // hi record hota hai — value, target, URL, page text kabhi nahi.
     let decision_dir = decision::decision_dir();
     let mut decision_recorder = decision::Recorder::open_if_enabled(&decision_dir);
+    // AVATAR-22: asal kaam se judaa HUD stderr par; stdout
+    // JSONL bilkul waisa hi. Shuru mein shaant READY frame,
+    // phir har op ke baad usi op ki asal linein.
+    let hud_started = std::time::Instant::now();
+    let mut work_hud = avatar_hud.then(avatar::WorkHud::new);
+    if let Some(hud) = &work_hud {
+        eprintln!("{}", hud.render_color(0));
+    }
 
     if interactive {
         let _ = out.write_all(b"nexus> ");
@@ -3338,6 +3585,13 @@ fn run_stream_mode(
             response.clone()
         };
         write_json_line(&mut out, &output);
+        if let (Some(hud), Some(cmd)) = (&mut work_hud, &step_cmd) {
+            hud.push(cmd, &response);
+            eprintln!(
+                "{}",
+                hud.render_color(hud_started.elapsed().as_millis() as u64)
+            );
+        }
 
         if response.get("op").and_then(|v| v.as_str()) == Some("exit")
             && response.get("ok").and_then(|v| v.as_bool()) == Some(true)
@@ -3361,6 +3615,86 @@ fn run_stream_mode(
     } else {
         ExitCode::SUCCESS
     }
+}
+
+/// APISPEC-05/06/07/08: read + parse the --spec file and verify the
+/// replay steps and whole spec are bound (apispec::verify_spec_binding),
+/// plus the Ed25519 signature against the optional --spec-pubkey pin
+/// and the APISPEC-08 expiry. Runs before any step executes; every
+/// failure refuses with zero steps run. Params are validated only
+/// when the caller gave them. The error tuple also carries the
+/// spec's `expiresAtUnix` when it is a positive integer, so refusal
+/// details can show the expiry that was enforced (malformed values
+/// are never echoed as evidence).
+fn verify_replay_spec_binding(
+    spec_path: &str,
+    steps: &[Value],
+    params: Option<&Value>,
+    pin: Option<&str>,
+    allow_unsigned: bool,
+    revocations_path: Option<&str>,
+) -> Result<apispec::SpecBinding, (String, String, Option<i64>)> {
+    let raw = read_bounded_file(spec_path, MAX_REPLAY_FILE_BYTES)
+        .map_err(|(code, msg)| (code, msg, None))?;
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+        (
+            "APISPEC_INVALID".to_string(),
+            format!("spec file is not JSON: {e} (recompile with `nexus api-spec`)"),
+            None,
+        )
+    })?;
+    // Accept the spec object itself or the `api-spec` output envelope
+    // ({ok,op,result:spec}) so `api-spec ... > spec.json` just works;
+    // hash checks below are identical either way, still fail-closed.
+    let spec = if parsed.get("replaySha256").is_none() {
+        parsed.get("result").cloned().unwrap_or(parsed)
+    } else {
+        parsed
+    };
+    let expires = spec
+        .get("expiresAtUnix")
+        .and_then(|v| v.as_i64())
+        .filter(|v| *v > 0);
+    // APISPEC-10: supplied revocation list is read + parsed here;
+    // a missing/malformed file refuses before any step (never
+    // silently treated as "no revocations").
+    let revocations = match revocations_path {
+        Some(path) => {
+            let raw = read_bounded_file(path, MAX_REPLAY_FILE_BYTES)
+                .map_err(|(code, msg)| (code, msg, expires))?;
+            let parsed: Value = serde_json::from_str(&raw).map_err(|e| {
+                (
+                    "APISPEC_INVALID".to_string(),
+                    format!("revocation list file is not JSON: {e} (refusing)"),
+                    expires,
+                )
+            })?;
+            Some(if parsed.get("revokedSpecSha256").is_none() {
+                parsed.get("result").cloned().unwrap_or(parsed)
+            } else {
+                parsed
+            })
+        }
+        None => None,
+    };
+    let verified = if allow_unsigned {
+        apispec::verify_spec_binding_allow_unsigned_dev_with_revocations(
+            &spec,
+            steps,
+            params,
+            pin,
+            revocations.as_ref(),
+        )
+    } else {
+        apispec::verify_spec_binding_with_revocations(
+            &spec,
+            steps,
+            params,
+            pin,
+            revocations.as_ref(),
+        )
+    };
+    verified.map_err(|msg| ("APISPEC_INVALID".to_string(), msg, expires))
 }
 
 fn run_replay_mode(
@@ -3400,6 +3734,70 @@ fn run_replay_mode(
         }
     };
 
+    // APISPEC-09 default fail-closed: --spec binding (signature +
+    // pin + expiry) verified before execute/dry-run (0 steps on
+    // refusal). Without --spec replay refuses too, unless the
+    // explicit local-dev --allow-unsigned opt-out was given.
+    let mut spec_binding: Option<apispec::SpecBinding> = None;
+    if let Some(spec_path) = &opts.replay_spec {
+        let params = if opts.params_seen {
+            Some(Value::Object(opts.params.clone()))
+        } else {
+            None
+        };
+        match verify_replay_spec_binding(
+            spec_path,
+            &steps,
+            params.as_ref(),
+            opts.replay_spec_pubkey.as_deref(),
+            opts.replay_allow_unsigned,
+            opts.replay_spec_revocations.as_deref(),
+        ) {
+            Ok(binding) => spec_binding = Some(binding),
+            Err((code, msg, expires)) => {
+                let mut details = json!({"specBound": false, "stepsExecuted": 0});
+                if let Some(expires) = expires {
+                    details["specExpiresAtUnix"] = json!(expires);
+                }
+                let resp = make_error_response(
+                    Some(Value::String("replay".to_string())),
+                    Some("replay"),
+                    &code,
+                    &msg,
+                    Some(details),
+                );
+                let output = if opts.terse {
+                    terse_response(&resp)
+                } else if opts.compact {
+                    compact_response(&resp)
+                } else {
+                    resp
+                };
+                let mut out = io::stdout().lock();
+                write_json_line(&mut out, &output);
+                return ExitCode::from(1);
+            }
+        }
+    } else if !opts.replay_allow_unsigned {
+        let resp = make_error_response(
+            Some(Value::String("replay".to_string())),
+            Some("replay"),
+            "APISPEC_INVALID",
+            "replay requires --spec with signature, --spec-pubkey pin and expiry by default (APISPEC-09 fail-closed; local dev may pass --allow-unsigned explicitly)",
+            Some(json!({"specBound": false, "unsignedDev": false, "stepsExecuted": 0})),
+        );
+        let output = if opts.terse {
+            terse_response(&resp)
+        } else if opts.compact {
+            compact_response(&resp)
+        } else {
+            resp
+        };
+        let mut out = io::stdout().lock();
+        write_json_line(&mut out, &output);
+        return ExitCode::from(1);
+    }
+
     let mut cmd = json!({
         "op": "replay",
         "steps": steps,
@@ -3410,12 +3808,67 @@ fn run_replay_mode(
     if let Some(k) = &opts.replay_idempotency_key {
         cmd["idempotencyKey"] = json!(k);
     }
-    let res = execute_replay_guarded(
+    let mut res = execute_replay_guarded(
         engine,
         Some(Value::String("replay".to_string())),
         &cmd,
         term_flag,
     );
+    if let Some(binding) = &spec_binding {
+        // Binding evidence alongside (never replacing) existing fields:
+        // in result on success, in error.details when the bound replay
+        // itself then fails (e.g. preflight), so "binding passed" is
+        // never silently lost.
+        let evidence = |map: &mut Map<String, Value>| {
+            map.insert("specBound".to_string(), json!(true));
+            map.insert("libraryBound".to_string(), json!(binding.library_bound));
+            map.insert("unsignedDev".to_string(), json!(binding.unsigned_dev));
+            map.insert("replaySha256".to_string(), json!(binding.replay_sha256));
+            map.insert("specSha256".to_string(), json!(binding.spec_sha256));
+            if let Some(signer) = &binding.signer_pubkey {
+                map.insert("specSigned".to_string(), json!(true));
+                map.insert("signerPubkey".to_string(), json!(signer));
+            }
+            if let Some(expires) = binding.expires_at_unix {
+                map.insert("specExpiresAtUnix".to_string(), json!(expires));
+            }
+            if binding.revocations_checked {
+                map.insert("revocationsChecked".to_string(), json!(true));
+                if let Some(issued) = binding.revocation_issued_at_unix {
+                    map.insert("revocationIssuedAtUnix".to_string(), json!(issued));
+                }
+                if let Some(expires) = binding.revocation_expires_at_unix {
+                    map.insert("revocationExpiresAtUnix".to_string(), json!(expires));
+                }
+            }
+        };
+        if let Some(result) = res.get_mut("result").and_then(Value::as_object_mut) {
+            evidence(result);
+        } else if let Some(details) = res
+            .get_mut("error")
+            .and_then(|e| e.get_mut("details"))
+            .and_then(Value::as_object_mut)
+        {
+            evidence(details);
+        }
+    }
+    if spec_binding.is_none() && opts.replay_allow_unsigned {
+        // No-spec local-dev opt-out evidence, same placement rule.
+        let evidence = |map: &mut Map<String, Value>| {
+            map.insert("specBound".to_string(), json!(false));
+            map.insert("libraryBound".to_string(), json!(false));
+            map.insert("unsignedDev".to_string(), json!(true));
+        };
+        if let Some(result) = res.get_mut("result").and_then(Value::as_object_mut) {
+            evidence(result);
+        } else if let Some(details) = res
+            .get_mut("error")
+            .and_then(|e| e.get_mut("details"))
+            .and_then(Value::as_object_mut)
+        {
+            evidence(details);
+        }
+    }
     let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let output = if opts.terse {
         terse_response(&res)
@@ -3550,8 +4003,17 @@ fn validate_bridge_bundle(
         ));
     };
     human_approval::bundle_request::take_if_signed(path, id);
-    let bundles = bundle::load_bundles(path)
-        .map_err(|_| ("BUNDLE_CORRUPT", "Bundle store is unreadable or corrupt"))?;
+    let bundles = bundle::load_bundles(path).map_err(|code| {
+        // BUNDLE-IO-01: I/O kind surfaces distinctly; only genuine
+        // corruption keeps the corrupt code/message.
+        let code = bundle::static_bundle_error_code(&code);
+        let msg = if code == "BUNDLE_CORRUPT" {
+            "Bundle store is unreadable or corrupt"
+        } else {
+            "Bundle store is unavailable due to an I/O error"
+        };
+        (code, msg)
+    })?;
     let Some(bundle) = bundles.into_iter().find(|b| b.id == id) else {
         return Err(("BUNDLE_NOT_FOUND", "Permission bundle id not found"));
     };
@@ -3918,19 +4380,207 @@ fn validate_design_args(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// APISPEC-08: --spec-ttl-secs value strict parse. Digits only,
+/// positive, fits i64: "0", "-5", "1.5", "abc", "+60", " 60" and
+/// overflowing values all refuse (never a silent no-expiry spec).
+fn parse_spec_ttl_secs(raw: &str) -> Result<i64, String> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("--spec-ttl-secs must be a positive integer".to_string());
+    }
+    match raw.parse::<i64>() {
+        Ok(v) if v > 0 => Ok(v),
+        _ => Err("--spec-ttl-secs must be a positive integer".to_string()),
+    }
+}
+
 /// CLI-STRICT-06: api-spec strict. Pehle ye ekmatra subcommand
 /// bina validator ke tha — unknown/typo flag chup-chaap ignore
 /// hokar ok:true rc0 milta tha (replay file banti hi nahi thi,
 /// params check hota hi nahi tha). Shape: ek input positional,
 /// --emit-replay <path> aur --check-params <json> ek-ek baar.
+/// APISPEC-07: --sign-key <path> bhi ek baar; standalone
+/// --gen-sign-key <path> akela hi chalega (input/flags ke saath nahi).
+/// APISPEC-08: --spec-ttl-secs <positive int> bhi ek baar, value
+/// strict parse hoti hai; --gen-sign-key ke saath combine refuse
+/// (standalone shape upar hi band hai).
 fn validate_apispec_args(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("--make-revocations") {
+        if args.len() == 4
+            && !args[1].is_empty()
+            && !args[1].starts_with('-')
+            && args[2] == "--sign-key"
+            && !args[3].is_empty()
+            && !args[3].starts_with('-')
+        {
+            return Ok(());
+        }
+        return Err(
+            "Usage: api-spec --make-revocations <input.json> --sign-key <keyfile>".to_string(),
+        );
+    }
+    if args.first().map(String::as_str) == Some("--gen-sign-key") {
+        if args.len() == 2 && !args[1].is_empty() && !args[1].starts_with('-') {
+            return Ok(());
+        }
+        return Err("Usage: api-spec --gen-sign-key <keyfile>".to_string());
+    }
     if args.is_empty() || args[0].starts_with('-') {
         return Err(
-            "Usage: api-spec <input.json> [--emit-replay <file.jsonl>] [--check-params <json>]"
+            "Usage: api-spec <input.json> [--emit-replay <file.jsonl>] [--check-params <json>] [--sign-key <keyfile>] [--spec-ttl-secs <secs>] [--library] | api-spec --gen-sign-key <keyfile>"
                 .to_string(),
         );
     }
-    validate_strict_args(args, &["--emit-replay", "--check-params"], 1)
+    if args.iter().any(|a| a.is_empty()) {
+        return Err("empty argument".to_string());
+    }
+    for pair in args.windows(2) {
+        if [
+            "--emit-replay",
+            "--check-params",
+            "--sign-key",
+            "--spec-ttl-secs",
+        ]
+        .contains(&pair[0].as_str())
+            && pair[1].starts_with('-')
+            && pair[1].len() > 1
+        {
+            return Err(format!("{} needs a value", pair[0]));
+        }
+    }
+    validate_flag_args(
+        args,
+        &[
+            "--emit-replay",
+            "--check-params",
+            "--sign-key",
+            "--spec-ttl-secs",
+        ],
+        &["--library"],
+        1,
+    )?;
+    if let Some(pos) = args.iter().position(|a| a == "--spec-ttl-secs") {
+        let raw = args
+            .get(pos + 1)
+            .ok_or_else(|| "--spec-ttl-secs needs a value".to_string())?;
+        parse_spec_ttl_secs(raw)?;
+    }
+    Ok(())
+}
+
+fn validate_module_args(args: &[String]) -> Result<(), String> {
+    let rest = &args[1.min(args.len())..];
+    match args.first().map(String::as_str) {
+        Some("validate" | "preview" | "install" | "inspect" | "enable" | "disable" | "remove") => {
+            require_exact(rest, &[], &[], 1, &[])
+        }
+        Some("list" | "kill-switch") => require_exact(rest, &[], &[], 0, &[]),
+        Some("verify") => {
+            if rest.iter().any(|a| a == "--file") {
+                require_exact(rest, &["--file"], &[], 0, &["--file"])
+            } else {
+                require_exact(rest, &[], &[], 1, &[])
+            }
+        }
+        Some("export") => require_exact(
+            rest,
+            &["--out", "--preview-hash"],
+            &["--consent"],
+            1,
+            &["--out", "--preview-hash", "--consent"],
+        ),
+        Some("example-ticket") => require_exact(rest, &["--out"], &[], 0, &["--out"]),
+        Some("consent") => match rest.first().map(String::as_str) {
+            Some("grant") => require_exact(
+                &rest[1..],
+                &["--at"],
+                &["--accept-free-library"],
+                0,
+                &["--accept-free-library"],
+            ),
+            Some("revoke") => require_exact(&rest[1..], &["--at"], &[], 0, &[]),
+            Some("status") => require_exact(&rest[1..], &[], &[], 0, &[]),
+            _ => Err("missing required argument".to_string()),
+        },
+        Some("record-success") => {
+            require_exact(rest, &["--outcome", "--at"], &[], 1, &["--outcome"])
+        }
+        Some("auto-contribute") => require_exact(rest, &["--at"], &[], 1, &[]),
+        _ => Ok(()),
+    }
+}
+
+fn validate_library_args(args: &[String]) -> Result<(), String> {
+    let rest = &args[1.min(args.len())..];
+    match args.first().map(String::as_str) {
+        Some("list") => require_exact(rest, &[], &[], 0, &[]),
+        Some("search" | "install" | "proof") => require_exact(rest, &[], &[], 1, &[]),
+        _ => Ok(()),
+    }
+}
+
+fn validate_trust_args(args: &[String]) -> Result<(), String> {
+    let rest = &args[1.min(args.len())..];
+    match args.first().map(String::as_str) {
+        Some("check") => require_exact(
+            rest,
+            &[
+                "--brand",
+                "--expected-origin",
+                "--action",
+                "--form",
+                "--seller-identity",
+                "--refund-policy",
+                "--contact",
+                "--redirect-from",
+                "--at",
+            ],
+            &["--urgent"],
+            1,
+            &[],
+        ),
+        Some("compare") => require_exact(rest, &["--file", "--at"], &[], 0, &["--file"]),
+        Some("registry") => match rest.first().map(String::as_str) {
+            Some("list") => require_exact(&rest[1..], &[], &[], 0, &[]),
+            Some("add") => require_exact(&rest[1..], &[], &["--confirm"], 1, &["--confirm"]),
+            Some("remove") => require_exact(&rest[1..], &[], &[], 1, &[]),
+            _ => Err("missing required argument".to_string()),
+        },
+        Some("override") => match rest.first().map(String::as_str) {
+            Some("list") => require_exact(&rest[1..], &[], &[], 0, &[]),
+            Some("grant") => require_exact(
+                &rest[1..],
+                &["--action", "--expires-at"],
+                &["--confirm"],
+                1,
+                &["--action", "--expires-at", "--confirm"],
+            ),
+            Some("revoke") => require_exact(&rest[1..], &["--action"], &[], 1, &["--action"]),
+            _ => Err("missing required argument".to_string()),
+        },
+        _ => Ok(()),
+    }
+}
+
+fn validate_tatkal_args(args: &[String]) -> Result<(), String> {
+    let rest = &args[1.min(args.len())..];
+    match args.first().map(String::as_str) {
+        Some("plan") => {
+            if rest.iter().any(|a| a == "--approve") {
+                require_exact(
+                    rest,
+                    &["--file"],
+                    &["--approve", "--confirm"],
+                    0,
+                    &["--file", "--approve", "--confirm"],
+                )
+            } else {
+                require_exact(rest, &["--file"], &[], 0, &["--file"])
+            }
+        }
+        Some("simulate") => require_exact(rest, &["--users", "--berths", "--seed"], &[], 0, &[]),
+        Some("status") => require_exact(rest, &["--plan-id"], &[], 0, &["--plan-id"]),
+        _ => Ok(()),
+    }
 }
 
 fn validate_docgen_args(args: &[String]) -> Result<(), String> {
@@ -4067,6 +4717,11 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
         Mode::Defence => Some(("defence", &opts.defence_args)),
         Mode::Decision => Some(("decision", &opts.decision_args)),
         Mode::Approve => Some(("approve", &opts.approve_args)),
+        Mode::Module => Some(("module", &opts.module_args)),
+        Mode::Library => Some(("library", &opts.library_args)),
+        Mode::Trust => Some(("trust", &opts.trust_args)),
+        Mode::Tatkal => Some(("tatkal", &opts.tatkal_args)),
+        Mode::Avatar => Some(("avatar", &opts.avatar_args)),
         _ => None,
     }
 }
@@ -4291,8 +4946,11 @@ fn run_schedule_mode(args: &[String]) -> ExitCode {
             let run_replay =
                 |file: &str, profile: &Option<String>, attempt_key: &str, slot: u64| {
                     let mut cmd = std::process::Command::new(&exe);
+                    // The store pins this file's hash from the day it was
+                    // added, so an unsigned local file is allowed here.
                     cmd.arg("replay")
                         .arg(file)
+                        .arg("--allow-unsigned")
                         .arg("--compact")
                         .arg("--idempotency-key")
                         .arg(attempt_key);
@@ -5564,10 +6222,91 @@ fn run_apispec_mode(args: &[String]) -> ExitCode {
         );
         ExitCode::from(2)
     };
+    // APISPEC-10 standalone revocation-list creation: operator
+    // input + sign key (0600-only, contents never echo) -> signed
+    // list envelope. Validator already fixed the exact shape.
+    if args.first().map(String::as_str) == Some("--make-revocations") {
+        let (Some(input_path), Some(key_path)) = (args.get(1), args.get(3)) else {
+            return fail(
+                &mut out,
+                "Usage: api-spec --make-revocations <input.json> --sign-key <keyfile>",
+            );
+        };
+        let raw = match std::fs::read_to_string(input_path) {
+            Ok(r) => r,
+            Err(e) => return fail(&mut out, &format!("cannot read revocations input: {e}")),
+        };
+        let input: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(e) => return fail(&mut out, &format!("revocations input is not JSON: {e}")),
+        };
+        let meta = match std::fs::metadata(key_path) {
+            Ok(m) => m,
+            Err(e) => return fail(&mut out, &format!("cannot read sign key file: {e}")),
+        };
+        if !meta.is_file() || meta.len() > 4096 {
+            return fail(&mut out, "sign key file is not a small regular file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o077 != 0 {
+                return fail(
+                    &mut out,
+                    "sign key file is group/other-readable (chmod 600 required)",
+                );
+            }
+        }
+        let key_hex = match std::fs::read_to_string(key_path) {
+            Ok(k) => k,
+            Err(e) => return fail(&mut out, &format!("cannot read sign key file: {e}")),
+        };
+        match apispec::create_revocation_list(&input, key_hex.trim(), apispec::now_unix()) {
+            Ok(list) => {
+                let _ = writeln!(out, "{}", json!({"ok":true,"op":"api-spec","result":list}));
+                return ExitCode::SUCCESS;
+            }
+            Err(e) => return fail(&mut out, &e),
+        }
+    }
+    // APISPEC-07 standalone key generation: pkcs8 hex in a fresh
+    // 0600 file (overwrite refused); only the pubkey is printed.
+    if args.first().map(String::as_str) == Some("--gen-sign-key") {
+        let Some(key_path) = args.get(1) else {
+            return fail(&mut out, "Usage: api-spec --gen-sign-key <keyfile>");
+        };
+        let (pkcs8_hex, pubkey) = match apispec::generate_sign_key() {
+            Ok(k) => k,
+            Err(e) => return fail(&mut out, &e),
+        };
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = match opts.open(key_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return fail(&mut out, "sign key file already exists (overwrite refused)");
+            }
+            Err(e) => return fail(&mut out, &format!("cannot create sign key file: {e}")),
+        };
+        if let Err(e) = writeln!(file, "{pkcs8_hex}") {
+            return fail(&mut out, &format!("cannot write sign key file: {e}"));
+        }
+        let _ = writeln!(
+            out,
+            "{}",
+            json!({"ok":true,"op":"api-spec","result":{"signerPubkey":pubkey,"created":true}})
+        );
+        return ExitCode::SUCCESS;
+    }
     let Some(input_path) = args.first() else {
         return fail(
             &mut out,
-            "Usage: api-spec <input.json> [--emit-replay <file.jsonl>]",
+            "Usage: api-spec <input.json> [--emit-replay <file.jsonl>] [--sign-key <keyfile>] [--spec-ttl-secs <secs>] [--library]",
         );
     };
     let raw = match std::fs::read_to_string(input_path) {
@@ -5578,10 +6317,80 @@ fn run_apispec_mode(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(e) => return fail(&mut out, &format!("input is not JSON: {e}")),
     };
-    let spec = match apispec::compile(&input) {
+    let mut spec = match apispec::compile(&input) {
         Ok(s) => s,
         Err(e) => return fail(&mut out, &e),
     };
+    // APISPEC-09: --library stamps libraryBound:true before
+    // TTL/signing (hash+signature bind the marker), requires a
+    // sign key, and defaults expiry to 30 days when no TTL given.
+    let library_bound = args.iter().any(|a| a == "--library");
+    if library_bound {
+        if !args.iter().any(|a| a == "--sign-key") {
+            return fail(
+                &mut out,
+                "library-bound spec requires --sign-key (unsigned library compile refused)",
+            );
+        }
+        if let Err(e) = apispec::mark_library_bound(&mut spec) {
+            return fail(&mut out, &e);
+        }
+    }
+    // APISPEC-08: stamp expiry BEFORE signing, so specSha256 (and
+    // the signature over it) bind expiresAtUnix. Validator already
+    // strict-parsed the value; parse again defensively.
+    if library_bound && !args.iter().any(|a| a == "--spec-ttl-secs") {
+        if let Err(e) = apispec::apply_spec_ttl(
+            &mut spec,
+            apispec::LIBRARY_DEFAULT_TTL_SECS,
+            apispec::now_unix(),
+        ) {
+            return fail(&mut out, &e);
+        }
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--spec-ttl-secs") {
+        let Some(raw_ttl) = args.get(pos + 1) else {
+            return fail(&mut out, "--spec-ttl-secs needs a value");
+        };
+        let ttl = match parse_spec_ttl_secs(raw_ttl) {
+            Ok(v) => v,
+            Err(e) => return fail(&mut out, &e),
+        };
+        if let Err(e) = apispec::apply_spec_ttl(&mut spec, ttl, apispec::now_unix()) {
+            return fail(&mut out, &e);
+        }
+    }
+    // APISPEC-07: sign before emit/check so a bad key emits nothing.
+    // Key file must not be group/other-readable; contents never echo.
+    if let Some(pos) = args.iter().position(|a| a == "--sign-key") {
+        let Some(key_path) = args.get(pos + 1) else {
+            return fail(&mut out, "--sign-key requires a path");
+        };
+        let meta = match std::fs::metadata(key_path) {
+            Ok(m) => m,
+            Err(e) => return fail(&mut out, &format!("cannot read sign key file: {e}")),
+        };
+        if !meta.is_file() || meta.len() > 4096 {
+            return fail(&mut out, "sign key file is not a small regular file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o077 != 0 {
+                return fail(
+                    &mut out,
+                    "sign key file is group/other-readable (chmod 600 required)",
+                );
+            }
+        }
+        let key_hex = match std::fs::read_to_string(key_path) {
+            Ok(k) => k,
+            Err(e) => return fail(&mut out, &format!("cannot read sign key file: {e}")),
+        };
+        if let Err(e) = apispec::sign_spec(&mut spec, key_hex.trim()) {
+            return fail(&mut out, &e);
+        }
+    }
     if let Some(pos) = args.iter().position(|a| a == "--emit-replay") {
         let Some(path) = args.get(pos + 1) else {
             return fail(&mut out, "--emit-replay requires a path");
@@ -5609,6 +6418,886 @@ fn run_apispec_mode(args: &[String]) -> ExitCode {
     }
     let _ = writeln!(out, "{}", json!({"ok":true,"op":"api-spec","result":spec}));
     ExitCode::SUCCESS
+}
+
+fn module_ok(out: &mut io::StdoutLock<'_>, op: &str, result: Value) -> ExitCode {
+    write_json_line(
+        out,
+        &json!({"ok": true, "op": op, "result": result, "modelCalls": 0}),
+    );
+    ExitCode::SUCCESS
+}
+
+fn module_fail(out: &mut io::StdoutLock<'_>, family: &str, code: &str, msg: &str) -> ExitCode {
+    write_json_line(
+        out,
+        &make_error_response(None, Some(family), code, msg, None),
+    );
+    ExitCode::from(errcontract::exit_code_for(code))
+}
+
+fn module_error_code(msg: &str) -> &'static str {
+    let m = msg.to_ascii_lowercase();
+    if m.contains("tamper") || m.contains("hash mismatch") || m.contains("integrity") {
+        "MODULE_TAMPERED"
+    } else if m.contains("not found") || m.contains("no such") {
+        "MODULE_NOT_FOUND"
+    } else if m.contains("consent") {
+        "MODULE_CONSENT_REQUIRED"
+    } else if m.contains("preview") {
+        "MODULE_PREVIEW_MISMATCH"
+    } else if m.contains("premium") || m.contains("private") {
+        "MODULE_TIER_PRIVATE"
+    } else if m.contains("conflict") {
+        "MODULE_VERSION_CONFLICT"
+    } else if m.contains("privacy") || m.contains("canary") || m.contains("personal") {
+        "MODULE_PRIVACY_BLOCKED"
+    } else {
+        "MODULE_INVALID"
+    }
+}
+
+fn module_fail_err(out: &mut io::StdoutLock<'_>, family: &str, err: String) -> ExitCode {
+    // Module errors may contain local paths; CLI messages stay static
+    // and value-free so a refusal can never echo a canary or secret.
+    let code = module_error_code(&err);
+    module_fail(
+        out,
+        family,
+        code,
+        "Module operation refused; check packet, permissions, consent, and local registry state",
+    )
+}
+
+fn read_module_packet_file(path: &str) -> Result<module::Packet, String> {
+    let bytes =
+        std::fs::read(path).map_err(|_| "module packet file could not be read".to_string())?;
+    if bytes.len() > module::MAX_PACKET_BYTES {
+        return Err("module packet file exceeds maximum allowed size".to_string());
+    }
+    module::parse_packet(&bytes)
+}
+
+fn compact_installed(m: &module::InstalledModule) -> Value {
+    json!({
+        "id": m.id, "version": m.version,
+        "category": serde_json::to_value(m.category).unwrap_or(Value::Null),
+        "visibility": serde_json::to_value(m.visibility).unwrap_or(Value::Null),
+        "tier": serde_json::to_value(m.tier).unwrap_or(Value::Null),
+        "enabled": m.enabled, "sha256": m.sha256,
+    })
+}
+
+fn compact_library(e: &module::LibraryEntry) -> Value {
+    json!({
+        "id": e.id, "version": e.version,
+        "category": serde_json::to_value(e.category).unwrap_or(Value::Null),
+        "visibility": serde_json::to_value(e.visibility).unwrap_or(Value::Null),
+        "tier": serde_json::to_value(e.tier).unwrap_or(Value::Null),
+        "sha256": e.sha256,
+    })
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    args.windows(2)
+        .find(|w| w[0] == flag)
+        .map(|w| w[1].as_str())
+}
+
+fn positional_arg(args: &[String], value_flags: &[&str]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        if value_flags.contains(&args[i].as_str()) {
+            i += 2;
+        } else if args[i].starts_with('-') && args[i].len() > 1 {
+            i += 1;
+        } else {
+            return Some(args[i].clone());
+        }
+    }
+    None
+}
+
+fn module_now_unix(args: &[String]) -> Result<u64, String> {
+    match flag_value(args, "--at") {
+        Some(raw) => raw
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or_else(|| "invalid timestamp".to_string()),
+        None => Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)),
+    }
+}
+
+fn compact_consent(record: Option<&module::ConsentRecord>) -> Value {
+    match record {
+        Some(r) => json!({
+            "granted": r.granted,
+            "scope": serde_json::to_value(r.scope).unwrap_or(Value::Null),
+            "granted_at_unix": r.granted_at_unix,
+            "revoked_at_unix": r.revoked_at_unix,
+            "consent_text_version": r.consent_text_version,
+            "consent_text_sha256": r.consent_text_sha256,
+            "record_sha256": r.record_sha256,
+            "consent_text": module::FREE_CONTRIBUTION_CONSENT_TEXT,
+        }),
+        None => json!({
+            "granted": false,
+            "scope": "free_contribution_auto_library",
+            "record_sha256": Value::Null,
+            "consent_text_version": module::FREE_CONTRIBUTION_CONSENT_TEXT_VERSION,
+            "consent_text": module::FREE_CONTRIBUTION_CONSENT_TEXT,
+        }),
+    }
+}
+
+fn run_module_mode(args: &[String]) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return module_fail(&mut out, "module", "MALFORMED_INPUT", "Usage: nexus module validate|preview|install|list|inspect|verify|enable|disable|remove|kill-switch|export|example-ticket|consent|record-success|auto-contribute");
+    };
+    let rest = &args[1..];
+    match cmd {
+        "validate" | "preview" => {
+            let packet = match read_module_packet_file(&rest[0]) {
+                Ok(p) => p,
+                Err(e) => return module_fail_err(&mut out, "module", e),
+            };
+            if cmd == "preview" {
+                module_ok(&mut out, "module-preview", module::preview_packet(&packet))
+            } else {
+                let verification = module::verify_packet(&packet);
+                module_ok(&mut out, "module-validate", json!({
+                    "valid": true,
+                    "id": packet.id,
+                    "version": packet.version,
+                    "sha256": module::packet_sha256(&packet),
+                    "verification": serde_json::to_value(&verification).unwrap_or(Value::Null),
+                }))
+            }
+        }
+        "example-ticket" => {
+            let Some(out_path) = flag_value(rest, "--out") else {
+                return module_fail(&mut out, "module", "MALFORMED_INPUT", "module example-ticket requires --out <file>");
+            };
+            let packet = module::india_timed_ticket_packet();
+            let bytes = match serde_json::to_vec_pretty(&packet) {
+                Ok(b) => b,
+                Err(_) => return module_fail(&mut out, "module", "MODULE_INVALID", "Example packet could not be encoded"),
+            };
+            if std::fs::write(out_path, &bytes).is_err() {
+                return module_fail(&mut out, "module", "MODULE_INVALID", "Example packet file could not be written");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(out_path, std::fs::Permissions::from_mode(0o600));
+            }
+            module_ok(&mut out, "module-example-ticket", json!({
+                "id": packet.id, "version": packet.version,
+                "sha256": module::packet_sha256(&packet),
+                "liveBooking": false,
+            }))
+        }
+        "install" => {
+            let store = module::ModuleStore::from_env();
+            match store.install_file(std::path::Path::new(&rest[0])) {
+                Ok(m) => module_ok(&mut out, "module-install", compact_installed(&m)),
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "list" => {
+            let store = module::ModuleStore::from_env();
+            match store.list() {
+                Ok(items) => module_ok(&mut out, "module-list", json!({
+                    "modules": items.iter().map(compact_installed).collect::<Vec<_>>()
+                })),
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "inspect" => {
+            let store = module::ModuleStore::from_env();
+            match store.inspect(&rest[0]) {
+                Ok(m) => {
+                    let packet_path = std::path::Path::new(&m.path).join("packet.json");
+                    let preview = std::fs::read(&packet_path)
+                        .ok()
+                        .and_then(|b| module::parse_packet(&b).ok())
+                        .map(|p| module::preview_packet(&p));
+                    let mut result = compact_installed(&m);
+                    if let (Some(obj), Some(preview)) = (result.as_object_mut(), preview) {
+                        obj.insert("preview".to_string(), preview);
+                    }
+                    module_ok(&mut out, "module-inspect", result)
+                }
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "verify" => {
+            let packet = if let Some(file) = flag_value(rest, "--file") {
+                match read_module_packet_file(file) {
+                    Ok(p) => p,
+                    Err(e) => return module_fail_err(&mut out, "module", e),
+                }
+            } else {
+                let store = module::ModuleStore::from_env();
+                let installed = match store.inspect(&rest[0]) {
+                    Ok(m) => m,
+                    Err(e) => return module_fail_err(&mut out, "module", e),
+                };
+                let packet_path = std::path::Path::new(&installed.path).join("packet.json");
+                match read_module_packet_file(&packet_path.to_string_lossy()) {
+                    Ok(p) => p,
+                    Err(e) => return module_fail_err(&mut out, "module", e),
+                }
+            };
+            let verification = module::verify_packet(&packet);
+            let failed = verification.status == module::VerificationStatus::Failure;
+            let code = module_ok(&mut out, "module-verify", json!({
+                "id": packet.id,
+                "version": packet.version,
+                "sha256": module::packet_sha256(&packet),
+                "verification": serde_json::to_value(&verification).unwrap_or(Value::Null),
+            }));
+            if failed { ExitCode::from(1) } else { code }
+        }
+        "enable" | "disable" => {
+            let store = module::ModuleStore::from_env();
+            match store.set_enabled(&rest[0], cmd == "enable") {
+                Ok(m) => module_ok(&mut out, if cmd == "enable" { "module-enable" } else { "module-disable" }, compact_installed(&m)),
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "remove" => {
+            let store = module::ModuleStore::from_env();
+            match store.remove(&rest[0]) {
+                Ok(()) => module_ok(&mut out, "module-remove", json!({"removed": true})),
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "kill-switch" => {
+            let store = module::ModuleStore::from_env();
+            match store.kill_switch() {
+                Ok(changed) => module_ok(&mut out, "module-kill-switch", json!({"disabled": changed})),
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "consent" => {
+            let store = module::ModuleStore::from_env();
+            match rest.first().map(String::as_str) {
+                Some("grant") => {
+                    let from = match module_now_unix(rest) {
+                        Ok(v) => v,
+                        Err(e) => return module_fail_err(&mut out, "module", e),
+                    };
+                    let what = human_approval::standing::What::free_library();
+                    // The consent counts from the person's yes. A caller can
+                    // only name a later time, never an earlier one.
+                    let now = match standing_yes(&mut out, "module", "MODULE_HUMAN_ONLY", what) {
+                        Ok(since) => from.max(since),
+                        Err(code) => return code,
+                    };
+                    match store.grant_free_contribution_consent_at(now) {
+                        Ok(record) => module_ok(
+                            &mut out,
+                            "module-consent-grant",
+                            compact_consent(Some(&record)),
+                        ),
+                        Err(e) => module_fail_err(&mut out, "module", e),
+                    }
+                }
+                Some("revoke") => {
+                    let now = match module_now_unix(rest) {
+                        Ok(v) => v,
+                        Err(e) => return module_fail_err(&mut out, "module", e),
+                    };
+                    if human_approval::standing::Standing::from_env()
+                        .map_err(str::to_string)
+                        .and_then(|s| {
+                            s.forget(&human_approval::standing::What::free_library())
+                                .map_err(human_approval::text)
+                        })
+                        .is_err()
+                    {
+                        return module_fail_err(&mut out, "module", "consent revoke failed".into());
+                    }
+                    match store.revoke_free_contribution_consent_at(now) {
+                        Ok(record) => module_ok(
+                            &mut out,
+                            "module-consent-revoke",
+                            compact_consent(Some(&record)),
+                        ),
+                        Err(e) => module_fail_err(&mut out, "module", e),
+                    }
+                }
+                Some("status") => match store.free_contribution_consent_status() {
+                    Ok(record) => module_ok(
+                        &mut out,
+                        "module-consent-status",
+                        compact_consent(record.as_ref()),
+                    ),
+                    Err(e) => module_fail_err(&mut out, "module", e),
+                },
+                _ => module_fail(
+                    &mut out,
+                    "module",
+                    "MALFORMED_INPUT",
+                    "Usage: nexus module consent grant --accept-free-library | revoke | status",
+                ),
+            }
+        }
+        "record-success" => {
+            let Some(id) = positional_arg(rest, &["--outcome", "--at"]) else {
+                return module_fail(&mut out, "module", "MALFORMED_INPUT", "module record-success requires a module id");
+            };
+            let outcome = match flag_value(rest, "--outcome") {
+                Some("success") => module::WorkflowOutcome::Success,
+                Some("failure") => module::WorkflowOutcome::Failure,
+                Some("unknown") => module::WorkflowOutcome::Unknown,
+                Some("stopped_for_user") => module::WorkflowOutcome::StoppedForUser,
+                _ => {
+                    return module_fail(
+                        &mut out,
+                        "module",
+                        "MALFORMED_INPUT",
+                        "module record-success --outcome must be success|failure|unknown|stopped_for_user",
+                    )
+                }
+            };
+            let now = match module_now_unix(rest) {
+                Ok(v) => v,
+                Err(e) => return module_fail_err(&mut out, "module", e),
+            };
+            let store = module::ModuleStore::from_env();
+            match store.record_workflow_outcome_at(&id, outcome, now) {
+                Ok(receipt) => module_ok(
+                    &mut out,
+                    "module-record-success",
+                    serde_json::to_value(&receipt).unwrap_or(Value::Null),
+                ),
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "auto-contribute" => {
+            let Some(id) = positional_arg(rest, &["--at"]) else {
+                return module_fail(&mut out, "module", "MALFORMED_INPUT", "module auto-contribute requires a module id");
+            };
+            let now = match module_now_unix(rest) {
+                Ok(v) => v,
+                Err(e) => return module_fail_err(&mut out, "module", e),
+            };
+            let store = module::ModuleStore::from_env();
+            // A consent record that the person did not sign is no consent.
+            if store
+                .free_contribution_consent_status()
+                .is_ok_and(|c| c.is_some_and(|c| c.granted))
+                && !has_standing_yes(&human_approval::standing::What::free_library())
+            {
+                return module_fail(
+                    &mut out,
+                    "module",
+                    "MODULE_HUMAN_ONLY",
+                    "The stored consent carries no approval by the person; nothing was shared",
+                );
+            }
+            match store.auto_contribute_at(&id, now) {
+                Ok(result) => {
+                    let refused = matches!(
+                        result.status,
+                        module::ContributionStatus::Refused
+                            | module::ContributionStatus::Quarantined
+                    );
+                    let code = module_ok(
+                        &mut out,
+                        "module-auto-contribute",
+                        serde_json::to_value(&result).unwrap_or(Value::Null),
+                    );
+                    if refused {
+                        ExitCode::from(1)
+                    } else {
+                        code
+                    }
+                }
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        "export" => {
+            let Some(id) = positional_arg(rest, &["--out", "--preview-hash"]) else {
+                return module_fail(&mut out, "module", "MALFORMED_INPUT", "module export requires a module id");
+            };
+            let (Some(out_path), Some(preview_hash)) = (flag_value(rest, "--out"), flag_value(rest, "--preview-hash")) else {
+                return module_fail(&mut out, "module", "MALFORMED_INPUT", "module export requires --out and --preview-hash");
+            };
+            let consent = rest.iter().any(|a| a == "--consent");
+            let store = module::ModuleStore::from_env();
+            match store.export_contribution(&id, std::path::Path::new(out_path), consent, preview_hash) {
+                Ok(hash) => module_ok(&mut out, "module-export", json!({"sha256": hash, "exported": true})),
+                Err(e) => module_fail_err(&mut out, "module", e),
+            }
+        }
+        _ => module_fail(&mut out, "module", "MALFORMED_INPUT", "Usage: nexus module validate|preview|install|list|inspect|verify|enable|disable|remove|kill-switch|export|example-ticket|consent|record-success|auto-contribute"),
+    }
+}
+
+fn run_library_mode(args: &[String]) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return module_fail(
+            &mut out,
+            "library",
+            "MALFORMED_INPUT",
+            "Usage: nexus library list|search <term>|install <id>|proof <id>",
+        );
+    };
+    let rest = &args[1..];
+    let store = module::ModuleStore::from_env();
+    match cmd {
+        "list" => match store.library_list() {
+            Ok(items) => module_ok(
+                &mut out,
+                "library-list",
+                json!({
+                    "modules": items.iter().map(compact_library).collect::<Vec<_>>()
+                }),
+            ),
+            Err(e) => module_fail_err(&mut out, "library", e),
+        },
+        "search" => match store.library_search(&rest[0]) {
+            Ok(items) => module_ok(
+                &mut out,
+                "library-search",
+                json!({
+                    "modules": items.iter().map(compact_library).collect::<Vec<_>>()
+                }),
+            ),
+            Err(e) => module_fail_err(&mut out, "library", e),
+        },
+        "proof" => match store.library_privacy_proof(&rest[0]) {
+            Ok(proof) => module_ok(&mut out, "library-proof", proof),
+            Err(e) => module_fail_err(&mut out, "library", e),
+        },
+        "install" => match store.library_install(&rest[0]) {
+            Ok(m) => module_ok(&mut out, "library-install", compact_installed(&m)),
+            Err(e) => module_fail_err(&mut out, "library", e),
+        },
+        _ => module_fail(
+            &mut out,
+            "library",
+            "MALFORMED_INPUT",
+            "Usage: nexus library list|search <term>|install <id>|proof <id>",
+        ),
+    }
+}
+
+fn trust_now(args: &[String]) -> Result<u64, String> {
+    match flag_value(args, "--at") {
+        Some(v) => v.parse::<u64>().map_err(|_| "time invalid".to_string()),
+        None => Ok(std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)),
+    }
+}
+fn trust_bool(args: &[String], flag: &str) -> Result<Option<bool>, String> {
+    match flag_value(args, flag) {
+        None => Ok(None),
+        Some("yes") => Ok(Some(true)),
+        Some("no") => Ok(Some(false)),
+        _ => Err("boolean flag invalid".to_string()),
+    }
+}
+/// A yes that only the person can give. `Ok(since)` when their signature is
+/// there; otherwise the answer tells which command they have to run.
+fn standing_yes(
+    out: &mut io::StdoutLock<'_>,
+    family: &str,
+    code: &str,
+    what: human_approval::standing::What,
+) -> Result<u64, ExitCode> {
+    use human_approval::standing::{Asked, Standing};
+    match Standing::from_env()
+        .map_err(str::to_string)
+        .and_then(|s| s.ask(what).map_err(human_approval::text))
+    {
+        Ok(Asked::Yes(since)) => Ok(since),
+        Ok(Asked::Ask(command)) => Err(module_fail(
+            out,
+            family,
+            code,
+            &format!("Only the person can allow this, in their own terminal: {command}"),
+        )),
+        Err(why) => Err(module_fail(
+            out,
+            family,
+            code,
+            &format!("Only the person can allow this, and it cannot be asked now ({why})"),
+        )),
+    }
+}
+
+/// Was exactly this signed by the person, for this Nexus home?
+fn has_standing_yes(what: &human_approval::standing::What) -> bool {
+    human_approval::standing::Standing::from_env().is_ok_and(|s| s.since(what).is_some())
+}
+
+/// The trusted sites and exceptions that the person signed. Whatever else
+/// stands in the registry file counts for nothing.
+fn signed_trust(
+    store: &trust::TrustStore,
+) -> Result<(Vec<String>, Vec<trust::OverrideGrant>), String> {
+    use human_approval::standing::What;
+    let mut origins = store.trusted_origins()?;
+    origins.retain(|o| has_standing_yes(&What::TrustOrigin { origin: o.clone() }));
+    let mut overrides = store.overrides()?;
+    overrides.retain(|g| has_standing_yes(&override_yes(g)));
+    Ok((origins, overrides))
+}
+
+fn override_yes(g: &trust::OverrideGrant) -> human_approval::standing::What {
+    human_approval::standing::What::TrustOverride {
+        origin: g.origin.clone(),
+        action: g.action,
+        expires: g.expires_at_unix,
+    }
+}
+
+fn run_trust_mode(args: &[String]) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let fail =
+        |out: &mut io::StdoutLock<'_>, msg: &str| module_fail(out, "trust", "MALFORMED_INPUT", msg);
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return fail(
+            &mut out,
+            "Usage: nexus trust check|compare|registry|override",
+        );
+    };
+    let rest = &args[1..];
+    let store = trust::TrustStore::from_env();
+    match cmd {
+        "check" => {
+            let Some(url) = positional_arg(
+                rest,
+                &[
+                    "--brand",
+                    "--expected-origin",
+                    "--action",
+                    "--form",
+                    "--seller-identity",
+                    "--refund-policy",
+                    "--contact",
+                    "--redirect-from",
+                    "--at",
+                ],
+            ) else {
+                return fail(&mut out, "trust check requires a url");
+            };
+            let action = match flag_value(rest, "--action") {
+                Some(v) => match trust::TrustAction::parse(v) {
+                    Ok(a) => a,
+                    Err(_) => return fail(&mut out, "action invalid"),
+                },
+                None => trust::TrustAction::Browse,
+            };
+            let now = match trust_now(rest) {
+                Ok(v) => v,
+                Err(_) => return fail(&mut out, "time invalid"),
+            };
+            let seller = match trust_bool(rest, "--seller-identity") {
+                Ok(v) => v,
+                Err(_) => return fail(&mut out, "boolean flag invalid"),
+            };
+            let refund = match trust_bool(rest, "--refund-policy") {
+                Ok(v) => v,
+                Err(_) => return fail(&mut out, "boolean flag invalid"),
+            };
+            let contact = match trust_bool(rest, "--contact") {
+                Ok(v) => v,
+                Err(_) => return fail(&mut out, "boolean flag invalid"),
+            };
+            let input = trust::AssessInput {
+                url,
+                brand: flag_value(rest, "--brand").map(str::to_string),
+                expected_origin: flag_value(rest, "--expected-origin").map(str::to_string),
+                action,
+                form_fields: flag_value(rest, "--form")
+                    .map(|v| v.split(',').map(str::to_string).collect())
+                    .unwrap_or_default(),
+                seller_identity: seller,
+                refund_policy: refund,
+                contact,
+                urgent_language: rest.iter().any(|a| a == "--urgent"),
+                redirect_from: flag_value(rest, "--redirect-from").map(str::to_string),
+                now_unix: now,
+            };
+            match signed_trust(&store).and_then(|(t, o)| trust::assess_with(&input, &t, &o)) {
+                Ok(a) => module_ok(
+                    &mut out,
+                    "trust-check",
+                    serde_json::to_value(a).unwrap_or(Value::Null),
+                ),
+                Err(_) => fail(
+                    &mut out,
+                    "Trust check refused; url or local registry invalid",
+                ),
+            }
+        }
+        "compare" => {
+            let Some(path) = flag_value(rest, "--file") else {
+                return fail(&mut out, "compare requires --file");
+            };
+            let bytes = match std::fs::read(path) {
+                Ok(b) if b.len() <= 1_000_000 => b,
+                _ => return fail(&mut out, "offers file could not be read"),
+            };
+            let offers: Vec<trust::Offer> = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) => return fail(&mut out, "offers file invalid"),
+            };
+            let now = match trust_now(rest) {
+                Ok(v) => v,
+                Err(_) => return fail(&mut out, "time invalid"),
+            };
+            match signed_trust(&store).and_then(|(t, _)| trust::compare_with(&offers, &t, now)) {
+                Ok(c) => module_ok(
+                    &mut out,
+                    "trust-compare",
+                    serde_json::to_value(c).unwrap_or(Value::Null),
+                ),
+                Err(_) => fail(&mut out, "Trust comparison refused; offers invalid"),
+            }
+        }
+        "registry" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("");
+            let r = &rest[1.min(rest.len())..];
+            match sub {
+                "list" => match signed_trust(&store).map(|(t, _)| t) {
+                    Ok(items) => module_ok(
+                        &mut out,
+                        "trust-registry-list",
+                        json!({"trusted_origins": items}),
+                    ),
+                    Err(_) => fail(&mut out, "Trust registry invalid or tampered"),
+                },
+                "add" => {
+                    const REFUSED: &str =
+                        "Trusted origin refused; explicit confirmation and https origin required";
+                    let origin = match trust::normalize_origin(&r[0]) {
+                        Ok(o) if o.starts_with("https://") => o,
+                        _ => return fail(&mut out, REFUSED),
+                    };
+                    let what = human_approval::standing::What::TrustOrigin { origin };
+                    if let Err(code) = standing_yes(&mut out, "trust", "TRUST_HUMAN_ONLY", what) {
+                        return code;
+                    }
+                    match store.add_trusted(&r[0], r.iter().any(|a| a == "--confirm")) {
+                        Ok(origin) => module_ok(
+                            &mut out,
+                            "trust-registry-add",
+                            json!({"origin": origin, "trusted": true}),
+                        ),
+                        Err(_) => fail(&mut out, REFUSED),
+                    }
+                }
+                "remove" => match store.remove_trusted(&r[0]) {
+                    Ok(removed) => {
+                        if let (Ok(origin), Ok(s)) = (
+                            trust::normalize_origin(&r[0]),
+                            human_approval::standing::Standing::from_env(),
+                        ) {
+                            let what = human_approval::standing::What::TrustOrigin { origin };
+                            if s.forget(&what).is_err() {
+                                return fail(&mut out, "Trusted origin removal refused");
+                            }
+                        }
+                        module_ok(
+                            &mut out,
+                            "trust-registry-remove",
+                            json!({"removed": removed}),
+                        )
+                    }
+                    Err(_) => fail(&mut out, "Trusted origin removal refused"),
+                },
+                _ => fail(&mut out, "Usage: nexus trust registry list|add|remove"),
+            }
+        }
+        "override" => {
+            let sub = rest.first().map(String::as_str).unwrap_or("");
+            let r = &rest[1.min(rest.len())..];
+            match sub {
+                "list" => match signed_trust(&store).map(|(_, o)| o) {
+                    Ok(items) => module_ok(
+                        &mut out,
+                        "trust-override-list",
+                        json!({"overrides": serde_json::to_value(items).unwrap_or(Value::Null)}),
+                    ),
+                    Err(_) => fail(&mut out, "Trust registry invalid or tampered"),
+                },
+                "grant" | "revoke" => {
+                    let action = match flag_value(r, "--action")
+                        .and_then(|v| trust::TrustAction::parse(v).ok())
+                    {
+                        Some(a) => a,
+                        None => return fail(&mut out, "action invalid"),
+                    };
+                    let Some(origin) = positional_arg(r, &["--action", "--expires-at"]) else {
+                        return fail(&mut out, "override requires origin");
+                    };
+                    if sub == "grant" {
+                        let expires = match flag_value(r, "--expires-at")
+                            .and_then(|v| v.parse::<u64>().ok())
+                        {
+                            Some(v) => v,
+                            None => return fail(&mut out, "expiry invalid"),
+                        };
+                        const REFUSED: &str =
+                            "Override refused; explicit confirmation, origin and expiry required";
+                        let Ok(exact) = trust::normalize_origin(&origin) else {
+                            return fail(&mut out, REFUSED);
+                        };
+                        let what = human_approval::standing::What::TrustOverride {
+                            origin: exact,
+                            action,
+                            expires,
+                        };
+                        if let Err(code) = standing_yes(&mut out, "trust", "TRUST_HUMAN_ONLY", what)
+                        {
+                            return code;
+                        }
+                        match store.grant_override(
+                            &origin,
+                            action,
+                            expires,
+                            r.iter().any(|a| a == "--confirm"),
+                        ) {
+                            Ok(g) => module_ok(
+                                &mut out,
+                                "trust-override-grant",
+                                serde_json::to_value(g).unwrap_or(Value::Null),
+                            ),
+                            Err(_) => fail(&mut out, REFUSED),
+                        }
+                    } else {
+                        match store.revoke_override(&origin, action) {
+                            Ok(removed) => module_ok(
+                                &mut out,
+                                "trust-override-revoke",
+                                json!({"removed": removed}),
+                            ),
+                            Err(_) => fail(&mut out, "Override removal refused"),
+                        }
+                    }
+                }
+                _ => fail(&mut out, "Usage: nexus trust override grant|list|revoke"),
+            }
+        }
+        _ => fail(
+            &mut out,
+            "Usage: nexus trust check|compare|registry|override",
+        ),
+    }
+}
+
+fn run_tatkal_mode(args: &[String]) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let fail = |out: &mut io::StdoutLock<'_>, msg: &str| {
+        module_fail(out, "tatkal", "MALFORMED_INPUT", msg)
+    };
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return fail(&mut out, "Usage: nexus tatkal plan|simulate|status");
+    };
+    let rest = &args[1..];
+    match cmd {
+        "plan" => {
+            let Some(path) = flag_value(rest, "--file") else {
+                return fail(&mut out, "tatkal plan requires --file");
+            };
+            let bytes = match std::fs::read(path) {
+                Ok(b) if b.len() <= tatkal::MAX_PLAN_BYTES => b,
+                _ => return fail(&mut out, "tatkal plan file could not be read"),
+            };
+            let plan = match tatkal::parse_plan(&bytes) {
+                Ok(p) => p,
+                Err(_) => return fail(&mut out, "Tatkal plan refused; typed refs, cap, alternatives and approval hash check karo"),
+            };
+            let approve = rest.iter().any(|a| a == "--approve");
+            let mut session = match tatkal::Session::new(plan) {
+                Ok(s) => s,
+                Err(_) => return fail(&mut out, "Tatkal plan refused"),
+            };
+            if approve {
+                if !rest.iter().any(|a| a == "--confirm") {
+                    return fail(&mut out, "tatkal plan approve requires --confirm");
+                }
+                let what = human_approval::standing::What::tatkal(&session.plan);
+                if let Err(code) = standing_yes(&mut out, "tatkal", "TATKAL_HUMAN_ONLY", what) {
+                    return code;
+                }
+                session.plan.approval_hash = Some(session.plan.approval_hash());
+                if tatkal::TatkalStore::from_env().save(&session).is_err() {
+                    return fail(&mut out, "Tatkal plan could not be stored");
+                }
+            }
+            let mut status = session.status_json();
+            status["stored"] = json!(approve);
+            status["alternatives"] = json!(session.plan.alternative_cards());
+            module_ok(&mut out, "tatkal-plan", status)
+        }
+        "simulate" => {
+            let num = |flag: &str, default: u64| -> Option<u64> {
+                match flag_value(rest, flag) {
+                    Some(v) => v.parse::<u64>().ok(),
+                    None => Some(default),
+                }
+            };
+            let (Some(users), Some(berths), Some(seed)) = (
+                num("--users", 1000),
+                num("--berths", 180),
+                num("--seed", 42),
+            ) else {
+                return fail(&mut out, "simulate numbers invalid");
+            };
+            if users == 0 || users > 100_000 || berths == 0 || berths > 100_000 {
+                return fail(&mut out, "simulate numbers out of range");
+            }
+            let (nexus, naive) = tatkal::simulate(users, berths, seed);
+            module_ok(
+                &mut out,
+                "tatkal-simulate",
+                json!({
+                    "users": users, "berths": berths, "seed": seed,
+                    "nexus_policy": serde_json::to_value(&nexus).unwrap_or(Value::Null),
+                    "naive_retry_all": serde_json::to_value(&naive).unwrap_or(Value::Null),
+                    "berth_guarantee": false, "live_booking": false,
+                    "note": "Simulation hai; IRCTC backend locking Nexus nahi badalta",
+                }),
+            )
+        }
+        "status" => {
+            let Some(plan_id) = flag_value(rest, "--plan-id") else {
+                return fail(&mut out, "tatkal status requires --plan-id");
+            };
+            match tatkal::TatkalStore::from_env().load(plan_id) {
+                Ok(session)
+                    if !has_standing_yes(&human_approval::standing::What::tatkal(
+                        &session.plan,
+                    )) =>
+                {
+                    module_fail(
+                        &mut out,
+                        "tatkal",
+                        "TATKAL_HUMAN_ONLY",
+                        "This stored plan carries no approval by the person",
+                    )
+                }
+                Ok(session) => module_ok(&mut out, "tatkal-status", session.status_json()),
+                Err(_) => fail(&mut out, "Tatkal plan not found or tampered; fail closed"),
+            }
+        }
+        _ => fail(&mut out, "Usage: nexus tatkal plan|simulate|status"),
+    }
 }
 
 fn main() -> ExitCode {
@@ -5645,6 +7334,10 @@ fn main() -> ExitCode {
         Mode::Docgen => Some(("docgen", validate_docgen_args(&opts.docgen_args))),
         Mode::Trade => Some(("trade", validate_trade_args(&opts.trade_args))),
         Mode::ApiSpec => Some(("api-spec", validate_apispec_args(&opts.apispec_args))),
+        Mode::Module => Some(("module", validate_module_args(&opts.module_args))),
+        Mode::Library => Some(("library", validate_library_args(&opts.library_args))),
+        Mode::Trust => Some(("trust", validate_trust_args(&opts.trust_args))),
+        Mode::Tatkal => Some(("tatkal", validate_tatkal_args(&opts.tatkal_args))),
         _ => None,
     };
     if let Some((op, Err(msg))) = strict {
@@ -5761,6 +7454,11 @@ fn main() -> ExitCode {
         Mode::Defence => defence::run_defence_mode(&opts.defence_args),
         Mode::Decision => decision::run_decision_mode(&opts.decision_args),
         Mode::Approve => human_approval::command::run_approve_mode(&opts.approve_args),
+        Mode::Module => run_module_mode(&opts.module_args),
+        Mode::Library => run_library_mode(&opts.library_args),
+        Mode::Trust => run_trust_mode(&opts.trust_args),
+        Mode::Tatkal => run_tatkal_mode(&opts.tatkal_args),
+        Mode::Avatar => avatar::run_avatar_mode(&opts.avatar_args),
         Mode::Replay | Mode::Jsonl | Mode::Interactive => {
             let term_flag = Arc::new(AtomicBool::new(false));
             let _ = flag::register(SIGINT, Arc::clone(&term_flag));
@@ -5791,12 +7489,22 @@ fn main() -> ExitCode {
             match opts.mode {
                 Mode::Replay => run_replay_mode(&mut engine, &opts, &term_flag),
                 Mode::Jsonl if opts.mcp => mcp::run(&mut engine, &term_flag),
-                Mode::Jsonl => {
-                    run_stream_mode(&mut engine, false, opts.compact, opts.terse, &term_flag)
-                }
-                Mode::Interactive => {
-                    run_stream_mode(&mut engine, true, opts.compact, opts.terse, &term_flag)
-                }
+                Mode::Jsonl => run_stream_mode(
+                    &mut engine,
+                    false,
+                    opts.compact,
+                    opts.terse,
+                    opts.avatar_hud,
+                    &term_flag,
+                ),
+                Mode::Interactive => run_stream_mode(
+                    &mut engine,
+                    true,
+                    opts.compact,
+                    opts.terse,
+                    opts.avatar_hud,
+                    &term_flag,
+                ),
                 _ => ExitCode::SUCCESS,
             }
         }
@@ -5968,6 +7676,287 @@ mod tests {
             "b1"
         ]))
         .is_ok());
+    }
+
+    #[test]
+    fn apispec05_spec_flag_replay_only() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(
+            parse_args_from(a(&["replay", "r.jsonl", "--spec", "s.json", "--dry-run"])).is_ok()
+        );
+        // --spec replay ke bahar refuse (replay-only guard pattern).
+        assert!(parse_args_from(a(&["--jsonl", "--spec", "s.json"])).is_err());
+        assert!(parse_args_from(a(&["replay", "r.jsonl", "--spec"])).is_err());
+        assert!(parse_args_from(a(&["replay", "r.jsonl", "--spec", "--dry-run"])).is_err());
+        assert!(parse_args_from(a(&[
+            "replay", "r.jsonl", "--spec", "s.json", "--spec", "t.json"
+        ]))
+        .is_err());
+    }
+
+    #[test]
+    fn apispec07_spec_pubkey_cli_strict() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let pin = "ab".repeat(32);
+        // Sahi shape: replay + --spec + --spec-pubkey ek-ek baar.
+        let o = parse_args_from(a(&[
+            "replay",
+            "r.jsonl",
+            "--spec",
+            "s.json",
+            "--spec-pubkey",
+            &pin,
+            "--dry-run",
+        ]))
+        .unwrap();
+        assert_eq!(o.replay_spec_pubkey.as_deref(), Some(pin.as_str()));
+        // Pin bina --spec, duplicate, missing/flaglike value, replay
+        // ke bahar — sab refuse (chup-chaap ignore kabhi nahi).
+        for argv in [
+            vec!["replay", "r.jsonl", "--spec-pubkey", pin.as_str()],
+            vec![
+                "replay",
+                "r.jsonl",
+                "--spec",
+                "s.json",
+                "--spec-pubkey",
+                pin.as_str(),
+                "--spec-pubkey",
+                pin.as_str(),
+            ],
+            vec!["replay", "r.jsonl", "--spec", "s.json", "--spec-pubkey"],
+            vec![
+                "replay",
+                "r.jsonl",
+                "--spec",
+                "s.json",
+                "--spec-pubkey",
+                "--dry-run",
+            ],
+            vec!["--jsonl", "--spec-pubkey", pin.as_str()],
+            vec![
+                "replay",
+                "r.jsonl",
+                "--spec",
+                "s.json",
+                "--spec-pubke",
+                pin.as_str(),
+            ],
+        ] {
+            assert!(parse_args_from(a(&argv)).is_err(), "argv {argv:?}");
+        }
+        // api-spec validator: gen standalone, sign-key ek baar.
+        assert!(validate_apispec_args(&a(&["--gen-sign-key", "k.key"])).is_ok());
+        assert!(validate_apispec_args(&a(&["in.json", "--sign-key", "k.key"])).is_ok());
+        for bad in [
+            validate_apispec_args(&a(&["--gen-sign-key"])),
+            validate_apispec_args(&a(&["--gen-sign-key", "k.key", "extra"])),
+            validate_apispec_args(&a(&["--gen-sign-key", "a.key", "--gen-sign-key", "b.key"])),
+            validate_apispec_args(&a(&["in.json", "--gen-sign-key", "k.key"])),
+            validate_apispec_args(&a(&[
+                "in.json",
+                "--sign-key",
+                "a.key",
+                "--sign-key",
+                "b.key",
+            ])),
+            validate_apispec_args(&a(&["in.json", "--sign-ke", "k.key"])),
+            validate_apispec_args(&a(&["in.json", "--sign-key"])),
+        ] {
+            assert!(bad.is_err(), "strict hona chahiye tha");
+        }
+        // Help mein naye flags dikhne chahiye.
+        assert!(HELP_TEXT.contains("--gen-sign-key"));
+        assert!(HELP_TEXT.contains("--sign-key"));
+        assert!(HELP_TEXT.contains("--spec-pubkey"));
+    }
+
+    #[test]
+    fn apispec08_spec_ttl_cli_strict() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Sahi shape: ttl akela, aur sign-key ke saath (stamp pehle,
+        // sign baad mein -- signature expiry ko bhi bind karta hai).
+        assert!(validate_apispec_args(&a(&["in.json", "--spec-ttl-secs", "3600"])).is_ok());
+        assert!(validate_apispec_args(&a(&[
+            "in.json",
+            "--spec-ttl-secs",
+            "60",
+            "--sign-key",
+            "k.key",
+        ]))
+        .is_ok());
+        // 0 / negative / float / non-integer / overflow / duplicate /
+        // missing / typo / --gen-sign-key combine: sab refuse.
+        for argv in [
+            vec!["in.json", "--spec-ttl-secs", "0"],
+            vec!["in.json", "--spec-ttl-secs", "-5"],
+            vec!["in.json", "--spec-ttl-secs", "1.5"],
+            vec!["in.json", "--spec-ttl-secs", "abc"],
+            vec!["in.json", "--spec-ttl-secs", "+60"],
+            vec!["in.json", "--spec-ttl-secs", "99999999999999999999"],
+            vec!["in.json", "--spec-ttl-secs", "60", "--spec-ttl-secs", "120"],
+            vec!["in.json", "--spec-ttl-secs"],
+            vec!["in.json", "--spec-ttl-sec", "60"],
+            vec!["--gen-sign-key", "k.key", "--spec-ttl-secs", "60"],
+            vec![
+                "in.json",
+                "--gen-sign-key",
+                "k.key",
+                "--spec-ttl-secs",
+                "60",
+            ],
+        ] {
+            assert!(
+                validate_apispec_args(&a(&argv)).is_err(),
+                "argv {argv:?} strict refuse hona chahiye tha"
+            );
+        }
+        assert_eq!(parse_spec_ttl_secs("3600").unwrap(), 3600);
+        assert!(parse_spec_ttl_secs("").is_err());
+        assert!(HELP_TEXT.contains("--spec-ttl-secs"));
+    }
+
+    #[test]
+    fn apispec08_expiry_evidence_compact_terse() {
+        // Result evidence: compact mein specExpiresAtUnix rehta hai,
+        // terse mein sb:1 + se:1 (ss sirf signed par).
+        let result = json!({"steps":[],"stepsTotal":3,"stepsCompleted":0,
+            "specBound":true,"replaySha256":"a".repeat(64),
+            "specSha256":"b".repeat(64),"specExpiresAtUnix":4_600});
+        let compacted = compact_replay_result(&result);
+        assert_eq!(compacted["specExpiresAtUnix"], json!(4_600));
+        let terse = terse_replay_result(&result);
+        assert_eq!(terse["sb"], json!(1));
+        assert_eq!(terse["se"], json!(1));
+        assert!(terse.get("ss").is_none());
+        // Bina expiry: se nahi aata (purana behaviour).
+        let plain = json!({"steps":[],"stepsTotal":3,"stepsCompleted":0,
+            "specBound":true});
+        assert!(terse_replay_result(&plain).get("se").is_none());
+        assert!(compact_replay_result(&plain)
+            .get("specExpiresAtUnix")
+            .is_none());
+        // Refusal error details: compact mein bhi expiry evidence.
+        let err = json!({"code":"APISPEC_INVALID","message":"spec expired",
+            "details":{"specBound":false,"stepsExecuted":0,
+                       "specExpiresAtUnix":4_600}});
+        let compacted_err = compact_error(&err);
+        assert_eq!(compacted_err["details"]["specExpiresAtUnix"], json!(4_600));
+        assert_eq!(compacted_err["details"]["specBound"], json!(false));
+        assert_eq!(compacted_err["details"]["stepsExecuted"], json!(0));
+    }
+
+    #[test]
+    fn apispec05_replay_spec_binding_files_fail_closed() {
+        // Real compiled spec + emitted steps through the file helper
+        // run_replay_mode uses before executing anything.
+        let input = json!({
+            "name":"search","url":"https://example.com/search",
+            "discover":{"url":"https://example.com/search","elements":[
+                {"ref":"e1","id":"query-input","tag":"input","type":"text","disabled":false},
+                {"ref":"e2","id":"age","tag":"input","type":"number","disabled":false}]},
+            "flow":[
+                {"id":"r1","op":"navigate","url":"https://example.com/search?q={{query}}"},
+                {"id":"r2","op":"fill","target":"e1","value":"{{query}}"},
+                {"id":"r3","op":"fill","target":"#age","value":"{{age}}"}]});
+        let spec = apispec::compile(&input).unwrap();
+        let steps = spec["replay"].as_array().unwrap().clone();
+        let dir = std::env::temp_dir().join(format!("nexus-apispec05-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec_path = dir.join("spec.json");
+        let write_spec = |v: &Value| {
+            std::fs::write(&spec_path, serde_json::to_string(v).unwrap()).unwrap();
+            spec_path.to_str().unwrap().to_string()
+        };
+        let good = json!({"query":"x","age":42});
+        // Legit binding, with and without params.
+        let p = write_spec(&spec);
+        let binding =
+            verify_replay_spec_binding(&p, &steps, Some(&good), None, true, None).unwrap();
+        assert_eq!(
+            binding.replay_sha256,
+            spec["replaySha256"].as_str().unwrap()
+        );
+        assert_eq!(binding.spec_sha256, spec["specSha256"].as_str().unwrap());
+        assert_eq!(binding.signer_pubkey, None);
+        // APISPEC-06: field tamper (steps untouched) refuses at the
+        // file boundary too; unknown field and old spec likewise.
+        let mut widened = spec.clone();
+        widened["origins"] = json!(["https://example.com", "https://evil.example"]);
+        let p = write_spec(&widened);
+        let (_, msg, _) =
+            verify_replay_spec_binding(&p, &steps, None, None, true, None).unwrap_err();
+        assert!(msg.contains("specSha256"), "{msg}");
+        let mut unknown = spec.clone();
+        unknown["backdoor"] = json!(true);
+        let p = write_spec(&unknown);
+        assert!(verify_replay_spec_binding(&p, &steps, None, None, true, None).is_err());
+        let mut old06 = spec.clone();
+        old06.as_object_mut().unwrap().remove("specSha256");
+        let p = write_spec(&old06);
+        let (_, msg, _) =
+            verify_replay_spec_binding(&p, &steps, None, None, true, None).unwrap_err();
+        assert!(msg.contains("recompile"), "{msg}");
+        let p = write_spec(&spec);
+        assert!(verify_replay_spec_binding(&p, &steps, None, None, true, None).is_ok());
+        // Bad params refuse even though steps are bound.
+        let bad = json!({"query":"x","age":"nope"});
+        assert!(verify_replay_spec_binding(&p, &steps, Some(&bad), None, true, None).is_err());
+        // Tampered / extra replay steps refuse.
+        let mut tampered = steps.clone();
+        tampered[1]["value"] = json!("evil");
+        assert!(verify_replay_spec_binding(&p, &tampered, None, None, true, None).is_err());
+        let mut extra = steps.clone();
+        extra.push(json!({"id":"rx","op":"discover"}));
+        assert!(verify_replay_spec_binding(&p, &extra, None, None, true, None).is_err());
+        // Tampered spec and old spec (no hash) refuse.
+        let mut bad_spec = spec.clone();
+        bad_spec["replay"][1]["value"] = json!("evil");
+        let p = write_spec(&bad_spec);
+        assert!(verify_replay_spec_binding(&p, &steps, None, None, true, None).is_err());
+        let mut old_spec = spec.clone();
+        old_spec.as_object_mut().unwrap().remove("replaySha256");
+        let p = write_spec(&old_spec);
+        let (_, msg, _) =
+            verify_replay_spec_binding(&p, &steps, None, None, true, None).unwrap_err();
+        assert!(msg.contains("recompile"), "{msg}");
+        // api-spec output envelope ({result: spec}) also binds.
+        let p = write_spec(&json!({"ok":true,"op":"api-spec","result":spec}));
+        assert!(verify_replay_spec_binding(&p, &steps, Some(&good), None, true, None).is_ok());
+        // Malformed spec JSON and missing spec file refuse.
+        std::fs::write(&spec_path, "{not json").unwrap();
+        assert!(verify_replay_spec_binding(
+            spec_path.to_str().unwrap(),
+            &steps,
+            None,
+            None,
+            true,
+            None
+        )
+        .is_err());
+        assert!(verify_replay_spec_binding(
+            "/nonexistent/spec.json",
+            &steps,
+            None,
+            None,
+            true,
+            None
+        )
+        .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Binding evidence survives compact; terse keeps sb:1.
+        let result = json!({"steps":[],"stepsTotal":3,"stepsCompleted":0,
+            "specBound":true,"replaySha256":spec["replaySha256"],
+            "specSha256":spec["specSha256"],"specSigned":true,
+            "signerPubkey":"ab".repeat(32)});
+        let compacted = compact_replay_result(&result);
+        assert_eq!(compacted["specBound"], json!(true));
+        assert_eq!(compacted["replaySha256"], spec["replaySha256"]);
+        assert_eq!(compacted["specSha256"], spec["specSha256"]);
+        assert_eq!(compacted["specSigned"], json!(true));
+        assert_eq!(compacted["signerPubkey"], json!("ab".repeat(32)));
+        assert_eq!(terse_replay_result(&result)["sb"], json!(1));
+        assert_eq!(terse_replay_result(&result)["ss"], json!(1));
     }
 
     #[test]
@@ -7191,6 +9180,12 @@ mod tests {
         assert_eq!(err_unapproved, "BUNDLE_NOT_APPROVED");
         assert_eq!(err_expired, "BUNDLE_EXPIRED");
         assert_eq!(err_corrupt, "BUNDLE_CORRUPT");
+        // BUNDLE-IO-01: an I/O-shaped store failure (path is a
+        // directory) must not masquerade as corruption.
+        let err_io = validate_bridge_bundle(Some(&valid_id), &dir, real_now)
+            .unwrap_err()
+            .0;
+        assert_eq!(err_io, "BUNDLE_IO_IS_A_DIRECTORY");
         let distinct: HashSet<&str> = [err_unknown, err_unapproved, err_expired, err_corrupt]
             .into_iter()
             .collect();
@@ -7516,5 +9511,277 @@ mod tests {
         let out = terse_response(&reply);
         assert_eq!(out["r"], json!({ "anything": [1, 2, 3] }));
         assert_eq!(out["o"], json!("custom-op"));
+    }
+
+    #[test]
+    fn apispec09_allow_unsigned_and_library_cli_strict() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // --allow-unsigned: replay-only, singleton.
+        let o =
+            parse_args_from(a(&["replay", "r.jsonl", "--allow-unsigned", "--dry-run"])).unwrap();
+        assert!(o.replay_allow_unsigned);
+        assert!(parse_args_from(a(&["--jsonl", "--allow-unsigned"])).is_err());
+        assert!(parse_args_from(a(&[
+            "replay",
+            "r.jsonl",
+            "--allow-unsigned",
+            "--allow-unsigned"
+        ]))
+        .is_err());
+        assert!(parse_args_from(a(&["replay", "r.jsonl", "--allow-unsigne"])).is_err());
+        // --library: api-spec bool flag, singleton, typo refuse.
+        assert!(
+            validate_apispec_args(&a(&["in.json", "--library", "--sign-key", "k.hex"])).is_ok()
+        );
+        assert!(validate_apispec_args(&a(&["in.json", "--library", "--library"])).is_err());
+        assert!(validate_apispec_args(&a(&["in.json", "--libary"])).is_err());
+        assert!(HELP_TEXT.contains("--allow-unsigned"));
+        assert!(HELP_TEXT.contains("--library"));
+        // Evidence: compact keeps unsignedDev/libraryBound, terse ud/lb.
+        let result = json!({"steps":[],"stepsTotal":1,"stepsCompleted":1,
+            "specBound":false,"libraryBound":false,"unsignedDev":true});
+        let compacted = compact_replay_result(&result);
+        assert_eq!(compacted["unsignedDev"], json!(true));
+        let tersed = terse_replay_result(&result);
+        assert_eq!(tersed["ud"], json!(1));
+        assert!(tersed.get("lb").is_none());
+        let lib_result = json!({"steps":[],"stepsTotal":1,"stepsCompleted":1,
+            "specBound":true,"libraryBound":true,"unsignedDev":false});
+        assert_eq!(terse_replay_result(&lib_result)["lb"], json!(1));
+    }
+
+    #[test]
+    fn apispec10_revocations_cli_strict() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_args_from(a(&[
+            "replay",
+            "r.jsonl",
+            "--spec",
+            "s.json",
+            "--spec-pubkey",
+            "aa",
+            "--spec-revocations",
+            "rev.json",
+        ]))
+        .unwrap();
+        assert_eq!(o.replay_spec_revocations.as_deref(), Some("rev.json"));
+        for bad in [
+            a(&["--jsonl", "--spec-revocations", "rev.json"]),
+            a(&[
+                "replay",
+                "r.jsonl",
+                "--allow-unsigned",
+                "--spec-revocations",
+                "rev.json",
+            ]),
+            a(&[
+                "replay",
+                "r.jsonl",
+                "--spec",
+                "s.json",
+                "--spec-revocations",
+                "a.json",
+                "--spec-revocations",
+                "b.json",
+            ]),
+            a(&[
+                "replay",
+                "r.jsonl",
+                "--spec",
+                "s.json",
+                "--spec-revocation",
+                "rev.json",
+            ]),
+            a(&[
+                "replay",
+                "r.jsonl",
+                "--spec",
+                "s.json",
+                "--spec-revocations",
+            ]),
+        ] {
+            assert!(parse_args_from(bad).is_err());
+        }
+        assert!(validate_apispec_args(&a(&[
+            "--make-revocations",
+            "in.json",
+            "--sign-key",
+            "k.key"
+        ]))
+        .is_ok());
+        for bad in [
+            a(&["--make-revocations", "in.json"]),
+            a(&["--make-revocations", "in.json", "--sign-key"]),
+            a(&[
+                "in.json",
+                "--make-revocations",
+                "rev.json",
+                "--sign-key",
+                "k.key",
+            ]),
+            a(&[
+                "--make-revocations",
+                "in.json",
+                "--sign-key",
+                "k.key",
+                "extra",
+            ]),
+        ] {
+            assert!(validate_apispec_args(&bad).is_err(), "{bad:?}");
+        }
+        assert!(HELP_TEXT.contains("--spec-revocations"));
+        assert!(HELP_TEXT.contains("--make-revocations"));
+        let result = json!({"steps":[],"stepsTotal":1,"stepsCompleted":1,
+            "specBound":true,"revocationsChecked":true,"revocationIssuedAtUnix":1000,"revocationExpiresAtUnix":4600});
+        assert_eq!(
+            compact_replay_result(&result)["revocationsChecked"],
+            json!(true)
+        );
+        assert_eq!(
+            compact_replay_result(&result)["revocationIssuedAtUnix"],
+            json!(1000)
+        );
+        assert_eq!(terse_replay_result(&result)["rv"], json!(1));
+    }
+
+    #[test]
+    fn module_library_args_strict_and_help_never_executes() {
+        let a = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for ok in [
+            a(&["validate", "packet.json"]),
+            a(&["preview", "packet.json"]),
+            a(&["install", "packet.json"]),
+            a(&["list"]),
+            a(&["inspect", "india-timed-ticket"]),
+            a(&["verify", "india-timed-ticket"]),
+            a(&["verify", "--file", "packet.json"]),
+            a(&["enable", "india-timed-ticket"]),
+            a(&["disable", "india-timed-ticket"]),
+            a(&["remove", "india-timed-ticket"]),
+            a(&["kill-switch"]),
+            a(&[
+                "export",
+                "india-timed-ticket",
+                "--out",
+                "out.json",
+                "--consent",
+                "--preview-hash",
+                "abc",
+            ]),
+            a(&["example-ticket", "--out", "ticket.json"]),
+            a(&["consent", "grant", "--accept-free-library"]),
+            a(&[
+                "consent",
+                "grant",
+                "--accept-free-library",
+                "--at",
+                "1800000000",
+            ]),
+            a(&["consent", "revoke"]),
+            a(&["consent", "status"]),
+            a(&["record-success", "free-one", "--outcome", "success"]),
+            a(&["auto-contribute", "free-one"]),
+        ] {
+            assert!(validate_module_args(&ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            a(&["list", "extra"]),
+            a(&["validate"]),
+            a(&["validate", "a.json", "b.json"]),
+            a(&["verify", "id", "--file", "packet.json"]),
+            a(&["verify", "--file"]),
+            a(&["export", "id", "--out", "out.json", "--preview-hash", "abc"]),
+            a(&["export", "id", "--out", "out.json", "--consent"]),
+            a(&[
+                "export",
+                "id",
+                "--out",
+                "a.json",
+                "--out",
+                "b.json",
+                "--consent",
+                "--preview-hash",
+                "abc",
+            ]),
+            a(&["example-ticket", "--out=path"]),
+            a(&["list", "--bogus=s3cr3t"]),
+            a(&["consent", "grant"]),
+            a(&[
+                "consent",
+                "grant",
+                "--accept-free-library",
+                "--accept-free-library",
+            ]),
+            a(&["consent", "status", "extra"]),
+            a(&["record-success", "free-one"]),
+            a(&[
+                "record-success",
+                "free-one",
+                "--outcome",
+                "success",
+                "--outcome",
+                "failure",
+            ]),
+            a(&["auto-contribute", "free-one", "--bogus"]),
+        ] {
+            let err = validate_module_args(&bad).unwrap_err();
+            assert!(!err.contains("s3cr3t"), "{err}");
+        }
+        assert!(validate_library_args(&a(&["list"])).is_ok());
+        assert!(validate_library_args(&a(&["search", "ticket"])).is_ok());
+        assert!(validate_library_args(&a(&["install", "india-timed-ticket"])).is_ok());
+        assert!(validate_library_args(&a(&["proof", "india-timed-ticket"])).is_ok());
+        assert!(validate_library_args(&a(&["proof", "a", "b"])).is_err());
+        assert!(validate_library_args(&a(&["search", "a", "b"])).is_err());
+        assert!(validate_library_args(&a(&["list", "--bogus"])).is_err());
+        let opts = parse_args_from(a(&["module", "list"])).unwrap();
+        assert_eq!(opts.mode, Mode::Module);
+        assert_eq!(subcommand_args(&opts).map(|(n, _)| n), Some("module"));
+        assert!(help_requested(&a(&["list", "--help"])));
+        assert!(parse_args_from(a(&["--compact", "module", "list"])).is_err());
+        assert!(HELP_TEXT.contains("nexus module validate"));
+        assert!(HELP_TEXT.contains("nexus library list"));
+        assert!(validate_trust_args(&a(&[
+            "check",
+            "https://www.amazon.in",
+            "--brand",
+            "amazon",
+            "--action",
+            "payment"
+        ]))
+        .is_ok());
+        assert!(
+            validate_trust_args(&a(&["check", "https://x.example.com", "--bogus=s3cr3t"])).is_err()
+        );
+        assert!(validate_trust_args(&a(&["compare"])).is_err());
+        assert!(validate_trust_args(&a(&["registry", "add", "https://shop.example.com"])).is_err());
+        assert!(validate_trust_args(&a(&[
+            "override",
+            "grant",
+            "https://shop.example.com",
+            "--action",
+            "payment"
+        ]))
+        .is_err());
+        let opts = parse_args_from(a(&["trust", "registry", "list"])).unwrap();
+        assert_eq!(opts.mode, Mode::Trust);
+        assert!(HELP_TEXT.contains("nexus trust check"));
+        assert!(validate_tatkal_args(&a(&["plan", "--file", "plan.json"])).is_ok());
+        assert!(validate_tatkal_args(&a(&["plan", "--file", "plan.json", "--approve"])).is_err());
+        assert!(validate_tatkal_args(&a(&[
+            "plan",
+            "--file",
+            "plan.json",
+            "--approve",
+            "--confirm"
+        ]))
+        .is_ok());
+        assert!(validate_tatkal_args(&a(&["simulate", "--users", "1000"])).is_ok());
+        assert!(validate_tatkal_args(&a(&["simulate", "--bogus=s3cr3t"])).is_err());
+        assert!(validate_tatkal_args(&a(&["status"])).is_err());
+        assert!(validate_tatkal_args(&a(&["status", "--plan-id", "p1", "extra"])).is_err());
+        let opts = parse_args_from(a(&["tatkal", "simulate"])).unwrap();
+        assert_eq!(opts.mode, Mode::Tatkal);
+        assert!(HELP_TEXT.contains("nexus tatkal plan"));
     }
 }

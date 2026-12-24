@@ -4,7 +4,8 @@ fail-closed (rc2, koi side-effect nahi), valid calls pehle jaise.
 Binary: reports/cargo-target-native/release/nexus, isolated HOME."""
 import json, os, subprocess, sys, tempfile
 
-B = os.path.expanduser("~/workspace/project-incoming/reports/cargo-target-native/release/nexus")
+B = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 home = tempfile.mkdtemp(prefix="cli-strict-")
 env = {**os.environ, "HOME": home}
 cases = [
