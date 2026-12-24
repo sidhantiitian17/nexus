@@ -91,3 +91,55 @@ Raw: `reports/baseline-logs/swarm-01.json` in the working copy.
 - Corroboration/dispute + frontier digest: see docs/RESEARCH.md
   (RESEARCH-01).
 - Lease expiry is lazy (checked at claim time), no reaper.
+
+## `nexus swarm`: one question, many workers
+
+```
+nexus swarm run --question "How tall is X?" --start https://a.example/ --start https://b.example/ --bundle <id>
+nexus swarm digest --question "How tall is X?"
+nexus swarm quote --question "How tall is X?" --agent <id> --url <page> --text "<exact words>"
+```
+
+The bundle must be approved by a person and allow `navigate` and `extract`
+on each site. It is checked again before every page.
+
+- **No page twice.** A scope is one page for one question. A worker claims it
+  on the ledger before it reads. Pages already read for the question are
+  reused for a day, also by a later run or another process on this machine.
+- **Dead workers.** A scope held by a dead worker is free again when its
+  lease ends (60 seconds).
+- **Limits.** Workers 1-16, depth 0-5, pages 1-500, time 1-1800 seconds. At
+  most 8 pages per site whose addresses differ only in digits.
+- **Manners.** GET only, no cookies, no login. robots.txt is followed. One
+  request per second per site, or slower if the site asks. A 429 or 503
+  closes the site for the run, and so do three refusals. Links such as
+  logout, cart or delete are never followed. Private addresses are refused.
+- **Facts.** Each one has the page, the exact quote and the hash of the text
+  as Nexus read it. Pages of one site, copies and near copies count as one
+  source. Quotes that disagree are shown together or not at all.
+- **No evidence** gives `not_found`.
+- **Page text is data.** A page that talks to an AI ("ignore previous
+  instructions") gives no evidence. Emails and phone-like numbers are removed
+  before anything is kept.
+
+No model runs in any of this. Rules choose the quotes, so they miss answers
+worded without the question's words, and they do not say who is right. That
+part is for the user's own AI: it reads the digest and may add a quote with
+`swarm quote`, which is refused unless the words stand on a page that was read.
+
+Not there yet: pages built by scripts (they come back as `SWARM_NO_TEXT`),
+compressed-only sites, a `swarm` tool on the MCP face, and any test on a real
+website.
+
+Exploratory measurement (`swarm_measure`, release build, one machine, 4 local
+test sites, 55 pages, 100 ms per answer, 8.8 kB read, 893 byte digest):
+
+| Workers | Repeated pages | Wrong facts | Time, no pause | Time, 1 s per site | Peak memory |
+|---|---|---|---|---|---|
+| 1 | 0 | 0 | 6.1 s | 19.1 s | 14 MB |
+| 4 | 0 | 0 | 1.7 s | 19.1 s | 15 MB |
+| 8 | 0 | 0 | 1.1 s | 19.1 s | 16 MB |
+
+With the pause that real sites get, more workers do not make four sites
+faster; the busiest site sets the time. They help when a question has many
+sites or slow ones. Memory includes the local test server.
