@@ -79,6 +79,9 @@ pub struct Output {
     pub rows: Vec<Row>,
     pub kept: Vec<String>,
     pub notes: Vec<String>,
+    /// What the formulas of an Excel file come to, when they were worked out.
+    #[serde(default)]
+    pub results: Vec<Row>,
     /// Labels of places the person left empty.
     pub empty: Vec<String>,
     /// Ids of places the AI is not sure about.

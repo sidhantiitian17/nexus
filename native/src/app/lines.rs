@@ -542,3 +542,83 @@ pub fn apply(
     }
     Ok(out)
 }
+
+/// What Word keeps beside the text of one content control.
+#[derive(Default)]
+struct Control {
+    placeholder: Option<(usize, usize)>,
+    /// `w14:checked`, and where its value stands.
+    checked: Option<(usize, usize)>,
+    /// `PlaceholderText` styles of its runs.
+    grey: Vec<(usize, usize)>,
+    text: String,
+}
+
+fn controls(xml: &str) -> Result<Vec<Control>, Fail> {
+    let mut out: Vec<Control> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut in_text = false;
+    for tok in scan(xml)? {
+        match tok {
+            Tok::Open {
+                name: "w:sdt",
+                empty: false,
+                ..
+            } => {
+                open.push(out.len());
+                out.push(Control::default());
+            }
+            Tok::Close { name: "w:sdt", .. } => {
+                open.pop();
+            }
+            Tok::Open {
+                name,
+                start,
+                end,
+                empty,
+            } => {
+                let Some(c) = open.last().map(|i| &mut out[*i]) else {
+                    continue;
+                };
+                match name {
+                    "w:showingPlcHdr" if empty => c.placeholder = Some((start, end)),
+                    "w14:checked" if empty => c.checked = Some((start, end)),
+                    "w:rStyle" if empty && xml[start..end].contains("\"PlaceholderText\"") => {
+                        c.grey.push((start, end));
+                    }
+                    "w:t" => in_text = !empty,
+                    _ => {}
+                }
+            }
+            Tok::Close { name: "w:t", .. } => in_text = false,
+            Tok::Text { start, end } if in_text => {
+                for i in &open {
+                    out[*i].text.push_str(&xml[start..end]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// A content control says beside its text whether it still shows a hint and
+/// whether its box is ticked. Word goes by that, so it follows the new text.
+pub fn settle_controls(old: &str, new: String) -> Result<String, Fail> {
+    let (before, now) = (controls(old)?, controls(&new)?);
+    if before.len() != now.len() {
+        return Ok(new); // a rewrite took a line out: nothing was filled in place
+    }
+    let mut edits = Vec::new();
+    for (_, c) in before.iter().zip(&now).filter(|(a, b)| a.text != b.text) {
+        if let Some((s, e)) = c.placeholder {
+            edits.push((s, e, String::new()));
+            edits.extend(c.grey.iter().map(|g| (g.0, g.1, String::new())));
+        }
+        if let Some((s, e)) = c.checked {
+            let on = u8::from(c.text.contains('☒'));
+            edits.push((s, e, format!("<w14:checked w14:val=\"{on}\"/>")));
+        }
+    }
+    Ok(splice(&new, edits))
+}

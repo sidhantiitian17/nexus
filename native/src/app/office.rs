@@ -6,7 +6,7 @@
 
 use super::lines::{self, Change, Dialect, Line};
 use super::package::Package;
-use super::sheet::{self, Sheet, Value as CellValue};
+use super::sheet::{self, Sheet, Styles, Value as CellValue};
 use super::{blanks, xml, Fail};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,6 +61,7 @@ pub struct Doc {
     pkg: Package,
     parts: Vec<TextPart>,
     sheets: Vec<Sheet>,
+    styles: Styles,
     title: Option<String>,
 }
 
@@ -112,6 +113,7 @@ impl Doc {
             kind,
             parts: Vec::new(),
             sheets: Vec::new(),
+            styles: Styles::read(&pkg)?,
             title: None,
             pkg,
         };
@@ -239,6 +241,10 @@ impl Doc {
                     let mut o = json!({"id": id, "text": c.text});
                     if c.formula {
                         o["formula"] = json!(true);
+                    } else if self.styles.locked(s, c) {
+                        o["locked"] = json!(true);
+                    } else if c.number {
+                        o["number"] = json!(true);
                     } else if c.text.trim().is_empty() {
                         o = json!({"id": id, "empty": true});
                     }
@@ -266,13 +272,16 @@ impl Doc {
                 } else {
                     o.insert("text".into(), json!(line.text()));
                 }
-                let holes: usize = line
-                    .pieces
-                    .iter()
-                    .map(|p| blanks::find(&p.text).len())
-                    .sum();
+                let texts: Vec<String> = line.pieces.iter().map(|p| p.text.clone()).collect();
+                let (holes, boxes) = blanks::count(&texts);
                 if holes > 0 {
                     o.insert("blanks".into(), json!(holes));
+                }
+                if boxes > 0 {
+                    o.insert("boxes".into(), json!(boxes));
+                }
+                if let Some(c) = blanks::choices(&line.text()) {
+                    o.insert("choose".into(), json!(c));
                 }
                 if let Some((t, r, c)) = line.cell {
                     o.insert("cell".into(), json!(format!("table {t} row {r} col {c}")));
@@ -300,6 +309,35 @@ impl Doc {
         out
     }
 
+    /// Every formula cell: its name for a person, and its stored result.
+    pub fn formulas(&self) -> Vec<Row> {
+        let mut out = Vec::new();
+        for s in &self.sheets {
+            for c in s.cells.iter().filter(|c| c.formula) {
+                let id = format!("{}!{}", s.name, sheet::cell_name(c.at));
+                let label = s.label(c.at);
+                out.push(Row {
+                    place: if label.is_empty() {
+                        id.clone()
+                    } else {
+                        format!("{label} ({id})")
+                    },
+                    id,
+                    value: sheet::shown(&c.text, self.styles.is_date(c)),
+                });
+            }
+        }
+        out
+    }
+
+    /// Does a formula fetch from another file, a server or a program?
+    pub fn reaches_out(&self) -> bool {
+        self.pkg
+            .names()
+            .any(|n| n.starts_with("xl/externalLinks/") || n == "xl/connections.xml")
+            || self.sheets.iter().any(Sheet::fetches)
+    }
+
     /// What Nexus did not and cannot change in this file.
     fn notes(&self) -> Vec<String> {
         let count = |start: &str| {
@@ -317,6 +355,12 @@ impl Doc {
         let charts = count(&format!("{dir}/charts/chart"));
         if charts > 0 && self.kind != Kind::Excel {
             out.push(format!("{charts} chart mein purana data hi hai"));
+        }
+        if charts > 0 && self.kind == Kind::Excel {
+            out.push("chart file khulne par naye number lega".into());
+        }
+        if count("xl/pivotCache/pivotCacheDefinition") > 0 {
+            out.push("Pivot table mein purana data hai: Excel mein Refresh All dabayein".into());
         }
         if count(&format!("{dir}/diagrams/data")) > 0 {
             out.push("SmartArt ka text nahi badla".into());
@@ -456,6 +500,10 @@ impl Doc {
             }
             for t in texts {
                 clean_text(&t).map_err(|f| f.at(id))?;
+                let t = match (&change, mode) {
+                    (Change::Pieces(p), Mode::Form) => shown(p),
+                    _ => t,
+                };
                 rows.push(Row {
                     id: id.clone(),
                     place: self.place_name(*p, *i),
@@ -475,6 +523,7 @@ impl Doc {
         for (part, mut change) in self.parts.iter().zip(changes) {
             if change.iter().any(Option::is_some) {
                 let new = lines::apply(&part.xml, self.dialect(), &part.lines, &mut change)?;
+                let new = lines::settle_controls(&part.xml, new)?;
                 out.insert(part.part.clone(), new);
             }
         }
@@ -500,7 +549,8 @@ impl Doc {
         let part = &self.parts[p];
         let line = &part.lines[i];
         let own = line.text();
-        let label = if !own.trim().is_empty() {
+        let bare = blanks::find(&own).iter().map(|r| r.len()).sum::<usize>() == own.trim().len();
+        let label = if !bare {
             let mut t = own.clone();
             for r in blanks::find(&own).into_iter().rev() {
                 t.replace_range(r, "…");
@@ -553,7 +603,7 @@ impl Doc {
             };
             let s = &self.sheets[n];
             let old = s.cell(at);
-            if old.is_some_and(|c| c.formula) {
+            if s.in_array(at) || old.is_some_and(|c| c.formula) {
                 return Err(Fail::new(
                     "FORMULA_KEPT",
                     "This cell holds a formula: fill the cells it adds up instead",
@@ -567,9 +617,20 @@ impl Doc {
                 )
                 .at(id));
             }
+            if old.is_some_and(|c| self.styles.locked(s, c)) {
+                return Err(Fail::new(
+                    "CELL_LOCKED",
+                    "The maker of this sheet locked the cell: fill the open cells and tell the person",
+                )
+                .at(id));
+            }
             let text = old.map_or("", |c| c.text.as_str());
+            let mut was = String::new();
             let value = if let Some(n) = v.get("number") {
-                if mode == Mode::Form && !text.trim().is_empty() {
+                let replace = v.get("replace") == Some(&json!(true));
+                if replace && old.is_some_and(|c| c.number) {
+                    was = format!(", pehle: {}", text.trim());
+                } else if mode == Mode::Form && !text.trim().is_empty() {
                     return Err(blanks::fill(&[text.to_string()], &[None])
                         .err()
                         .unwrap_or_else(bad_value)
@@ -594,9 +655,9 @@ impl Doc {
             rows.push(Row {
                 id: id.clone(),
                 place: if label.is_empty() {
-                    id.clone()
+                    format!("{id}{was}")
                 } else {
-                    format!("{label} ({id})")
+                    format!("{label} ({id}){was}")
                 },
                 value: match &value {
                     CellValue::Text(t) | CellValue::Number(t) => t.clone(),
@@ -610,6 +671,19 @@ impl Doc {
             Vec::new(),
         ))
     }
+}
+
+/// The pieces as a person reads them: a break between two words is a space.
+fn shown(pieces: &[String]) -> String {
+    let mut out = String::new();
+    for p in pieces {
+        let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+        if word(out.chars().last()) && word(p.chars().next()) {
+            out.push(' ');
+        }
+        out.push_str(p);
+    }
+    out
 }
 
 fn bad_value() -> Fail {

@@ -328,6 +328,7 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
         // Caller input: a corrected request is a new request.
         // nexus app. Nothing was written when one of these comes back.
         "BLANKS_DO_NOT_MATCH"
+        | "CELL_LOCKED"
         | "FACT_UNKNOWN"
         | "FILE_UNKNOWN"
         | "FORMULA_KEPT"
@@ -355,6 +356,7 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "Read the reply, act on the person's words, then go on with the plan.",
         ),
         "PERSON_MUST_APPROVE_ELSEWHERE"
+        | "PERSON_ONLY"
         | "PERSON_SAID_NO" => spec(
             false,
             "go_on_without_step",

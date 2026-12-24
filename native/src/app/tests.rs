@@ -276,6 +276,11 @@ fn an_excel_form_keeps_styles_and_formulas_and_recalculates() {
             "VALUE_NOT_UNDERSTOOD",
         ),
         ("Nowhere!B3", json!("1"), "PLACE_UNKNOWN"),
+        (
+            "Price & Bid!A3",
+            json!({"number": 5, "replace": true}),
+            "NO_EMPTY_PLACE",
+        ),
     ] {
         let e = d
             .fill(Mode::Form, &fills(json!({id: v})), &[], &[])
@@ -310,4 +315,196 @@ fn the_same_fill_gives_the_same_bytes() {
     let f = fills(json!({"d.3": "x"}));
     let a = d.fill(Mode::Form, &f, &[], &[]).unwrap().bytes;
     assert_eq!(a, d.fill(Mode::Form, &f, &[], &[]).unwrap().bytes);
+}
+
+fn form_code(d: &Doc, f: Value) -> String {
+    match d.fill(Mode::Form, &fills(f), &[], &[]) {
+        Ok(o) => part(&o.bytes, "word/document.xml"),
+        Err(e) => e.code.to_string(),
+    }
+}
+
+#[test]
+fn ruled_gaps_and_labels_on_one_line_each_take_their_own_value() {
+    let gap = "Date of incorporation          (enclose proof)";
+    let two = "<w:p><w:r><w:t>Place: </w:t><w:br/><w:t>Date:</w:t></w:r></w:p>";
+    let d = Doc::open(&docx(&format!("{}{two}", p(gap))), Kind::Word).unwrap();
+    let v = d.view(0);
+    assert_eq!(v["places"][0]["blanks"], 1);
+    assert_eq!(v["places"][1]["blanks"], 2);
+    let xml = form_code(&d, json!({"d.1": "1 May 2019", "d.2": ["Devgaon", null]}));
+    assert!(
+        xml.contains("incorporation 1 May 2019 (enclose proof)"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("Place: Devgaon<") && xml.contains(">Date:<"),
+        "{xml}"
+    );
+    // One value cannot say which of the two it means.
+    assert_eq!(
+        form_code(&d, json!({"d.2": "Devgaon"})),
+        "BLANKS_DO_NOT_MATCH"
+    );
+}
+
+#[test]
+fn boxes_and_yes_no_cells_take_a_choice_and_nothing_else() {
+    let body = format!(
+        "{}{}{}",
+        p("Type: ☐ Firm ☐ Company"),
+        p("Yes / No"),
+        p("☐ I hereby declare that all facts are true")
+    );
+    let d = Doc::open(&docx(&body), Kind::Word).unwrap();
+    assert_eq!(d.view(0)["places"][0]["boxes"], 2);
+    assert_eq!(d.view(0)["places"][1]["choose"], json!(["Yes", "No"]));
+    let xml = form_code(&d, json!({"d.1": [null, "yes"], "d.2": "no"}));
+    assert!(xml.contains("Type: ☐ Firm ☒ Company"), "{xml}");
+    assert!(xml.contains(">No<") && !xml.contains("Yes / No"), "{xml}");
+    assert_eq!(
+        form_code(&d, json!({"d.1": ["Asha", null]})),
+        "VALUE_NOT_UNDERSTOOD"
+    );
+    assert_eq!(
+        form_code(&d, json!({"d.2": "Perhaps"})),
+        "VALUE_NOT_UNDERSTOOD"
+    );
+    // A declaration is the person's own act.
+    assert_eq!(form_code(&d, json!({"d.3": "yes"})), "PERSON_ONLY");
+}
+
+#[test]
+fn a_content_control_stops_being_a_placeholder_once_it_is_filled() {
+    let control = |props: &str, run: &str, text: &str| {
+        format!("<w:sdt><w:sdtPr>{props}</w:sdtPr><w:sdtContent><w:r>{run}<w:t>{text}</w:t></w:r></w:sdtContent></w:sdt>")
+    };
+    let hint = "<w:rPr><w:rStyle w:val=\"PlaceholderText\"/></w:rPr>";
+    let ask = "Click or tap here to enter text.";
+    let tick = "<w14:checkbox><w14:checked w14:val=\"0\"/></w14:checkbox>";
+    let body = format!(
+        "<w:p><w:r><w:t>Contact: </w:t></w:r>{}</w:p><w:p><w:r><w:t>Other: </w:t></w:r>{}</w:p><w:p>{}<w:r><w:t> MSME</w:t></w:r></w:p>",
+        control("<w:showingPlcHdr/><w:text/>", hint, ask),
+        control("<w:showingPlcHdr/><w:text/>", hint, ask),
+        control(tick, "", "☐")
+    );
+    let d = Doc::open(&docx(&body), Kind::Word).unwrap();
+    let xml = form_code(&d, json!({"d.1": "Asha Rao", "d.3": "yes"}));
+    assert!(xml.contains("<w:sdtPr><w:text/></w:sdtPr><w:sdtContent><w:r><w:rPr></w:rPr><w:t xml:space=\"preserve\">Asha Rao</w:t>"), "{xml}");
+    assert_eq!(
+        xml.matches("<w:showingPlcHdr/>").count(),
+        1,
+        "the unfilled one stays"
+    );
+    assert!(
+        xml.contains("<w14:checked w14:val=\"1\"/>") && xml.contains("☒"),
+        "{xml}"
+    );
+}
+
+#[test]
+fn one_blank_in_two_formats_takes_one_value_and_a_bare_blank_is_named_by_its_row() {
+    let body = "<w:p><w:r><w:t>I, </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>____</w:t></w:r><w:r><w:t>______, agree</w:t></w:r></w:p>\
+        <w:tbl><w:tr><w:tc><w:p><w:r><w:t>PAN</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>(to be filled)</w:t></w:r></w:p></w:tc></w:tr></w:tbl>";
+    let d = Doc::open(&docx(body), Kind::Word).unwrap();
+    assert_eq!(d.view(0)["places"][0]["blanks"], 1);
+    let f = fills(json!({"d.1": "Asha", "d.3": "x"}));
+    let out = d.fill(Mode::Form, &f, &[], &[]).unwrap();
+    assert_eq!(out.rows[0].value, "I, Asha, agree");
+    assert_eq!(out.rows[1].place, "PAN");
+}
+
+/// A CA's sheet in small: inputs, a rate, a formula, an array formula with
+/// its stored results, a locked cell and a date.
+fn ca_sheet() -> Vec<u8> {
+    let sheet = "<worksheet><sheetData>\
+        <row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Sales</t></is></c><c r=\"B1\" s=\"1\"><v>0</v></c><c r=\"C1\" s=\"1\"/></row>\
+        <row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>Rate</t></is></c><c r=\"B2\"><v>0.3</v></c><c r=\"C2\"/></row>\
+        <row r=\"3\"><c r=\"A3\" t=\"inlineStr\"><is><t>Tax</t></is></c><c r=\"B3\"><f>B1*Rate</f><v>777</v></c>\
+        <c r=\"D3\" t=\"str\"><f>IF(B1&gt;0,\"Due\",\"Nil\")</f><v>Nil</v></c></row>\
+        <row r=\"4\"><c r=\"B4\"><f t=\"array\" ref=\"B4:B6\">B1:B3*2</f><v>881</v></c></row>\
+        <row r=\"5\"><c r=\"B5\"><v>882</v></c></row>\
+        <row r=\"7\"><c r=\"A7\" t=\"inlineStr\"><is><t>Per rupee</t></is></c><c r=\"B7\" t=\"e\"><f>B3/C1</f><v>#DIV/0!</v></c></row>\
+        </sheetData><sheetProtection sheet=\"1\"/></worksheet>";
+    zip_stored(&[
+        ("xl/workbook.xml", b"<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"Tax\" sheetId=\"1\" r:id=\"r1\"/></sheets><definedNames><definedName name=\"Rate\">Tax!$B$2</definedName></definedNames></workbook>"),
+        ("xl/_rels/workbook.xml.rels", b"<Relationships><Relationship Id=\"r1\" Type=\"x/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>"),
+        ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+        ("xl/charts/chart1.xml", b"<c:chart><c:v>777</c:v></c:chart>"),
+        ("xl/pivotCache/pivotCacheDefinition1.xml", b"<x/>"),
+        ("xl/styles.xml", b"<styleSheet><cellStyleXfs><xf/></cellStyleXfs><cellXfs><xf numFmtId=\"0\"/><xf numFmtId=\"14\"><protection locked=\"0\"/></xf></cellXfs></styleSheet>"),
+    ])
+}
+
+#[test]
+fn an_array_formula_is_kept_whole_and_no_old_result_survives() {
+    let d = Doc::open(&ca_sheet(), Kind::Excel).unwrap();
+    let kept = |id: &str| {
+        let e = d
+            .fill(Mode::Form, &fills(json!({id: {"number": 5}})), &[], &[])
+            .err();
+        e.unwrap().code
+    };
+    // B5 has only a stored result, B6 is not even in the file.
+    for id in ["Tax!B3", "Tax!B4", "Tax!B5", "Tax!B6"] {
+        assert_eq!(kept(id), "FORMULA_KEPT", "{id}");
+    }
+    let f = fills(json!({"Tax!C1": {"number": 100}}));
+    let out = d.fill(Mode::Form, &f, &[], &[]).unwrap();
+    let xml = part(&out.bytes, "xl/worksheets/sheet1.xml");
+    for old in ["777", "881", "882", "Nil</v>", "#DIV/0!"] {
+        assert!(!xml.contains(old), "{old} is still there: {xml}");
+    }
+    for f in [
+        "<f>B1*Rate</f>",
+        "<f t=\"array\" ref=\"B4:B6\">B1:B3*2</f>",
+        "<c r=\"D3\"><f>IF(",
+    ] {
+        assert!(xml.contains(f), "{f}: {xml}");
+    }
+    assert!(part(&out.bytes, "xl/workbook.xml").contains("fullCalcOnLoad=\"1\""));
+    assert!(
+        out.notes.iter().any(|n| n.contains("chart"))
+            && out.notes.iter().any(|n| n.contains("Pivot"))
+    );
+}
+
+#[test]
+fn a_printed_number_changes_only_when_asked_and_the_person_sees_the_old_one() {
+    let d = Doc::open(&ca_sheet(), Kind::Excel).unwrap();
+    let go = |v: Value| d.fill(Mode::Form, &fills(json!({"Tax!B1": v})), &[], &[]);
+    assert_eq!(
+        go(json!({"number": 5})).err().unwrap().code,
+        "NO_EMPTY_PLACE"
+    );
+    let out = go(json!({"number": 5, "replace": true})).unwrap();
+    assert_eq!(out.rows[0].place, "Sales (Tax!B1), pehle: 0");
+    // Words, formulas and locked cells stay, with or without `replace`.
+    for (id, code) in [
+        ("Tax!A1", "CELL_LOCKED"),
+        ("Tax!B3", "FORMULA_KEPT"),
+        ("Tax!B2", "CELL_LOCKED"),
+        ("Tax!C2", "CELL_LOCKED"),
+    ] {
+        let e = d.fill(
+            Mode::Form,
+            &fills(json!({id: {"number": 5, "replace": true}})),
+            &[],
+            &[],
+        );
+        assert_eq!(e.err().unwrap().code, code, "{id}");
+    }
+    let v = d.view(0);
+    let cell = |id: &str| {
+        v["places"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(cell("Tax!B2")["locked"], true);
+    assert_eq!(cell("Tax!B1")["number"], true);
+    assert_eq!(cell("Tax!B5")["formula"], true);
 }

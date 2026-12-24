@@ -8,6 +8,7 @@
 use super::job::{Ask, Entry, InFile, Output, Status, Step, StepState, Store, MAX_FILES};
 use super::office::{Doc, Kind, Mode, Row};
 use super::private::{Fact, Shield};
+use super::recalc;
 use super::{io_fail, now_ms, write_new, write_private, Fail};
 use crate::{docgen, human_approval};
 use serde_json::{json, Map, Value};
@@ -627,8 +628,26 @@ fn act(
             }
             let name = arg("output");
             write_private(&dir.join("out").join(&name), &filled.bytes)?;
-            let reply = json!({"done": true, "output": name, "filled": filled.rows.len(),
+            let mut reply = json!({"done": true, "output": name, "filled": filled.rows.len(),
                                "leftEmpty": empty, "oldLinesKept": filled.kept.len()});
+            let mut results = Vec::new();
+            if kind == Kind::Excel {
+                let checked = recalc::check(&filled.bytes);
+                if !checked.note.is_empty() {
+                    notes.push(checked.note);
+                    // A result can give a private value away, so the AI gets
+                    // only the names of the cells that end in an error.
+                    reply["formulas"] =
+                        json!({"workedOut": checked.rows.len(), "errors": checked.errors});
+                }
+                if !checked.errors.is_empty() {
+                    notes.push(format!(
+                        "In khaano mein galti aa rahi hai: {}",
+                        checked.errors.join(", ")
+                    ));
+                }
+                results = checked.rows;
+            }
             Ok((
                 reply,
                 Some(Made::Output(Output {
@@ -638,6 +657,7 @@ fn act(
                     rows: filled.rows,
                     kept: filled.kept,
                     notes,
+                    results,
                     empty,
                     unsure,
                 })),
@@ -682,6 +702,7 @@ fn act(
                     rows,
                     kept: Vec::new(),
                     notes: Vec::new(),
+                    results: Vec::new(),
                     empty,
                     unsure: Vec::new(),
                 })),

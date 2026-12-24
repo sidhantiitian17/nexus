@@ -414,6 +414,68 @@ fn a_tender_pack_is_filled_and_the_ai_never_sees_a_private_value() {
     assert!(state["facts"].to_string().contains("Turnover 2025-26"));
 }
 
+/// A made-up computation of income: inputs, shared and array formulas, named
+/// cells, a chart, a protected sheet (tests/fixtures/ca-sheet.xlsx).
+#[test]
+fn a_sheet_with_formulas_is_filled_and_its_results_go_to_the_person_only() {
+    const SALES: &str = "5012345";
+    let app = App::start(ONLY_NEXUS);
+    let facts = json!([{"name": "Sales", "value": SALES}]);
+    assert_eq!(app.page("POST", "/api/facts", &facts).0, 200);
+    let files = [app.upload("computation.xlsx", include_bytes!("fixtures/ca-sheet.xlsx"))];
+    let job = app.job("Computation bhar do", &files, false);
+    let mut ai = app.agent(&job);
+    let view = ai.ok("app_read", json!({"file": "f1"}));
+    let cell = |id: &str| {
+        let all = view["places"].as_array().unwrap();
+        all.iter().find(|p| p["id"] == id).unwrap().clone()
+    };
+    assert_eq!(cell("Depreciation!H3")["formula"], true);
+    assert_eq!(cell("Inputs!B7")["number"], true);
+    assert_eq!(cell("Tax!A2")["locked"], true);
+    ai.ok(
+        "app_plan",
+        json!({"title": "Computation", "steps": [{"action": "fill_form", "file": "f1", "output": "bhara.xlsx"}]}),
+    );
+    let run = |fills: Value| json!({"step": "1", "fills": fills});
+    for (id, code) in [
+        ("Inputs!B8", "FORMULA_KEPT"),
+        ("Depreciation!H4", "FORMULA_KEPT"),
+        ("Tax!A2", "CELL_LOCKED"),
+    ] {
+        ai.refused(
+            "app_run",
+            run(json!({id: {"number": 1, "replace": true}})),
+            code,
+        );
+    }
+    let done = ai.ok(
+        "app_run",
+        run(
+            json!({"Inputs!B3": {"number": "{{Sales}}"}, "Inputs!B4": {"number": 12345},
+                   "Inputs!B7": {"number": 10, "replace": true}}),
+        ),
+    );
+    ai.ok("app_finish", json!({"summary": "ho gaya"}));
+    let out = app.see(&job)["outputs"][0].clone();
+    let results = out["results"].as_array().unwrap();
+    if results.is_empty() {
+        assert!(
+            out["notes"].to_string().contains("jaanche nahi gaye"),
+            "{out}"
+        );
+    } else {
+        // 5012345 - 12345 + 10
+        let of = |id: &str| results.iter().find(|r| r["id"] == id).unwrap()["value"].clone();
+        assert_eq!(of("Inputs!B8"), "5000010");
+        assert_eq!(of("Tax!B8"), "Payable");
+        assert_eq!(done["formulas"]["errors"], json!([]));
+    }
+    for v in [SALES, "5000010", "1500003"] {
+        assert!(!ai.heard.contains(v), "the AI saw {v}");
+    }
+}
+
 #[test]
 fn eight_jobs_together_keep_their_files_and_values_apart() {
     let app = App::start(ONLY_NEXUS);

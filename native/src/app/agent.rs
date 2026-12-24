@@ -72,7 +72,8 @@ const TOOLS: &[Tool] = &[
                 "fills",
                 "object",
                 "fill_form and rewrite: place id to value. A string is the text; a list gives one text per blank (form) or per piece (rewrite), null leaves a blank empty; \
-                 {\"lines\":[..]} repeats a line, {\"remove\":true} takes it out (rewrite); {\"number\":5} is a number (Excel)",
+                `boxes` are tick boxes and take yes or no; `choose` takes one of its answers; \
+                 {\"lines\":[..]} repeats a line, {\"remove\":true} takes it out (rewrite); {\"number\":5} is a number (Excel), and {\"number\":5,\"replace\":true} changes a cell marked `number`; formulas and locked cells never change",
             ),
             ("keep", "array", "rewrite: ids of lines that stay as they are"),
             ("longOk", "array", "Ids whose text may be longer than `max`; the person is told"),

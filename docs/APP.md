@@ -19,7 +19,7 @@ insaan dekh kar haan kare. Bharna, naapna aur jaanchna Nexus (Rust) karta hai; s
 
 | Step | Kya karta hai | Poochhta hai? |
 | --- | --- | --- |
-| `fill_form` | Word, Excel, PPT form ki khaali jagah bharna. Chhape shabd aur formula nahi badal sakte. | nahi |
+| `fill_form` | Word, Excel, PPT form ki khaali jagah bharna. Chhape shabd, formula aur band khaane nahi badal sakte. | nahi |
 | `rewrite` | Wahi design, naya text. Har purani line par faisla zaroori, warna `LINES_FORGOTTEN`. | nahi |
 | `new_file` | Bina template nayi file (docgen) | nahi |
 | `open_path` | Home folder ki ek aur file padhna | haan |
@@ -33,8 +33,20 @@ wale raaste se ([HUMAN-APPROVAL.md](HUMAN-APPROVAL.md)).
 
 File kholkar sirf text ki jagah badli jaati hai. Tasveer, master, chart aur baaki hisse ke packed bytes
 waise hi copy hote hain. Taiyaar file dobara padhi jaati hai: text ke alawa kuch bhi alag ho toh file
-phenk di jaati hai (`FORMAT_CHECK_FAILED`). Excel mein formula ka purana result hatta hai aur file
-khulte hi Excel dobara hisaab karta hai.
+phenk di jaati hai (`FORMAT_CHECK_FAILED`).
+
+**Form ki khaali jagah:** `____`, `.....`, `[...]`, `(to be filled)`, lambi khaali lakeer, ek line ke do
+label, tick box (haan ya nahi), "Yes / No" wala khaana, aur Word ka "Click or tap here" wala box.
+Jis box ki line mein declaration ho use sirf insaan tick karta hai (`PERSON_ONLY`).
+"Strike out whichever is not applicable" aur dropdown abhi insaan ke liye chhoot jaate hain.
+
+**Excel aur formula:** formula kabhi nahi badalta, array formula ka koi hissa bhi nahi (`FORMULA_KEPT`).
+Pehle se likha number sirf `replace` maangne par badalta hai aur page par "pehle: ..." dikhta hai. Protected
+sheet ka band khaana band rehta hai (`CELL_LOCKED`). Har formula ka purana result hatta hai aur file khulte
+hi Excel dobara hisaab karta hai. Computer par LibreOffice ho toh Nexus usse nateeje nikalwa kar page par
+dikhata hai, `#DIV/0!` jaisi galti ke saath; AI ko sirf galti wale khaane ka naam milta hai. LibreOffice na
+ho, ya file bahar se data leti ho, toh page saaf kehta hai ki nateeje jaanche nahi gaye. Asli Microsoft
+Excel mein test nahi hua. Pivot table ko Refresh All chahiye.
 
 ## AI ko kya dikhta hai
 

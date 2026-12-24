@@ -20,6 +20,7 @@ mod lines;
 mod office;
 mod package;
 mod private;
+mod recalc;
 mod sheet;
 mod steps;
 mod web;

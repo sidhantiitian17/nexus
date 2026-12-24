@@ -186,6 +186,9 @@ function outputView(j, o) {
       j.status === "done" ? button("Download", () => take(j, o), true) : null),
     el("table", {}, el("tbody", {}, ...o.rows.map(row))),
     o.empty.length ? el("p", { className: "bad", textContent: `Khaali chhoda: ${o.empty.join(", ")}` }) : null,
+    o.results && o.results.length ? el("details", { open: true }, el("summary", { textContent: `Formula ke nateeje: ${o.results.length}` }),
+      el("table", {}, el("tbody", {}, ...o.results.map((r) => el("tr", { className: r.value.startsWith("#") ? "look" : "" },
+        el("th", { textContent: r.place }), el("td", { textContent: r.value })))))) : null,
     list("Purani lines jo waisi hi hain", o.kept),
     ...o.notes.map((n) => el("p", { className: "quiet", textContent: n })));
 }
