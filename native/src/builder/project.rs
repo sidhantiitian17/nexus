@@ -61,9 +61,7 @@ impl Project {
     pub fn path(&self, file: &str) -> Result<PathBuf, Fail> {
         let clean = tidy(file).filter(|c| c == file && !c.is_empty());
         let clean = clean.ok_or_else(|| missing(file))?;
-        let hidden = clean
-            .split('/')
-            .any(|p| p.starts_with('.') && p != ".pnpm");
+        let hidden = clean.split('/').any(|p| p.starts_with('.') && p != ".pnpm");
         if hidden || clean.contains(['\\', '\0']) {
             return Err(missing(file));
         }
@@ -178,7 +176,8 @@ impl Project {
             }
         }
         // Many packages ship modules in plain `.js`; only the text tells.
-        self.read(file).is_ok_and(|s| !super::compile::is_module(&s))
+        self.read(file)
+            .is_ok_and(|s| !super::compile::is_module(&s))
     }
 
     /// Where `spec`, written in `from`, leads.
@@ -253,7 +252,11 @@ impl Project {
         let info = self.package_json(base).unwrap_or(Value::Null);
         let join = |p: &str| tidy(&format!("{base}/{p}"));
         if !info["exports"].is_null() {
-            let key = if sub.is_empty() { ".".into() } else { format!("./{sub}") };
+            let key = if sub.is_empty() {
+                ".".into()
+            } else {
+                format!("./{sub}")
+            };
             let to = exported(&info["exports"], &key, require)?;
             return Some(join(&to)?).filter(|f| self.is_file(f));
         }

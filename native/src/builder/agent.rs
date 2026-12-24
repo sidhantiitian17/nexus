@@ -156,15 +156,15 @@ fn tools() -> Value {
 /// MCP on stdin and stdout, passed on to the running builder.
 pub fn run_mcp(dir: &Path) -> Result<(), Fail> {
     let sock = state_dir(&Project::open(dir)?)?.join("agent.sock");
-    let s = UnixStream::connect(&sock).map_err(|_| {
-        Fail::new("BUILDER_NOT_OPEN", "Pehle `nexus build <folder>` chalayein")
-    })?;
+    let s = UnixStream::connect(&sock)
+        .map_err(|_| Fail::new("BUILDER_NOT_OPEN", "Pehle `nexus build <folder>` chalayein"))?;
     let mut back = BufReader::new(s.try_clone().map_err(io_fail)?);
     let mut ask = |v: &Value| -> Result<Value, Fail> {
         writeln!(&s, "{v}").map_err(io_fail)?;
         let mut line = String::new();
         back.read_line(&mut line).map_err(io_fail)?;
-        serde_json::from_str(&line).map_err(|_| Fail::new("BUILDER_NOT_OPEN", "Builder band ho gaya"))
+        serde_json::from_str(&line)
+            .map_err(|_| Fail::new("BUILDER_NOT_OPEN", "Builder band ho gaya"))
     };
     let stdout = std::io::stdout();
     for line in std::io::stdin().lock().lines() {
@@ -176,8 +176,10 @@ pub fn run_mcp(dir: &Path) -> Result<(), Fail> {
             continue;
         }
         let result = match m["method"].as_str().unwrap_or("") {
-            "initialize" => json!({"protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "capabilities": {"tools": {}}, "serverInfo": {"name": "nexus-builder", "version": env!("CARGO_PKG_VERSION")}}),
+            "initialize" => {
+                json!({"protocolVersion": m["params"]["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}}, "serverInfo": {"name": "nexus-builder", "version": env!("CARGO_PKG_VERSION")}})
+            }
             "ping" => json!({}),
             "tools/list" => json!({"tools": tools()}),
             "tools/call" => {

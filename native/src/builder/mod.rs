@@ -37,12 +37,19 @@ impl Fail {
         }
     }
     pub fn json(&self) -> Value {
-        json!({"error": {"code": self.code, "message": self.message}})
+        let mut e = json!({"code": self.code, "message": self.message, "retryable": false});
+        if let Some(c) = crate::errcontract::error_contract_for(self.code) {
+            e["nextStep"] = json!({"kind": c.next_step_kind, "message": c.next_step_message});
+        }
+        json!({ "error": e })
     }
 }
 
 fn io_fail(e: std::io::Error) -> Fail {
-    Fail::new("FILE_FAILED", format!("File ka kaam nahi hua: {}", e.kind()))
+    Fail::new(
+        "FILE_FAILED",
+        format!("File ka kaam nahi hua: {}", e.kind()),
+    )
 }
 
 fn random_hex() -> Result<String, Fail> {
@@ -63,8 +70,9 @@ nexus build mcp <project-folder>   (for the person's own AI agent)";
 pub fn run_cli(args: &[String]) -> ExitCode {
     let done = match args {
         [first, dir] if first == "mcp" => agent::run_mcp(dir.as_ref()),
-        [dir, rest @ ..] if !dir.starts_with('-') && dir != "mcp" => options(rest)
-            .and_then(|(port, open)| serve::run(dir.as_ref(), port, open)),
+        [dir, rest @ ..] if !dir.starts_with('-') && dir != "mcp" => {
+            options(rest).and_then(|(port, open)| serve::run(dir.as_ref(), port, open))
+        }
         _ => Err(Fail::new("MALFORMED_INPUT", USAGE)),
     };
     match done {

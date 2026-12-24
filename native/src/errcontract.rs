@@ -131,6 +131,46 @@ const fn spec(retryable: bool, kind: &'static str, msg: &'static str) -> ErrorCo
 /// renamed once shipped; add new codes here, never repurpose one.
 pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
     Some(match code {
+        // nexus build
+        "BUILDER_HUMAN_ONLY" => spec(
+            false,
+            "human_approval",
+            "Only the person accepts or drops changes, on the builder's page. Say what is ready and stop.",
+        ),
+        "OLD_TEXT_NOT_FOUND" | "OLD_TEXT_NOT_UNIQUE" | "EDIT_BREAKS_FILE" | "EDIT_SIZE"
+        | "NOTHING_CHANGED" | "STYLE_INVALID" | "CLASS_INVALID" | "TEXT_INVALID" | "ELEMENT_GONE"
+        | "ELEMENT_IS_ROOT" | "TEXT_IS_DYNAMIC" | "STYLE_IS_DYNAMIC" | "CLASS_IS_DYNAMIC" => spec(
+            false,
+            "read_file_again",
+            "Nothing changed. Read the file again and send an edit that fits what it says now.",
+        ),
+        "ASK_CLOSED" | "ASK_OPEN" => spec(
+            false,
+            "wait_for_person",
+            "Work only on an open request; wait for the person's next one.",
+        ),
+        "STALE_FILE" | "DRAFT_CHANGED" | "DRAFT_FULL" | "DRAFT_NOT_EMPTY" | "DRAFT_UNREADABLE"
+        | "NOTHING_TO_UNDO" => spec(
+            false,
+            "inspect_draft",
+            "The project was not written. The person looks at the copy and decides again.",
+        ),
+        "FILE_NOT_FOUND" | "FILE_NOT_TEXT" | "FILE_NOT_EDITABLE" | "FILE_TOO_BIG" | "FILE_FAILED" => spec(
+            false,
+            "choose_listed_file",
+            "Use a file from the list that builder_next returned.",
+        ),
+        "SYNTAX_ERROR" | "SYNTAX_NOT_SUPPORTED" | "IMPORT_NOT_SUPPORTED" => spec(
+            false,
+            "inspect_source",
+            "The builder cannot run this source. Fix the named line, or say that it is not supported.",
+        ),
+        "PROJECT_NOT_FOUND" | "PROJECT_NOT_SUPPORTED" | "BUILDER_ALREADY_OPEN" | "BUILDER_NOT_OPEN"
+        | "HOME_NOT_SET" | "HOST_NOT_ALLOWED" | "KEY_NEEDED" => spec(
+            false,
+            "open_builder_again",
+            "The person starts `nexus build <project-folder>` in a terminal and uses the link it prints.",
+        ),
         // Pre-dispatch staleness: nothing was acted on. Re-discover
         // (fresh refs / state-diff), then the same logical step is safe.
         "STALE_REF" | "UNKNOWN_REF" | "REF_CHANGED" | "CLICK_BLOCKED" => spec(
@@ -1151,6 +1191,13 @@ mod tests {
     /// in them is an error code unless listed in NOT_ERROR_CODES, and
     /// every error code must be registered, so new codes cannot drift.
     const NEW_MODULE_SOURCES: &[(&str, &str)] = &[
+        ("builder/mod.rs", include_str!("builder/mod.rs")),
+        ("builder/agent.rs", include_str!("builder/agent.rs")),
+        ("builder/compile.rs", include_str!("builder/compile.rs")),
+        ("builder/draft.rs", include_str!("builder/draft.rs")),
+        ("builder/edit.rs", include_str!("builder/edit.rs")),
+        ("builder/project.rs", include_str!("builder/project.rs")),
+        ("builder/serve.rs", include_str!("builder/serve.rs")),
         ("consent.rs", include_str!("consent.rs")),
         ("consent_hold.rs", include_str!("consent_hold.rs")),
         ("consent_tests.rs", include_str!("consent_tests.rs")),
@@ -1201,6 +1248,8 @@ mod tests {
 
     /// Env vars and other non-error UPPER_SNAKE literals in those files.
     const NOT_ERROR_CODES: &[&str] = &[
+        "NEXUS_HOME",
+        "NODE_ENV",
         "CARGO_PKG_VERSION",
         "NEXUS_NO_CPU_TRIM",
         "LC_ALL",
@@ -1257,6 +1306,7 @@ mod tests {
         for code in [
             "CONSENT_HUMAN_ONLY",
             "BUNDLE_HUMAN_ONLY",
+            "BUILDER_HUMAN_ONLY",
             "PAY_HUMAN_ONLY",
             "TRUST_HUMAN_ONLY",
             "TATKAL_HUMAN_ONLY",

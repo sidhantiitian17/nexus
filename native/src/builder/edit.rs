@@ -15,29 +15,57 @@ use serde_json::{json, Map, Value};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
-    Text { at: String, text: String },
-    Style { at: String, name: String, value: String },
-    Class { at: String, value: String },
-    Remove { at: String },
-    Replace { old: String, new: String },
+    Text {
+        at: String,
+        text: String,
+    },
+    Style {
+        at: String,
+        name: String,
+        value: String,
+    },
+    Class {
+        at: String,
+        value: String,
+    },
+    Remove {
+        at: String,
+    },
+    Replace {
+        old: String,
+        new: String,
+    },
 }
 
 #[cfg(test)]
 impl Op {
     pub fn text(at: &str, text: &str) -> Self {
-        Op::Text { at: at.into(), text: text.into() }
+        Op::Text {
+            at: at.into(),
+            text: text.into(),
+        }
     }
     pub fn style(at: &str, name: &str, value: &str) -> Self {
-        Op::Style { at: at.into(), name: name.into(), value: value.into() }
+        Op::Style {
+            at: at.into(),
+            name: name.into(),
+            value: value.into(),
+        }
     }
     pub fn class(at: &str, value: &str) -> Self {
-        Op::Class { at: at.into(), value: value.into() }
+        Op::Class {
+            at: at.into(),
+            value: value.into(),
+        }
     }
     pub fn remove(at: &str) -> Self {
         Op::Remove { at: at.into() }
     }
     pub fn replace(old: &str, new: &str) -> Self {
-        Op::Replace { old: old.into(), new: new.into() }
+        Op::Replace {
+            old: old.into(),
+            new: new.into(),
+        }
     }
 }
 
@@ -94,7 +122,9 @@ impl<'a> Finder<'_> {
             attrs_end: o.type_arguments.as_ref().map_or(name.end, |t| t.span.end),
             children: Span::new(
                 o.span.end,
-                it.closing_element.as_ref().map_or(o.span.end, |c| c.span.start),
+                it.closing_element
+                    .as_ref()
+                    .map_or(o.span.end, |c| c.span.start),
             ),
             closed_by_itself: it.closing_element.is_none(),
             plain: it.children.iter().all(|c| matches!(c, JSXChild::Text(_))),
@@ -114,7 +144,9 @@ impl<'a> Finder<'_> {
                     let v = match &a.value {
                         Some(JSXAttributeValue::StringLiteral(s)) => {
                             let s = s.span;
-                            Some(entities(&self.src[s.start as usize + 1..s.end as usize - 1]))
+                            Some(entities(
+                                &self.src[s.start as usize + 1..s.end as usize - 1],
+                            ))
                         }
                         _ => None,
                     };
@@ -150,7 +182,12 @@ fn style(o: &ObjectExpression<'_>) -> Style {
                     Expression::NumericLiteral(n) => Some(n.value.to_string()),
                     _ => None,
                 };
-                Some((p.key.static_name()?.display().to_string(), p.span, p.value.span(), value))
+                Some((
+                    p.key.static_name()?.display().to_string(),
+                    p.span,
+                    p.value.span(),
+                    value,
+                ))
             }
             ObjectPropertyKind::SpreadProperty(_) => None,
         })
@@ -190,7 +227,12 @@ impl Finder<'_> {
 }
 
 fn find(src: &str, file: &str, at: &str) -> Result<Found, Fail> {
-    let gone = || Fail::new("ELEMENT_GONE", "Yeh hissa code mein nahi mila, dobara click karein");
+    let gone = || {
+        Fail::new(
+            "ELEMENT_GONE",
+            "Yeh hissa code mein nahi mila, dobara click karein",
+        )
+    };
     let a = Allocator::default();
     let ret = Parser::new(&a, src, source_type(file)).parse();
     if let Some(p) = first_problem(&ret) {
@@ -207,7 +249,11 @@ fn find(src: &str, file: &str, at: &str) -> Result<Found, Fail> {
 }
 
 fn cut(src: &str, s: Span, new: &str) -> String {
-    format!("{}{new}{}", &src[..s.start as usize], &src[s.end as usize..])
+    format!(
+        "{}{new}{}",
+        &src[..s.start as usize],
+        &src[s.end as usize..]
+    )
 }
 
 fn escape(text: &str) -> String {
@@ -237,7 +283,12 @@ pub fn apply(src: &str, file: &str, op: &Op) -> Result<String, Fail> {
             }
             match src.matches(old.as_str()).count() {
                 1 => src.replacen(old.as_str(), new, 1),
-                0 => return Err(Fail::new("OLD_TEXT_NOT_FOUND", "Purana text file mein nahi hai")),
+                0 => {
+                    return Err(Fail::new(
+                        "OLD_TEXT_NOT_FOUND",
+                        "Purana text file mein nahi hai",
+                    ))
+                }
                 _ => {
                     return Err(Fail::new(
                         "OLD_TEXT_NOT_UNIQUE",
@@ -249,7 +300,10 @@ pub fn apply(src: &str, file: &str, op: &Op) -> Result<String, Fail> {
         Op::Text { at, text } => {
             let f = find(src, file, at)?;
             if !printable(text, 5_000) || text.trim() != text {
-                return Err(Fail::new("TEXT_INVALID", "Text ek line ka rakhein, bina aage peeche khaali jagah ke"));
+                return Err(Fail::new(
+                    "TEXT_INVALID",
+                    "Text ek line ka rakhein, bina aage peeche khaali jagah ke",
+                ));
             }
             if !f.plain || f.closed_by_itself {
                 return Err(Fail::new(
@@ -267,14 +321,24 @@ pub fn apply(src: &str, file: &str, op: &Op) -> Result<String, Fail> {
             let f = find(src, file, at)?;
             let ok = |c: char| !c.is_control() && !"\"'<>&{}".contains(c);
             if value.len() > 2_000 || !value.chars().all(ok) {
-                return Err(Fail::new("CLASS_INVALID", "Class ke naam mein yeh akshar nahi chalte"));
+                return Err(Fail::new(
+                    "CLASS_INVALID",
+                    "Class ke naam mein yeh akshar nahi chalte",
+                ));
             }
             match f.class {
                 Some((_, None)) => {
-                    return Err(Fail::new("CLASS_IS_DYNAMIC", "Yeh class code se banti hai. Apne shabdon mein likhein, AI badlega"))
+                    return Err(Fail::new(
+                        "CLASS_IS_DYNAMIC",
+                        "Yeh class code se banti hai. Apne shabdon mein likhein, AI badlega",
+                    ))
                 }
                 Some((s, Some(_))) => cut(src, s, &format!("className=\"{value}\"")),
-                None => cut(src, Span::empty(f.attrs_end), &format!(" className=\"{value}\"")),
+                None => cut(
+                    src,
+                    Span::empty(f.attrs_end),
+                    &format!(" className=\"{value}\""),
+                ),
             }
         }
         Op::Style { at, name, value } => {
@@ -282,7 +346,10 @@ pub fn apply(src: &str, file: &str, op: &Op) -> Result<String, Fail> {
                 && name.len() <= 60
                 && name.chars().all(|c| c.is_ascii_alphanumeric());
             if !word || !printable(value, 300) {
-                return Err(Fail::new("STYLE_INVALID", "Style ka naam ya value sahi nahi"));
+                return Err(Fail::new(
+                    "STYLE_INVALID",
+                    "Style ka naam ya value sahi nahi",
+                ));
             }
             let f = find(src, file, at)?;
             set_style(src, &f, name, value)?
@@ -296,9 +363,16 @@ pub fn apply(src: &str, file: &str, op: &Op) -> Result<String, Fail> {
                 ));
             }
             // Take its own line with it when nothing else stands there.
-            let start = src[..f.span.start as usize].trim_end_matches([' ', '\t']).len();
-            let alone = src[..start].ends_with('\n') && src[f.span.end as usize..].starts_with('\n');
-            let s = if alone { Span::new(start as u32 - 1, f.span.end) } else { f.span };
+            let start = src[..f.span.start as usize]
+                .trim_end_matches([' ', '\t'])
+                .len();
+            let alone =
+                src[..start].ends_with('\n') && src[f.span.end as usize..].starts_with('\n');
+            let s = if alone {
+                Span::new(start as u32 - 1, f.span.end)
+            } else {
+                f.span
+            };
             cut(src, s, "")
         }
     };
@@ -316,7 +390,10 @@ fn set_style(src: &str, f: &Found, name: &str, value: &str) -> Result<String, Fa
         return Ok(cut(src, at, &format!(" style={{{{ {new} }}}}")));
     };
     let body = body.as_ref().ok_or_else(|| {
-        Fail::new("STYLE_IS_DYNAMIC", "Yeh style code se banta hai. Apne shabdon mein likhein, AI badlega")
+        Fail::new(
+            "STYLE_IS_DYNAMIC",
+            "Yeh style code se banta hai. Apne shabdon mein likhein, AI badlega",
+        )
     })?;
     if let Some((_, whole, val, _)) = body.props.iter().rev().find(|p| p.0 == name) {
         if !value.is_empty() {
@@ -340,9 +417,7 @@ fn set_style(src: &str, f: &Found, name: &str, value: &str) -> Result<String, Fa
     }
     let inner = &src[body.inner.start as usize..body.inner.end as usize];
     let text = inner.trim_end();
-    let sep = if text.is_empty() {
-        " "
-    } else if text.ends_with(',') {
+    let sep = if text.is_empty() || text.ends_with(',') {
         " "
     } else {
         ", "
@@ -362,10 +437,7 @@ fn check(src: &str, file: &str) -> Result<(), Fail> {
     let ret = Parser::new(&a, src, source_type(file)).parse();
     match first_problem(&ret) {
         None => Ok(()),
-        Some(p) => Err(Fail::new(
-            "EDIT_BREAKS_FILE",
-            syntax_error(src, &p).message,
-        )),
+        Some(p) => Err(Fail::new("EDIT_BREAKS_FILE", syntax_error(src, &p).message)),
     }
 }
 

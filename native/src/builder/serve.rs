@@ -576,7 +576,10 @@ fn page(web: &Web, r: &Request, port: u16) -> Result<Reply, Fail> {
     {
         let keys = web.keys.lock().unwrap_or_else(|e| e.into_inner());
         if !keys.iter().any(|k| same_secret(k, key)) {
-            return Err(Fail::new("KEY_NEEDED", "Builder ko terminal se dobara kholein"));
+            return Err(Fail::new(
+                "KEY_NEEDED",
+                "Builder ko terminal se dobara kholein",
+            ));
         }
     }
     let body = || -> Result<Value, Fail> {
@@ -595,14 +598,20 @@ fn page(web: &Web, r: &Request, port: u16) -> Result<Reply, Fail> {
                 (n != since).then(|| page_state(web, n, s))
             });
             let g = b.raw();
-            Ok(Reply::json(200, &seen.unwrap_or_else(|| page_state(web, g.0, &g.1))))
+            Ok(Reply::json(
+                200,
+                &seen.unwrap_or_else(|| page_state(web, g.0, &g.1)),
+            ))
         }
         ("POST", "/api/look") => {
             let v = body()?;
             let (file, at) = place(&v)?;
             let s = b.lock();
             s.draft.project.editable(file)?;
-            Ok(Reply::json(200, &edit::describe(&s.draft.read(file)?, file, at)?))
+            Ok(Reply::json(
+                200,
+                &edit::describe(&s.draft.read(file)?, file, at)?,
+            ))
         }
         ("POST", "/api/change") => {
             let v = body()?;
@@ -651,7 +660,10 @@ fn page(web: &Web, r: &Request, port: u16) -> Result<Reply, Fail> {
             let seen = body()?["version"].as_u64().unwrap_or(0);
             b.change(|s| {
                 if s.asks.iter().any(|a| a.answer.is_none()) {
-                    return Err(Fail::new("ASK_OPEN", "AI abhi kaam kar raha hai, pehle use poora hone dein ya rokein"));
+                    return Err(Fail::new(
+                        "ASK_OPEN",
+                        "AI abhi kaam kar raha hai, pehle use poora hone dein ya rokein",
+                    ));
                 }
                 s.draft.accept(seen)
             })
@@ -664,7 +676,12 @@ fn page(web: &Web, r: &Request, port: u16) -> Result<Reply, Fail> {
 
 /// `src/App.jsx:12:6` to its file and place.
 fn place(v: &Value) -> Result<(&str, &str), Fail> {
-    let bad = || Fail::new("MALFORMED_INPUT", "Pehle app mein kisi hisse par click karein");
+    let bad = || {
+        Fail::new(
+            "MALFORMED_INPUT",
+            "Pehle app mein kisi hisse par click karein",
+        )
+    };
     let s = v["place"].as_str().ok_or_else(bad)?;
     let (rest, _) = s.rsplit_once(':').ok_or_else(bad)?;
     let (file, _) = rest.rsplit_once(':').ok_or_else(bad)?;

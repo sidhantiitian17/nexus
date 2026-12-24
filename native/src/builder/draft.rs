@@ -50,7 +50,9 @@ pub fn private_dir(path: &Path) -> Result<(), Fail> {
 
 /// Write beside, then rename: a reader sees the old file or the new one.
 fn replace_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Fail> {
-    let dir = path.parent().ok_or_else(|| Fail::new("FILE_FAILED", "Folder nahi hai"))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| Fail::new("FILE_FAILED", "Folder nahi hai"))?;
     let mut t = tempfile::Builder::new()
         .prefix(".nexus-")
         .tempfile_in(dir)
@@ -72,7 +74,10 @@ impl Draft {
             Ok(b) => serde_json::from_slice(&b).map_err(|_| {
                 Fail::new(
                     "DRAFT_UNREADABLE",
-                    format!("Pichli copy padhi nahi gayi, use dekhein ya hatayein: {}", file.display()),
+                    format!(
+                        "Pichli copy padhi nahi gayi, use dekhein ya hatayein: {}",
+                        file.display()
+                    ),
                 )
             })?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Kept::default(),
@@ -109,14 +114,21 @@ impl Draft {
             .map_err(|_| Fail::new("FILE_FAILED", "Copy save nahi hui"))?;
         let mut f = std::fs::OpenOptions::new();
         // Made private before anything is in it.
-        f.create(true).append(true).mode(0o600).open(&self.file).map_err(io_fail)?;
+        f.create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&self.file)
+            .map_err(io_fail)?;
         replace_file(&self.file, &bytes, 0o600)
     }
 
     pub fn change(&mut self, file: &str, op: &Op, ask: Option<u64>) -> Result<(), Fail> {
         self.project.editable(file)?;
         if self.kept.changes.len() >= MAX_CHANGES {
-            return Err(Fail::new("DRAFT_FULL", "Bahut badlaav ho gaye, pehle inhe lagayein ya hatayein"));
+            return Err(Fail::new(
+                "DRAFT_FULL",
+                "Bahut badlaav ho gaye, pehle inhe lagayein ya hatayein",
+            ));
         }
         let before = self.read(file)?;
         let after = edit::apply(&before, file, op)?;
@@ -187,10 +199,16 @@ impl Draft {
     /// had on the screen: a change after it is not theirs yet.
     pub fn accept(&mut self, seen: u64) -> Result<(), Fail> {
         if seen != self.version {
-            return Err(Fail::new("DRAFT_CHANGED", "Copy abhi abhi badli hai, dobara dekh kar haan karein"));
+            return Err(Fail::new(
+                "DRAFT_CHANGED",
+                "Copy abhi abhi badli hai, dobara dekh kar haan karein",
+            ));
         }
         if self.kept.changes.is_empty() {
-            return Err(Fail::new("NOTHING_CHANGED", "Lagane ko koi badlaav nahi hai"));
+            return Err(Fail::new(
+                "NOTHING_CHANGED",
+                "Lagane ko koi badlaav nahi hai",
+            ));
         }
         let mut set = BTreeMap::new();
         for (f, old) in &self.kept.base {
@@ -206,7 +224,10 @@ impl Draft {
             return Err(Fail::new("NOTHING_TO_UNDO", "Wapas lene ko kuch nahi hai"));
         }
         if !self.kept.changes.is_empty() {
-            return Err(Fail::new("DRAFT_NOT_EMPTY", "Pehle naye badlaav lagayein ya hatayein"));
+            return Err(Fail::new(
+                "DRAFT_NOT_EMPTY",
+                "Pehle naye badlaav lagayein ya hatayein",
+            ));
         }
         let back = self
             .kept

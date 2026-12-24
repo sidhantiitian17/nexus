@@ -92,8 +92,14 @@ fn text_and_entities_follow_the_jsx_rules() {
     );
     assert!(out.contains(r#""one & two three ""#), "{out}");
     assert!(out.contains(r#"" ""#), "{out}");
-    let out = js("a.jsx", "const a = <p title=\"a &quot;b&quot;\">&#8377;5 &foo;</p>;");
-    assert!(out.contains(r#""a \"b\"""#) && out.contains("₹5 &foo;"), "{out}");
+    let out = js(
+        "a.jsx",
+        "const a = <p title=\"a &quot;b&quot;\">&#8377;5 &foo;</p>;",
+    );
+    assert!(
+        out.contains(r#""a \"b\"""#) && out.contains("₹5 &foo;"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -156,11 +162,22 @@ fn a_commonjs_package_loads_only_the_development_half() {
 fn text_is_changed_in_place_and_cannot_break_out() {
     let p = at(APP, "<h1>");
     let new = edit::apply(APP, "src/App.tsx", &Op::text(&p, "Nayi {Dukaan} <b>")).unwrap();
-    assert!(new.contains("<h1>Nayi &#123;Dukaan&#125; &lt;b&gt;</h1>"), "{new}");
+    assert!(
+        new.contains("<h1>Nayi &#123;Dukaan&#125; &lt;b&gt;</h1>"),
+        "{new}"
+    );
     assert_eq!(new.lines().count(), APP.lines().count());
     // Layout around the text stays as the person wrote it.
-    let new = edit::apply(APP, "src/App.tsx", &Op::text(&at(APP, "<button"), "Khareedein")).unwrap();
-    assert!(new.contains("{count === 0}>\n        Khareedein\n      </button>"), "{new}");
+    let new = edit::apply(
+        APP,
+        "src/App.tsx",
+        &Op::text(&at(APP, "<button"), "Khareedein"),
+    )
+    .unwrap();
+    assert!(
+        new.contains("{count === 0}>\n        Khareedein\n      </button>"),
+        "{new}"
+    );
 }
 
 #[test]
@@ -178,7 +195,10 @@ fn style_is_added_changed_and_removed() {
     let one = edit::apply(APP, f, &Op::style(&lead, "color", "red")).unwrap();
     assert!(one.contains("style={{ color: \"red\" }}"), "{one}");
     let two = edit::apply(&one, f, &Op::style(&lead, "fontSize", "20px")).unwrap();
-    assert!(two.contains("style={{ color: \"red\", fontSize: \"20px\" }}"), "{two}");
+    assert!(
+        two.contains("style={{ color: \"red\", fontSize: \"20px\" }}"),
+        "{two}"
+    );
     let three = edit::apply(&two, f, &Op::style(&lead, "color", "")).unwrap();
     assert!(three.contains("style={{ fontSize: \"20px\" }}"), "{three}");
     let h1 = edit::apply(APP, f, &Op::style(&at(APP, "<h1>"), "color", "blue")).unwrap();
@@ -202,7 +222,10 @@ fn class_and_removal() {
 fn a_replacement_must_be_unique_and_must_parse() {
     let f = "src/Card.jsx";
     let go = |a: &str, b: &str| edit::apply(CARD, f, &Op::replace(a, b));
-    assert_eq!(go("Jodein", "Lein").unwrap(), CARD.replace("Jodein", "Lein"));
+    assert_eq!(
+        go("Jodein", "Lein").unwrap(),
+        CARD.replace("Jodein", "Lein")
+    );
     assert_eq!(go("missing", "x").unwrap_err().code, "OLD_TEXT_NOT_FOUND");
     assert_eq!(go("price", "x").unwrap_err().code, "OLD_TEXT_NOT_UNIQUE");
     assert_eq!(go("</li>", "").unwrap_err().code, "EDIT_BREAKS_FILE");
@@ -232,7 +255,14 @@ fn nothing_outside_the_project_or_hidden_is_read() {
     std::fs::write(dir.path().join("secret.js"), "canary").unwrap();
     std::os::unix::fs::symlink(dir.path().join("secret.js"), root.join("src/link.js")).unwrap();
     let p = Project::open(&root).unwrap();
-    for f in [".env", "../secret.js", "src/../../secret.js", "src/link.js", ".git/config", "/etc/passwd"] {
+    for f in [
+        ".env",
+        "../secret.js",
+        "src/../../secret.js",
+        "src/link.js",
+        ".git/config",
+        "/etc/passwd",
+    ] {
         assert!(p.read(f).is_err(), "{f}");
     }
     assert!(p.read("src/App.tsx").is_ok());
@@ -248,7 +278,8 @@ fn nothing_outside_the_project_or_hidden_is_read() {
 fn the_project_is_untouched_until_the_person_accepts() {
     let (dir, root) = sample();
     let mut d = draft(&root, &dir.path().join("state"));
-    d.change("src/App.tsx", &Op::text(&at(APP, "<h1>"), "Naya"), None).unwrap();
+    d.change("src/App.tsx", &Op::text(&at(APP, "<h1>"), "Naya"), None)
+        .unwrap();
     assert_eq!(disk(&root, "src/App.tsx"), APP);
     assert!(d.read("src/App.tsx").unwrap().contains("<h1>Naya</h1>"));
     let v = d.version();
@@ -278,9 +309,11 @@ fn accept_covers_exactly_what_was_shown() {
     let (dir, root) = sample();
     let mut d = draft(&root, &dir.path().join("state"));
     let h1 = at(APP, "<h1>");
-    d.change("src/App.tsx", &Op::text(&h1, "Dekha"), None).unwrap();
+    d.change("src/App.tsx", &Op::text(&h1, "Dekha"), None)
+        .unwrap();
     let seen = d.version();
-    d.change("src/App.tsx", &Op::text(&h1, "Baad mein"), Some(1)).unwrap();
+    d.change("src/App.tsx", &Op::text(&h1, "Baad mein"), Some(1))
+        .unwrap();
     assert_eq!(d.accept(seen).unwrap_err().code, "DRAFT_CHANGED");
     assert_eq!(disk(&root, "src/App.tsx"), APP);
 }
@@ -289,8 +322,10 @@ fn accept_covers_exactly_what_was_shown() {
 fn a_file_changed_elsewhere_is_never_overwritten() {
     let (dir, root) = sample();
     let mut d = draft(&root, &dir.path().join("state"));
-    d.change("src/Card.jsx", &Op::replace("Jodein", "Lein"), None).unwrap();
-    d.change("src/App.tsx", &Op::text(&at(APP, "<h1>"), "Naya"), None).unwrap();
+    d.change("src/Card.jsx", &Op::replace("Jodein", "Lein"), None)
+        .unwrap();
+    d.change("src/App.tsx", &Op::text(&at(APP, "<h1>"), "Naya"), None)
+        .unwrap();
     std::fs::write(root.join("src/Card.jsx"), "// mine\n").unwrap();
     assert_eq!(d.accept(d.version()).unwrap_err().code, "STALE_FILE");
     assert_eq!(disk(&root, "src/Card.jsx"), "// mine\n");
@@ -302,7 +337,8 @@ fn a_draft_survives_a_restart() {
     let (dir, root) = sample();
     let state = dir.path().join("state");
     let mut d = draft(&root, &state);
-    d.change("src/Card.jsx", &Op::replace("Jodein", "Lein"), None).unwrap();
+    d.change("src/Card.jsx", &Op::replace("Jodein", "Lein"), None)
+        .unwrap();
     drop(d);
     let d = draft(&root, &state);
     assert!(d.read("src/Card.jsx").unwrap().contains("Lein"));

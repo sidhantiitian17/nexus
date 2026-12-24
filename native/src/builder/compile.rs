@@ -46,9 +46,7 @@ pub struct View<'v> {
 pub fn source_type(file: &str) -> SourceType {
     let ts = file.ends_with(".ts") || file.ends_with(".mts");
     let tsx = file.ends_with(".tsx");
-    SourceType::mjs()
-        .with_typescript(ts || tsx)
-        .with_jsx(!ts)
+    SourceType::mjs().with_typescript(ts || tsx).with_jsx(!ts)
 }
 
 pub fn quote(s: &str) -> String {
@@ -118,7 +116,10 @@ pub fn module(src: &str, view: &View, resolve: &mut Resolve) -> Result<String, F
         match t {
             Target::Cjs(u) => w.put(
                 span,
-                format!("{}).then((m)=>({{...m.default,default:m.default}})", quote(&u)),
+                format!(
+                    "{}).then((m)=>({{...m.default,default:m.default}})",
+                    quote(&u)
+                ),
             ),
             t => w.put(span, quote(t.url())),
         }
@@ -141,7 +142,9 @@ pub fn module(src: &str, view: &View, resolve: &mut Resolve) -> Result<String, F
         head.push_str("const __nxD=(m)=>m&&m.__esModule&&\"default\" in m?m.default:m;");
     }
     if src.contains("import.meta.env") {
-        head.push_str("import.meta.env={MODE:\"development\",DEV:true,PROD:false,SSR:false,BASE_URL:\"/\"};");
+        head.push_str(
+            "import.meta.env={MODE:\"development\",DEV:true,PROD:false,SSR:false,BASE_URL:\"/\"};",
+        );
     }
     Ok(head + &w.finish())
 }
@@ -165,7 +168,11 @@ pub fn commonjs(src: &str, view: &View, resolve: &mut Resolve) -> Result<String,
         // A package may ask for something optional and catch the failure.
         let Ok(t) = resolve(&spec) else { continue };
         let n = seen.len();
-        let star = if matches!(t, Target::Cjs(_)) { "" } else { "* as " };
+        let star = if matches!(t, Target::Cjs(_)) {
+            ""
+        } else {
+            "* as "
+        };
         let _ = write!(head, "import {star}__nx{n} from {};", quote(t.url()));
         let _ = write!(map, "{}:__nx{n},", quote(&spec));
     }
@@ -202,8 +209,16 @@ pub fn jsx_text(raw: &str) -> String {
     let blank = |c| c == ' ' || c == '\t';
     let mut out = String::new();
     for (i, l) in lines.iter().enumerate() {
-        let l = if i > 0 { l.trim_start_matches(blank) } else { l };
-        let l = if i < last { l.trim_end_matches(blank) } else { l };
+        let l = if i > 0 {
+            l.trim_start_matches(blank)
+        } else {
+            l
+        };
+        let l = if i < last {
+            l.trim_end_matches(blank)
+        } else {
+            l
+        };
         if l.is_empty() {
             continue;
         }
@@ -308,7 +323,10 @@ impl<'s> Work<'s> {
     /// Blank one of the words between two places, such as `private`.
     fn drop_words(&mut self, a: u32, b: u32, words: &[&str]) {
         let mut i = a;
-        for part in self.text(a, b).split_inclusive(|c: char| !c.is_alphanumeric()) {
+        for part in self
+            .text(a, b)
+            .split_inclusive(|c: char| !c.is_alphanumeric())
+        {
             let w = part.trim_end_matches(|c: char| !c.is_alphanumeric());
             if words.contains(&w) {
                 self.blank(i, i + w.len() as u32);
@@ -440,7 +458,10 @@ impl<'s> Work<'s> {
                 match resolve(&e.source.value.display().to_string())? {
                     Target::Cjs(_) => Err(Fail::new(
                         "SYNTAX_NOT_SUPPORTED",
-                        format!("export * from {}: iske naam pehle se pata nahi chalte", e.source.value.display()),
+                        format!(
+                            "export * from {}: iske naam pehle se pata nahi chalte",
+                            e.source.value.display()
+                        ),
                     )),
                     t => {
                         self.put(e.source.span, quote(t.url()));
@@ -518,7 +539,11 @@ impl<'s> Work<'s> {
             }
             let what = what.join(",");
             let from = if what.is_empty() { "" } else { " from " };
-            self.swap(i.span.start, i.span.end, &format!("import {what}{from}{url};"));
+            self.swap(
+                i.span.start,
+                i.span.end,
+                &format!("import {what}{from}{url};"),
+            );
         }
         Ok(())
     }
@@ -533,7 +558,8 @@ fn mode_test(e: &Expression<'_>) -> Option<bool> {
         Expression::StringLiteral(s) => Some(s.value.display().to_string()),
         _ => None,
     };
-    let mode = |e: &Expression<'_>| matches!(e, Expression::StaticMemberExpression(m) if is_mode(m));
+    let mode =
+        |e: &Expression<'_>| matches!(e, Expression::StaticMemberExpression(m) if is_mode(m));
     let other = if mode(&b.left) {
         word(&b.right)?
     } else if mode(&b.right) {
@@ -585,9 +611,10 @@ impl<'a> Visit<'a> for Work<'_> {
     }
     fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
         match &it.source {
-            Expression::StringLiteral(s) => self
-                .lazy
-                .push((Span::new(s.span.start, it.span.end - 1), s.value.display().to_string())),
+            Expression::StringLiteral(s) => self.lazy.push((
+                Span::new(s.span.start, it.span.end - 1),
+                s.value.display().to_string(),
+            )),
             _ => walk::walk_import_expression(self, it),
         }
     }
@@ -714,7 +741,10 @@ impl<'a> Visit<'a> for Work<'_> {
             Declaration::FunctionDeclaration(_)
             | Declaration::ClassDeclaration(_)
             | Declaration::VariableDeclaration(_) => walk::walk_declaration(self, it),
-            d if self.text(d.span().start, d.span().end).starts_with("declare") => {
+            d if self
+                .text(d.span().start, d.span().end)
+                .starts_with("declare") =>
+            {
                 self.blank(d.span().start, d.span().end);
             }
             d => self.refuse(d.span(), "namespace"),
@@ -760,7 +790,10 @@ impl<'a> Visit<'a> for Work<'_> {
         }
         if it.optional {
             let from = it.pattern.span().end;
-            let to = it.type_annotation.as_ref().map_or(it.span.end, |t| t.span.start);
+            let to = it
+                .type_annotation
+                .as_ref()
+                .map_or(it.span.end, |t| t.span.start);
             self.drop_char(from, to.max(from), '?');
         }
         walk::walk_formal_parameter(self, it);
@@ -779,7 +812,9 @@ impl<'a> Visit<'a> for Work<'_> {
             self.drop_words(it.span.start, it.body.span.start, &["abstract"]);
         }
         if let (Some(first), Some(last)) = (it.implements.first(), it.implements.last()) {
-            let word = self.text(it.span.start, first.span.start).rfind("implements");
+            let word = self
+                .text(it.span.start, first.span.start)
+                .rfind("implements");
             if let Some(i) = word {
                 self.blank(it.span.start + i as u32, last.span.end);
             }
