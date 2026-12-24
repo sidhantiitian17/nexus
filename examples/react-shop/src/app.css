@@ -1,0 +1,5 @@
+body { margin: 0; font-family: system-ui, sans-serif; color: #222; }
+main { max-width: 640px; margin: 0 auto; padding: 24px; }
+.top { display: flex; align-items: center; gap: 12px; }
+.card { display: flex; gap: 12px; align-items: center; padding: 12px; margin: 8px 0; border: 1px solid #ddd; }
+.buy { padding: 12px 20px; font-size: 16px; }

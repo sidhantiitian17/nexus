@@ -1,0 +1,28 @@
+:root { color-scheme: light dark; --line: light-dark(#d5d9e0, #3a3f47); --soft: light-dark(#f4f6f9, #1c1f24); --blue: #2563eb; }
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: flex; flex-direction: column; font: 14px/1.45 system-ui, sans-serif; }
+[hidden] { display: none !important; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.gap { flex: 1; }
+button { font: inherit; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: inherit; cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+button.main { background: var(--blue); border-color: var(--blue); color: #fff; }
+#note { margin: 0; padding: 8px 12px; background: light-dark(#fff4d6, #4a3b12); }
+main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr 300px; }
+section { display: flex; flex-direction: column; min-width: 0; border-right: 1px solid var(--line); }
+h2 { font-size: 13px; margin: 0; padding: 6px 12px; border-bottom: 1px solid var(--line); }
+h2 small { font-weight: 400; }
+h3 { font-size: 13px; margin: 16px 0 4px; }
+iframe { flex: 1; width: 100%; border: 0; background: #fff; }
+aside { overflow: auto; padding: 12px; }
+aside p { margin: 0 0 8px; }
+label { display: block; margin-bottom: 8px; }
+header label { margin: 0; }
+aside input, textarea { display: block; width: 100%; font: inherit; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: Field; color: FieldText; }
+#where, #agent { opacity: .75; }
+ol, ul { margin: 0; padding-left: 18px; }
+li { margin-bottom: 8px; overflow-wrap: anywhere; }
+li code { display: block; white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; padding: 1px 4px; }
+.old { background: light-dark(#ffe3e3, #4d2020); }
+.new { background: light-dark(#dcf7e3, #1d4028); }
+@media (max-width: 900px) { main { grid-template-columns: 1fr; overflow: auto; } iframe { min-height: 60vh; } }

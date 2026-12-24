@@ -14,6 +14,12 @@ ring = "0.17.14"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
+oxc_parser = "0.158"
+oxc_ast = "0.158"
+oxc_ast_visit = "0.158"
+oxc_allocator = "0.158"
+oxc_span = "0.158"
+oxc_syntax = "0.158"
 
 [lints.rust]
 # Kani proofs live behind cfg(kani); declare it so normal builds stay warning-free.

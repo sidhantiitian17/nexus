@@ -1,0 +1,8 @@
+{
+  "name": "nexus-react-shop",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Sample project for `nexus build`: made-up shop, no real data",
+  "dependencies": { "react": "19.2.8", "react-dom": "19.2.8" }
+}

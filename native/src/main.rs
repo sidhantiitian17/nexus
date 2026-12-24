@@ -3,6 +3,7 @@ mod apispec;
 mod artifact;
 mod avatar;
 mod bridge;
+mod builder;
 mod browse;
 mod bundle;
 mod cdp;
@@ -109,6 +110,7 @@ enum Mode {
     Template,
     Tender,
     Ide,
+    Build,
     Design,
     Platform,
     Parallel,
@@ -162,6 +164,7 @@ struct CliOpts {
     template_args: Vec<String>,
     tender_args: Vec<String>,
     ide_args: Vec<String>,
+    build_args: Vec<String>,
     design_args: Vec<String>,
     platform_args: Vec<String>,
     parallel_args: Vec<String>,
@@ -386,6 +389,8 @@ Usage:
   nexus tender scan-text <form.txt> <output.json> Text-layer form se field skeleton
   nexus tender scan-image <form.png|jpg|pdf> <skeleton.json> [--lang eng+hin] [--docx out.docx]  Local OCR se scanned form ka skeleton (image bahar nahi jaati)
   nexus tender demo [outdir]    Nakli fixture demo + bench (asli data kabhi nahi)
+  nexus build <project-folder>   Click a part of a React app, say the change, see it on a copy, accept or undo
+  nexus build mcp <project-folder>  Tools for the person's own AI; it cannot accept
   nexus ide spec <stack>         Proven workflow machine-readable (rust-cli|web-frontend|backend-api|mobile|data-ml|devops)
   nexus ide new <stack> <spec.json> <outdir>  Stack generator binary ke andar: gated prototype (rust-cli|web-frontend|backend-api|mobile|data-ml|devops)
   nexus ide change <dir> --add-field <name:kind>  Code change + rebuild + test
@@ -615,6 +620,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut docgen_args: Vec<String> = Vec::new();
     let mut template_args: Vec<String> = Vec::new();
     let mut tender_args: Vec<String> = Vec::new();
+    let mut build_args = Vec::new();
     let mut ide_args: Vec<String> = Vec::new();
     let mut design_args: Vec<String> = Vec::new();
     let mut platform_args: Vec<String> = Vec::new();
@@ -727,6 +733,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "tender" if mode.is_none() => {
                 mode = Some(Mode::Tender);
                 tender_args = args[i + 1..].to_vec();
+                break;
+            }
+            "build" if mode.is_none() => {
+                mode = Some(Mode::Build);
+                build_args = args[i + 1..].to_vec();
                 break;
             }
             "ide" if mode.is_none() => {
@@ -1354,6 +1365,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         template_args,
         tender_args,
         ide_args,
+        build_args,
         design_args,
         platform_args,
         parallel_args,
@@ -4706,6 +4718,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
         Mode::Template => Some(("template", &opts.template_args)),
         Mode::Tender => Some(("tender", &opts.tender_args)),
         Mode::Ide => Some(("ide", &opts.ide_args)),
+        Mode::Build => Some(("build", &opts.build_args)),
         Mode::Design => Some(("design", &opts.design_args)),
         Mode::Platform => Some(("platform", &opts.platform_args)),
         Mode::Parallel => Some(("parallel", &opts.parallel_args)),
@@ -7435,6 +7448,7 @@ fn main() -> ExitCode {
         Mode::Template => template::run_template_mode(&opts.template_args),
         Mode::Tender => tender::run_tender_mode(&opts.tender_args),
         Mode::Ide => ide::run_ide_mode(&opts.ide_args),
+        Mode::Build => builder::run_cli(&opts.build_args),
         Mode::Design => design::run_design_mode(&opts.design_args),
         Mode::Platform => platform::run_platform_mode(&opts.platform_args),
         Mode::Parallel => parallel::run_parallel_mode(&opts.parallel_args),

@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="hi-Latn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexus builder</title>
+<link rel="stylesheet" href="/page.css">
+</head>
+<body>
+<header>
+  <strong id="project">Nexus builder</strong>
+  <label><input type="checkbox" id="pick" checked> Click se hissa chunein</label>
+  <span id="agent"></span>
+  <span class="gap"></span>
+  <button type="button" id="undo">Ek kadam wapas</button>
+  <button type="button" id="drop">Sab badlaav hatayein</button>
+  <button type="button" id="accept" class="main">Haan, project mein lagayein</button>
+  <button type="button" id="take-back" hidden>Lagaya hua wapas lein</button>
+</header>
+<p id="note" role="status" hidden></p>
+<main>
+  <section><h2>Abhi</h2><iframe id="now" title="App abhi jaisa hai"></iframe></section>
+  <section><h2>Badlaav ke saath <small>(alag copy)</small></h2><iframe id="copy" title="App badlaav ke saath"></iframe></section>
+  <aside>
+    <p id="hint">App ke kisi hisse par click karein.</p>
+    <form id="panel" hidden>
+      <p><b id="what"></b> <span id="where"></span></p>
+      <p id="many" hidden></p>
+      <label id="text-row">Text <input id="text" autocomplete="off"></label>
+      <label>Rang <input data-style="color" autocomplete="off"></label>
+      <label>Peeche ka rang <input data-style="backgroundColor" autocomplete="off"></label>
+      <label>Akshar ka size <input data-style="fontSize" autocomplete="off"></label>
+      <label>Andar ki jagah <input data-style="padding" autocomplete="off"></label>
+      <label>Bahar ki jagah <input data-style="margin" autocomplete="off"></label>
+      <label>Class <input id="class" autocomplete="off"></label>
+      <button type="button" id="remove">Yeh hissa hatayein</button>
+    </form>
+    <form id="ask">
+      <label>Apne shabdon mein <textarea id="say" rows="3" placeholder="Jaise: is button ko hara aur bada karo"></textarea></label>
+      <button type="submit">AI se karwayein</button>
+      <button type="button" id="cancel" hidden>AI ko rokein</button>
+    </form>
+    <h3>Badlaav</h3>
+    <ol id="changes"></ol>
+    <ul id="asks"></ul>
+  </aside>
+</main>
+<script type="module" src="/page.js"></script>
+</body>
+</html>
