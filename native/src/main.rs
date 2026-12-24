@@ -54,6 +54,7 @@ mod secret;
 mod stacks;
 mod stateauth;
 mod strategy;
+mod swarm;
 #[allow(dead_code)]
 // TATKAL-01 protocol library; CLI wires plan/simulate/status, executor wiring pending
 mod tatkal;
@@ -100,6 +101,7 @@ enum Mode {
     Bridge,
     Schedule,
     Ledger,
+    Swarm,
     Bundle,
     ApiSpec,
     Pay,
@@ -153,6 +155,7 @@ struct CliOpts {
     trust_peers: Vec<std::net::IpAddr>,
     schedule_args: Vec<String>,
     ledger_args: Vec<String>,
+    swarm_args: Vec<String>,
     bundle_args: Vec<String>,
     apispec_args: Vec<String>,
     pay_args: Vec<String>,
@@ -366,6 +369,11 @@ Usage:
   nexus ledger corroborate --agent <id> --target <seq> --citation <url> --hash <sha256> [--text <t>]
   nexus ledger dispute --agent <id> --target <seq> --text <reason> [--citation <url> --hash <sha256>]
   nexus ledger digest [--budget-bytes <n>]   Frontier digest: disputed-first, ready gate
+  nexus swarm run --question <q> --start <url>... --bundle <id> [--site <site>...] [--workers <1-16>]
+                  [--depth <0-5>] [--pages <1-500>] [--seconds <1-1800>] [--budget-bytes <n>]
+                              Many workers read allowed public pages once each; every fact has page, quote, hash
+  nexus swarm digest --question <q> [--budget-bytes <n>]    What was found: conflicts first, or not_found
+  nexus swarm quote --question <q> --agent <id> --url <page> --text <exact words>   Your AI adds a quote
   nexus bundle declare --file <manifest.json>   Permission bundle: chunks mein declare, approval text print (optional observeFields: {fields, maxObserves, maxBytes} on exact origins)
   nexus bundle approve --id <id>                Tumhare sudo wale sign ko lagata hai; khud approve nahi karta
   nexus bundle check --id <id> --action <op> --site <host>
@@ -607,6 +615,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut mcp = false;
     let mut schedule_args: Vec<String> = Vec::new();
     let mut ledger_args: Vec<String> = Vec::new();
+    let mut swarm_args: Vec<String> = Vec::new();
     let mut apispec_args: Vec<String> = Vec::new();
     let mut bundle_args: Vec<String> = Vec::new();
     let mut pay_args: Vec<String> = Vec::new();
@@ -682,6 +691,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "ledger" if mode.is_none() => {
                 mode = Some(Mode::Ledger);
                 ledger_args = args[i + 1..].to_vec();
+                break;
+            }
+            "swarm" if mode.is_none() => {
+                mode = Some(Mode::Swarm);
+                swarm_args = args[i + 1..].to_vec();
                 break;
             }
             "bundle" if mode.is_none() => {
@@ -1345,6 +1359,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         params_seen,
         schedule_args,
         ledger_args,
+        swarm_args,
         bundle_args,
         apispec_args,
         pay_args,
@@ -4697,6 +4712,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
     match opts.mode {
         Mode::Schedule => Some(("schedule", &opts.schedule_args)),
         Mode::Ledger => Some(("ledger", &opts.ledger_args)),
+        Mode::Swarm => Some(("swarm", &opts.swarm_args)),
         Mode::Bundle => Some(("bundle", &opts.bundle_args)),
         Mode::ApiSpec => Some(("api-spec", &opts.apispec_args)),
         Mode::Pay => Some(("pay", &opts.pay_args)),
@@ -7391,6 +7407,7 @@ fn main() -> ExitCode {
         Mode::Bridge => run_bridge_mode(opts),
         Mode::Schedule => run_schedule_mode(&opts.schedule_args),
         Mode::Ledger => run_ledger_mode(&opts.ledger_args),
+        Mode::Swarm => swarm::cli::main(&opts.swarm_args),
         Mode::Bundle => run_bundle_mode(&opts.bundle_args),
         Mode::ApiSpec => run_apispec_mode(&opts.apispec_args),
         Mode::Pay => run_pay_mode(&opts.pay_args),
