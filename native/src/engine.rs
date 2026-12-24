@@ -3747,6 +3747,20 @@ const JS_COLLECT_DISCOVER_META: &str = r#"function(maxItems) {
         }
       } catch (_) {}
     }
+    // LABEL-CELL-01: old table forms: the words stand in the cell just
+    // before, and nothing ties them to the field. Only when the field has
+    // no name of its own and is alone in its cell. Must stay identical
+    // across discover, revalidate, resolve-target.
+    const cell = el.closest && !['aria-label', 'placeholder', 'title'].some(function(a) {
+      return (el.getAttribute(a) || '').trim(); }) &&
+      !/^(submit|button|reset|image)$/i.test(el.type || '') && el.closest('td, th');
+    const ctl = 'input:not([type="hidden" i]), select, textarea, button, a[href]';
+    const prev = cell && cell.previousElementSibling;
+    if (prev && cell.querySelectorAll(ctl).length === 1 && !prev.querySelector(ctl) &&
+        labelVisible(prev)) {
+      const ct = labelTextOf(prev);
+      if (ct.trim() && ct.length <= 80) return ct;
+    }
     return '';
   };
   // REVALIDATE-HIDDEN-01: candidateHidden discover ke consider
@@ -5586,7 +5600,8 @@ const JS_COLLECT_DISCOVER_META: &str = r#"function(maxItems) {
       labelText = visibleText(el);
     }
     if (!labelText) {
-      labelText = placeholder || (tag === 'canvas' ? (el.getAttribute('title') || '') : '') || el.getAttribute('name') || '';
+      labelText = (tag === 'input' && /^(submit|button|reset)$/i.test(el.type) ? el.value : '') ||
+      (tag === 'input' && el.type === 'image' ? (el.getAttribute('alt') || '') : '') || placeholder || (tag === 'canvas' ? (el.getAttribute('title') || '') : '') || el.getAttribute('name') || '';
     }
     const hrefEl = el.closest ? el.closest('a[href]') : null;
     return {
@@ -7379,6 +7394,20 @@ const JS_REVALIDATE: &str = r#"function() {
           if (at.trim()) return at;
         }
       } catch (_) {}
+    }
+    // LABEL-CELL-01: old table forms: the words stand in the cell just
+    // before, and nothing ties them to the field. Only when the field has
+    // no name of its own and is alone in its cell. Must stay identical
+    // across discover, revalidate, resolve-target.
+    const cell = el.closest && !['aria-label', 'placeholder', 'title'].some(function(a) {
+      return (el.getAttribute(a) || '').trim(); }) &&
+      !/^(submit|button|reset|image)$/i.test(el.type || '') && el.closest('td, th');
+    const ctl = 'input:not([type="hidden" i]), select, textarea, button, a[href]';
+    const prev = cell && cell.previousElementSibling;
+    if (prev && cell.querySelectorAll(ctl).length === 1 && !prev.querySelector(ctl) &&
+        labelVisible(prev)) {
+      const ct = labelTextOf(prev);
+      if (ct.trim() && ct.length <= 80) return ct;
     }
     return '';
   };
@@ -9218,7 +9247,8 @@ const JS_REVALIDATE: &str = r#"function() {
     labelText = visibleText(el);
   }
   if (!labelText) {
-    labelText = placeholder || (tag === 'canvas' ? (el.getAttribute('title') || '') : '') || el.getAttribute('name') || '';
+    labelText = (tag === 'input' && /^(submit|button|reset)$/i.test(el.type) ? el.value : '') ||
+      (tag === 'input' && el.type === 'image' ? (el.getAttribute('alt') || '') : '') || placeholder || (tag === 'canvas' ? (el.getAttribute('title') || '') : '') || el.getAttribute('name') || '';
   }
   const hrefEl = el.closest ? el.closest('a[href]') : null;
   return {
@@ -10921,6 +10951,20 @@ const JS_RESOLVE_TARGET_LIST: &str = r#"function(spec) {
         }
       } catch (_) {}
     }
+    // LABEL-CELL-01: old table forms: the words stand in the cell just
+    // before, and nothing ties them to the field. Only when the field has
+    // no name of its own and is alone in its cell. Must stay identical
+    // across discover, revalidate, resolve-target.
+    const cell = el.closest && !['aria-label', 'placeholder', 'title'].some(function(a) {
+      return (el.getAttribute(a) || '').trim(); }) &&
+      !/^(submit|button|reset|image)$/i.test(el.type || '') && el.closest('td, th');
+    const ctl = 'input:not([type="hidden" i]), select, textarea, button, a[href]';
+    const prev = cell && cell.previousElementSibling;
+    if (prev && cell.querySelectorAll(ctl).length === 1 && !prev.querySelector(ctl) &&
+        labelVisible(prev)) {
+      const ct = labelTextOf(prev);
+      if (ct.trim() && ct.length <= 80) return ct;
+    }
     return '';
   };
 
@@ -10981,6 +11025,7 @@ const JS_RESOLVE_TARGET_LIST: &str = r#"function(spec) {
         if (!name && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
           name = visibleText(el);
         }
+        if (!name && String(el.tagName).toLowerCase() === 'input' && /^(submit|button|reset)$/i.test(el.type)) name = el.value;
         if (!name) name = el.getAttribute('placeholder') || el.getAttribute('title') || '';
         if (name.trim().indexOf(wantedName) === -1) continue;
       }
@@ -11695,8 +11740,16 @@ const JS_CONFIRM_FILL: &str = r#"function(expected) {
   const actual = ('value' in this && typeof this.value === 'string')
     ? this.value
     : (this.textContent || '');
+  // FILL-MASK-01: a phone or card field may put its own spaces, dashes,
+  // slashes or brackets between the same characters. Points and commas
+  // do not count: they change an amount.
+  const bare = function(t) { return String(t).replace(/[\s()\/-]/g, ''); };
+  const same = actual === String(expected);
+  const regrouped = !same && this.tagName === 'INPUT' && bare(expected).length > 3 &&
+    bare(actual) === bare(expected) && /^\s*-/.test(actual) === /^\s*-/.test(expected);
   return {
-    confirmed: actual === String(expected),
+    confirmed: same || regrouped,
+    regrouped: regrouped,
     actualLength: actual.length
   };
 }"#;
@@ -16128,6 +16181,8 @@ pub struct Engine {
     fetch_guard_installed: bool,
     /// Stopped sends that an answer has already spoken of.
     sends_told: u64,
+    /// The last filled field put its own separators between the characters.
+    fill_regrouped: bool,
     /// Checked copies of the files that this session uploads.
     upload_stage: Option<tempfile::TempDir>,
     /// W4: consent hold mode to re-arm after a cold (re)launch.
@@ -16251,6 +16306,7 @@ impl Engine {
             doc_gen: 0,
             fetch_guard_installed: false,
             sends_told: 0,
+            fill_regrouped: false,
             upload_stage: None,
             consent_hold_memory: Default::default(),
             current_host: None,
@@ -17093,6 +17149,7 @@ impl Engine {
         }
         // Whatever the page answered, it tried to change something that no
         // person approved. The request never left the browser.
+        let regrouped = std::mem::take(&mut self.fill_regrouped);
         let outcome = match sends_before {
             Some(before) if self.sends_blocked() > before => Err(EngineError::new(
                 "SEND_NOT_APPROVED",
@@ -17103,6 +17160,9 @@ impl Engine {
                 let late = self.sends_blocked().saturating_sub(self.sends_told);
                 if let (true, Some(o)) = (late > 0, ok.data.as_object_mut()) {
                     o.insert("sendsStoppedSinceLastAnswer".into(), json!(late));
+                }
+                if let (true, Some(o)) = (regrouped, ok.data.as_object_mut()) {
+                    o.insert("regroupedByPage".into(), json!(true));
                 }
                 ok
             }),
@@ -17133,6 +17193,13 @@ impl Engine {
     /// Gives the page two turns of its own loop after an action. A request it
     /// makes in them is seen before the action is called a success. One that
     /// comes later is stopped too, and the next answer names it.
+    /// IDLE-SERVE-01: see `Chrome::serve_idle`.
+    pub fn serve_idle(&mut self, input: std::os::fd::RawFd, wait_ms: i32) -> bool {
+        self.chrome
+            .as_mut()
+            .is_some_and(|c| c.serve_idle(input, wait_ms))
+    }
+
     fn let_page_send(&mut self) {
         if let Some(chrome) = self.chrome.as_mut() {
             let _ = chrome.call(
@@ -19379,14 +19446,26 @@ impl Engine {
         // new document is readable, bounded by the op budget. A
         // settle timeout still records the committed host; the
         // bundle gate refresh re-verifies before the next op.
-        if (detected || sig.started || sig.frame_navigated) && !sig.dom_content {
+        // ROUTER-WAIT-01: the page's own router (pushState, #part) also says
+        // "started loading", but on the same loader and with this event. No
+        // document is coming to wait for.
+        let same_document = !sig.frame_navigated
+            && loader.is_some()
+            && loader == self.current_loader_id
+            && self.chrome.as_mut().is_some_and(|c| {
+                c.wait_any_event(&["Page.navigatedWithinDocument"], 0)
+                    .is_some()
+            });
+        if (detected || sig.started || sig.frame_navigated) && !sig.dom_content && !same_document {
             // FETCH-01: a guard-blocked navigation (synthetic 204)
             // never fires DOMContentLoaded; slice the settle wait
             // and stop as soon as the block is observed instead of
             // burning the full settle budget (measured 5s).
             let deadline = Instant::now() + Duration::from_millis(settle_budget);
             loop {
-                if self.fetch_blocked_main() > fetch_blocked_before {
+                if self.fetch_blocked_main() > fetch_blocked_before
+                    || self.sends_blocked() > self.sends_told
+                {
                     break;
                 }
                 let slice = deadline
@@ -21321,6 +21400,7 @@ impl Engine {
             .get("result")
             .and_then(|r| r.get("value"))
             .ok_or_else(|| EngineError::new("INTERNAL_ERROR", "Missing fill confirmation"))?;
+        self.fill_regrouped = conf_val["regrouped"] == true;
         Ok((
             conf_val
                 .get("confirmed")
