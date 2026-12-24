@@ -1012,6 +1012,14 @@ fn extract_spki(der: &[u8]) -> Option<&[u8]> {
 }
 
 /// SPKI hashes for the CA bundle the environment trusts, if any.
+/// The certificate file that the person set for a proxy, when it holds one.
+pub fn env_ca_pem() -> Option<String> {
+    ["NEXUS_CA_CERT_FILE", "SSL_CERT_FILE"]
+        .iter()
+        .filter_map(|k| std::fs::read_to_string(std::env::var(k).ok()?).ok())
+        .find(|pem| !spki_hashes_from_pem(pem).is_empty())
+}
+
 pub fn env_ca_spki_hashes() -> Vec<String> {
     for key in ["NEXUS_CA_CERT_FILE", "SSL_CERT_FILE"] {
         if let Ok(path) = std::env::var(key) {

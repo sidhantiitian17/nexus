@@ -1198,6 +1198,8 @@ pub struct LaunchOpts {
     pub profile: Option<String>,
     pub egress_guard: Option<crate::proxy::HostGuard>,
     pub egress_bundle_id: Option<String>,
+    /// Never the light engine, whatever the settings say.
+    pub chrome_only: bool,
 }
 
 /// Bundle-mode document guard (FETCH-01): given a paused Document
@@ -1339,6 +1341,8 @@ pub struct Chrome {
     /// BET1-CONSENT-02: opt-in wire-bound consent hold (consent_hold.rs).
     /// Consulted inside answer_paused, after the bundle guard allows.
     consent_hold: Option<crate::consent_hold::ConsentHold>,
+    light: bool,
+    light_refused: Option<String>,
     /// COLD-03: init mein target kaise mila — launch marks mein
     /// jaata hai taaki poll-vs-event ablation binary ke bahar se
     /// verify ho sake, andaze se nahi.
@@ -1559,7 +1563,23 @@ impl Chrome {
             crate::proxy::start_bridge,
         )?;
 
-        let chrome_bin = resolve_chrome().ok_or_else(|| "CHROME_NOT_FOUND".to_string())?;
+        // The light engine keeps no profile and shows no window.
+        let mut light = None;
+        let mut light_refused = None;
+        if crate::moli::wanted() && !opts.chrome_only && !opts.headed && opts.profile.is_none() {
+            match crate::moli::open_pinned().and_then(|exe| {
+                let gate = egress_gate.as_ref().map(|g| g.port);
+                crate::jail::Jail::new(&exe, &tmp_root, gate).map(|jail| (exe, jail))
+            }) {
+                Ok(l) => light = Some(l),
+                Err(why) => light_refused = Some(why),
+            }
+        }
+        let is_light = light.is_some();
+        let chrome_bin = match &light {
+            Some((exe, _)) => format!("/proc/self/fd/{}", std::os::fd::AsRawFd::as_raw_fd(exe)),
+            None => resolve_chrome().ok_or_else(|| "CHROME_NOT_FOUND".to_string())?,
+        };
         let mut cmd = Command::new(chrome_bin);
         // Every launch argument is collected first and checked by
         // the sandbox guard before spawn: disabling the sandbox
@@ -1644,6 +1664,24 @@ impl Chrome {
         // still checks the final list.
         crate::cpu_cost::apply_network_quiet(&mut launch_args);
         crate::cpu_cost::apply_cpu_trim(&mut launch_args, crate::cpu_cost::enabled_from_env());
+        let mut jail = None;
+        // Held open until the program has started from it.
+        let mut _exe = None;
+        if let Some((exe, j)) = light {
+            launch_args = crate::moli::args(
+                egress_gate.as_ref().map(|g| g.port),
+                proxy_bridge.as_ref().map(|b| b.port),
+                &bypass_list,
+            );
+            if let Some(pem) = crate::proxy::env_ca_pem() {
+                let own = tmp_root.join("ca.pem");
+                std::fs::write(&own, pem).map_err(|_| "TEMP_DIR_FAILED".to_string())?;
+                launch_args.push(format!("--ca-cert={}", own.display()));
+            }
+            cmd.arg0("moli");
+            jail = Some(j);
+            _exe = Some(exe);
+        }
         assert_launch_args_sandboxed(&launch_args)?;
         cmd.args(&launch_args);
 
@@ -1700,6 +1738,9 @@ impl Chrome {
                 if child_out_fd != out_hi && child_out_fd != 3 && child_out_fd != 4 {
                     libc::close(child_out_fd);
                 }
+                if let Some(j) = jail.as_mut() {
+                    j.enter()?;
+                }
 
                 Ok(())
             });
@@ -1735,6 +1776,8 @@ impl Chrome {
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
             consent_hold: None,
+            light: is_light,
+            light_refused,
             target_stats: TargetStats {
                 font_seed_ms: Some(font_seed_ms),
                 ..TargetStats::default()
@@ -1746,7 +1789,36 @@ impl Chrome {
     /// target, attaches, enables Page/Runtime. This is the slow part
     /// of launch and is safe to run on a background thread.
     pub fn finish_init(&mut self) -> Result<(), String> {
-        self.init_session()
+        self.init_session()?;
+        self.state_identity()
+    }
+
+    /// The light engine (`moli`) and not Chrome.
+    pub fn is_light(&self) -> bool {
+        self.light
+    }
+
+    /// Why the light engine was asked for and not used.
+    pub fn light_refused(&self) -> Option<&str> {
+        self.light_refused.as_deref()
+    }
+
+    /// The only folder that the light engine can read and write.
+    pub fn own_dir(&self) -> Option<&std::path::Path> {
+        self._temp_dir
+            .as_ref()
+            .filter(|_| self.light)
+            .map(|t| t.path())
+    }
+
+    /// Each new page of the light engine must first say what it is.
+    pub fn state_identity(&mut self) -> Result<(), String> {
+        if self.light {
+            for (method, params) in crate::moli::identity() {
+                self.call(method, params, 5000)?;
+            }
+        }
+        Ok(())
     }
 
     /// COLD-03: event-driven target discovery. Discovery on karo,
@@ -2307,6 +2379,8 @@ impl Chrome {
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
             consent_hold: None,
+            light: false,
+            light_refused: None,
             target_stats: TargetStats::default(),
         }
     }
@@ -2320,6 +2394,18 @@ impl Chrome {
             Some("Fetch.requestPaused") => {
                 self.answer_paused(&msg);
                 None
+            }
+            // The page dropped a request that a person may be looking at.
+            Some("Network.loadingFailed")
+                if self.consent_hold.is_some() && msg["params"]["canceled"] == true =>
+            {
+                if let (Some(h), Some(id)) = (
+                    self.consent_hold.as_mut(),
+                    msg["params"]["requestId"].as_str(),
+                ) {
+                    h.on_dropped(id);
+                }
+                sanitize_incoming_event(msg)
             }
             // POPUP-01: attach events carry target URLs (query
             // strings can carry secrets) — handled synchronously,
@@ -3815,6 +3901,8 @@ mod chrome_discovery_tests {
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
             consent_hold: None,
+            light: false,
+            light_refused: None,
             target_stats: TargetStats::default(),
         };
         let results = chrome
@@ -3910,6 +3998,8 @@ mod chrome_discovery_tests {
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
             consent_hold: None,
+            light: false,
+            light_refused: None,
             target_stats: TargetStats::default(),
         };
         chrome.call_detached("Runtime.releaseObject", json!({"objectId":"x"}));
@@ -4079,6 +4169,8 @@ mod chrome_discovery_tests {
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
             consent_hold: None,
+            light: false,
+            light_refused: None,
             target_stats: TargetStats::default(),
         };
         (chrome, peer)
@@ -4376,6 +4468,8 @@ mod chrome_discovery_tests {
             guarded_sessions: HashMap::new(),
             pending_guarded_release: HashMap::new(),
             consent_hold: None,
+            light: false,
+            light_refused: None,
             target_stats: TargetStats::default(),
         };
         (chrome, peer)

@@ -487,11 +487,14 @@ fn drag_moves_things_and_never_works_as_a_click() {
     );
     assert_eq!(r["how"], "pointer", "{r}");
     assert_eq!(js(&mut e, "knob.style.left"), "150px");
-    ok(
-        &mut e,
-        json!({"id":"3","op":"drag","target":"#r","by":{"x":60,"y":0}}),
-    );
-    assert_ne!(js(&mut e, "r.value"), "0");
+    let slider = json!({"id":"3","op":"drag","target":"#r","by":{"x":60,"y":0}});
+    if e.chrome.as_ref().unwrap().is_light() {
+        // Its sliders do not follow the mouse, and it is not claimed.
+        no(&mut e, slider, "EFFECT_NOT_CONFIRMED");
+    } else {
+        ok(&mut e, slider);
+        assert_ne!(js(&mut e, "r.value"), "0");
+    }
 
     // Nothing there takes a drop; nothing moved.
     let err = no(

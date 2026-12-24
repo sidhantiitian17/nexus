@@ -532,6 +532,11 @@ mod tests {
             .iter()
             .filter_map(|s| report.get_key_value(*s))
             .filter(|(_, v)| **v != want)
+            // The light engine keeps no HTTP cache and cannot write a
+            // download outside its own folder.
+            .filter(|(k, _)| {
+                !(want && crate::moli::wanted() && ["httpCache", "download"].contains(&k.as_str()))
+            })
             .map(|(k, _)| k)
             .collect();
         assert_eq!(report.len(), SURFACES.len(), "{phase}: missing surfaces");

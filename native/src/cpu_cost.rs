@@ -264,6 +264,9 @@ mod tests {
     /// prints a skip; run it as nobody with nobody-test.sh.
     #[test]
     fn cpu_trim_reaches_real_chrome_launch_in_chrome() {
+        if crate::moli::wanted() {
+            return; // Chrome's own switches.
+        }
         if unsafe { libc::geteuid() } == 0 || !crate::cdp::chrome_found() {
             eprintln!("SKIP cpu_trim_reaches_real_chrome_launch_in_chrome: root or no Chrome");
             return;

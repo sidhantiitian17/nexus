@@ -103,6 +103,8 @@ const MAX_WAIT_MS: u64 = 30_000;
 pub struct HeldRequest {
     pub id: u64,
     request_id: String,
+    /// The browser's name for the same request in its network events.
+    network_id: Option<String>,
     session: Option<String>,
     pub canonical: CanonicalRequest,
     pub dropped: Vec<String>,
@@ -225,6 +227,13 @@ pub fn rearm_on_launch(
 /// Chrome's answer to a command on an interception it already dropped.
 pub fn is_dead_interception(msg: Option<&str>) -> bool {
     msg.is_some_and(|m| m.contains("Invalid InterceptionId"))
+}
+
+/// The answer to a release of a request that is no longer there. (The light
+/// engine gives the second one to `getResponseBody` for live requests too, so
+/// it must not be used as a probe.)
+fn is_gone(msg: Option<&str>) -> bool {
+    is_dead_interception(msg) || msg.is_some_and(|m| m.contains("RequestNotFound"))
 }
 
 #[derive(Debug, PartialEq)]
@@ -450,6 +459,27 @@ impl ConsentHold {
         Some(id)
     }
 
+    /// The browser reports that the page gave up the request `network_id`.
+    pub fn on_dropped(&mut self, network_id: &str) {
+        let held = self
+            .held
+            .iter()
+            .find(|h| h.network_id.as_deref() == Some(network_id));
+        if let Some(rid) = held.map(|h| h.request_id.clone()) {
+            self.on_cancelled(&rid);
+        }
+    }
+
+    /// Released, but the browser says that it was gone: it never left.
+    fn on_release_refused(&mut self, id: u64) {
+        self.released = self.released.saturating_sub(1);
+        self.cancelled += 1;
+        if self.cancelled_ids.len() >= MAX_HELD {
+            self.cancelled_ids.pop_front();
+        }
+        self.cancelled_ids.push_back(id);
+    }
+
     #[cfg(test)]
     pub fn cancelled_ids_len(&self) -> usize {
         self.cancelled_ids.len()
@@ -507,6 +537,10 @@ impl ConsentHold {
         self.held.push(HeldRequest {
             id,
             request_id: request_id.to_string(),
+            network_id: params
+                .get("networkId")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             session: session.map(str::to_string),
             canonical,
             dropped,
@@ -894,12 +928,29 @@ pub fn handle_op(
                 .map_err(op_err)?;
             // Write-ahead: the token is consumed; a failed write is an
             // unknown outcome, never a resend.
-            if !chrome.reply_detached(
+            // Only the browser's own answer says whether the request was
+            // still there to be sent.
+            let _ = crate::cdp::take_last_remote_error();
+            let sent = chrome.call_in_session(
                 rel.reply.method,
                 rel.reply.params,
                 rel.reply.session.as_deref(),
-            ) {
-                return Err(op_err("CONSENT_SEND_OUTCOME_UNKNOWN"));
+                timeout_ms.clamp(1, 5000),
+            );
+            if sent.is_err() {
+                if !is_gone(crate::cdp::take_last_remote_error().as_deref()) {
+                    return Err(op_err("CONSENT_SEND_OUTCOME_UNKNOWN"));
+                }
+                if let Some(h) = chrome.consent_hold_mut() {
+                    h.on_release_refused(id);
+                }
+                consent::with_authority(|a| a.done_with(&rel.digest)).map_err(op_err)?;
+                return Err((
+                    "CONSENT_REQUEST_CANCELLED",
+                    "The page had already dropped this request; nothing was sent. \
+                     This approval is used up, so a new request needs a new one"
+                        .to_string(),
+                ));
             }
             consent::with_authority(|a| a.done_with(&rel.digest)).map_err(op_err)?;
             Ok(json!({

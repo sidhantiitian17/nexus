@@ -751,7 +751,7 @@ const JS_PREPARE_CLICK: &str = concat!(
 macro_rules! js_click_hit_check_body {
     () => {
         r#"
-  const __nexusHitCheck = function(el, x, y) {
+  const __nexusHitCheck = function(el, x, y, weak) {
     const interactive = 'iframe,frame,a[href],button,input,select,textarea,summary,[role="button" i],[role="link" i]';
     const bad = ':disabled,[aria-disabled="true" i],[inert]';
     const insideTarget = function(node) {
@@ -813,12 +813,21 @@ macro_rules! js_click_hit_check_body {
       if (isTarget && (cs.visibility !== 'visible' || cs.pointerEvents === 'none')) return true;
       return false;
     };
+    // Clipped away or turned in 3D: this engine cannot tell what shows, so
+    // the answer is no.
+    const unseeable = function(node) {
+      const nv = (node.ownerDocument && node.ownerDocument.defaultView) || view;
+      const cs = nv.getComputedStyle(node);
+      return (cs.clipPath || 'none') !== 'none' ||
+        /3d/i.test(cs.transform || '') || /\b[xyz]\b|\s\S+\s/.test(cs.rotate || '') ||
+        (cs.backfaceVisibility === 'hidden' && (cs.transform || 'none') !== 'none');
+    };
     for (let cur = el; cur; cur = composedParent(cur)) {
-      if (hiddenByStyle(cur, cur === el)) return false;
+      if (hiddenByStyle(cur, cur === el) || (weak && unseeable(cur))) return false;
     }
     for (const fe of frameChain) {
       for (let cur = fe; cur; cur = composedParent(cur)) {
-        if (hiddenByStyle(cur, false)) return false;
+        if (hiddenByStyle(cur, false) || (weak && unseeable(cur))) return false;
       }
     }
     const coveredInteractive = function(stack, hitNode) {
@@ -874,9 +883,9 @@ macro_rules! js_click_hit_check_body {
 }
 
 const JS_CLICK_HIT_CHECK: &str = concat!(
-    "function(x, y) {",
+    "function(x, y, weak) {",
     js_click_hit_check_body!(),
-    "return __nexusHitCheck(this, x, y); }"
+    "return __nexusHitCheck(this, x, y, weak); }"
 );
 
 // Post-press, pre-release recheck: a mousedown handler may have
@@ -884,10 +893,10 @@ const JS_CLICK_HIT_CHECK: &str = concat!(
 // pre-press hit-check. Re-run the hit-check and report whether a
 // trusted mousedown was delivered to the target, in one call.
 const JS_CLICK_RECHECK: &str = concat!(
-    "function(x, y) {",
+    "function(x, y, weak) {",
     js_click_hit_check_body!(),
     "const w = this.__nexusClickWatch;",
-    "return { hit: __nexusHitCheck(this, x, y), down: w ? w.down : 0 }; }"
+    "return { hit: __nexusHitCheck(this, x, y, weak), down: w ? w.down : 0 }; }"
 );
 
 /// Controls that take no typed text: some take a whole value at once
@@ -2355,6 +2364,8 @@ pub struct Engine {
     prelaunch_state: PrelaunchState,
     prelaunch_error: Option<String>,
     sandbox_verified: bool,
+    /// A page was too large for the light engine.
+    chrome_only: bool,
     /// LATENCY-01: session per-op latency profile (wall/dispatch/confirm).
     /// REPLAY-GUARD-01 (agent09/agent42): claimed replay
     /// idempotency keys for this process. Interim in-memory
@@ -2460,6 +2471,7 @@ impl Engine {
             prelaunch_state: PrelaunchState::Off,
             prelaunch_error: None,
             sandbox_verified: false,
+            chrome_only: false,
             replay_keys: Default::default(),
             latency: crate::latency::LatencyProfile::with_enabled(latency_enabled),
             latency_cpu_start_ns: crate::latency::process_cpu_ns(),
@@ -2556,6 +2568,7 @@ impl Engine {
             profile: self.profile.clone(),
             egress_guard,
             egress_bundle_id,
+            chrome_only: self.chrome_only,
         }
     }
 
@@ -2889,6 +2902,9 @@ impl Engine {
     }
 
     fn verify_probe_sandbox(&self, probe: &mut Chrome) -> Result<Value, String> {
+        if probe.is_light() {
+            return light_sandbox_evidence(probe);
+        }
         probe.call("Page.enable", json!({}), 5000)?;
         probe.call("Runtime.enable", json!({}), 5000)?;
         probe.clear_events();
@@ -3100,6 +3116,8 @@ impl Engine {
                         "sandboxVerified": self.sandbox_verified,
                         "chromeFound": crate::cdp::chrome_found(),
                         "chromePath": inputs.chrome_path,
+                        "engine": self.engine_name(),
+                        "lightEngineRefused": self.chrome.as_ref().and_then(Chrome::light_refused),
                         "chromeExecutable": inputs.chrome_executable,
                         "runningAsRoot": inputs.uid == 0 || inputs.euid == 0,
                         "sandboxUsable": assess.sandbox_usable,
@@ -3203,7 +3221,7 @@ impl Engine {
                     })
                     .map_err(|e| EngineError::new(e.code, e.message))
             }
-            "navigate" => self.op_navigate(obj, timeout_ms),
+            "navigate" => self.navigate_and_weigh(obj, timeout_ms),
             "discover" => self.op_discover(obj, timeout_ms),
             "click" => self.op_click(obj, timeout_ms),
             "fill" => self.op_fill(obj, timeout_ms),
@@ -4211,7 +4229,7 @@ impl Engine {
                 .call_on_object(
                     &resolved.object_id,
                     JS_CLICK_RECHECK,
-                    vec![json!(x), json!(y)],
+                    vec![json!(x), json!(y), json!(self.weak_hits())],
                     true,
                     timeout_ms,
                 )
@@ -5629,6 +5647,46 @@ impl Engine {
         })
     }
 
+    fn engine_name(&self) -> &'static str {
+        match &self.chrome {
+            Some(c) if c.is_light() => "moli",
+            Some(_) => "chrome",
+            None if crate::moli::wanted() && !self.chrome_only => "moli",
+            None => "chrome",
+        }
+    }
+
+    /// Opens the page, and in the light engine looks at what it costs. A first
+    /// page over the limit is opened again in Chrome, where there is one.
+    /// Later pages stay: moving would lose what the site keeps in the browser.
+    fn navigate_and_weigh(
+        &mut self,
+        obj: &Map<String, Value>,
+        timeout_ms: u64,
+    ) -> Result<OpSuccess, EngineError> {
+        let first = self.epoch == 0;
+        let mut done = self.op_navigate(obj, timeout_ms)?;
+        let light = self.chrome.as_ref().filter(|c| c.is_light());
+        let Some(mb) = light
+            .and_then(Chrome::browser_pid)
+            .and_then(crate::moli::pss_mb)
+            .filter(|mb| *mb > crate::moli::limit_mb())
+        else {
+            return Ok(done);
+        };
+        if first && crate::cdp::chrome_found() {
+            self.fetch_guard_installed = false;
+            if let Some(mut c) = self.chrome.take() {
+                c.close();
+            }
+            self.chrome_only = true;
+            done = self.op_navigate(obj, timeout_ms)?;
+            done.data["movedToChrome"] = json!(true);
+        }
+        done.data["lightEngineMb"] = json!(mb);
+        Ok(done)
+    }
+
     fn op_navigate(
         &mut self,
         obj: &Map<String, Value>,
@@ -6714,11 +6772,17 @@ impl Engine {
             .map_err(|c| map_cdp_error(&c, "INTERNAL_ERROR", "Failed to dispatch mouse event"))
     }
 
+    /// The light engine finds what lies under a point without looking at
+    /// `clip-path` or at 3D turns, so a button that nobody sees looks usable.
+    fn weak_hits(&self) -> bool {
+        self.chrome.as_ref().is_some_and(Chrome::is_light)
+    }
+
     fn click_hit_ok(&mut self, object_id: &str, x: f64, y: f64, timeout_ms: u64) -> bool {
         self.call_on_object(
             object_id,
             JS_CLICK_HIT_CHECK,
-            vec![json!(x), json!(y)],
+            vec![json!(x), json!(y), json!(self.weak_hits())],
             true,
             timeout_ms,
         )
@@ -6889,7 +6953,7 @@ impl Engine {
             .call_on_object(
                 object_id,
                 JS_CLICK_RECHECK,
-                vec![json!(x), json!(y)],
+                vec![json!(x), json!(y), json!(self.weak_hits())],
                 true,
                 timeout_ms,
             )
@@ -10983,6 +11047,25 @@ fn proc_status_of(pid: u64) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{pid}/status")).ok()
 }
 
+/// The light engine runs pages in its one process, which Nexus put in `jail`.
+/// The process does not start when a part of the jail fails, so what the
+/// kernel shows of that process here stands for all of it.
+fn light_sandbox_evidence(engine: &Chrome) -> Result<Value, String> {
+    let pid = engine.browser_pid().filter(|p| *p > 0);
+    let pid = pid.ok_or("SANDBOX_BROWSER_MISMATCH")?;
+    let status = proc_status_of(pid).ok_or("SANDBOX_EVIDENCE_MISSING")?;
+    let (nnp, seccomp, filters) = parse_proc_sandbox_status(&status);
+    if nnp != Some(1) || seccomp != Some(2) || filters.unwrap_or(0) < 1 {
+        return Err("SANDBOX_FAILED".into());
+    }
+    Ok(json!({
+        "ok": true, "sandboxed": true, "procVerified": true, "sameInstance": true,
+        "engine": "moli", "browserPid": pid,
+        "rendererCount": 1, "verifiedRenderers": 1,
+        "noNewPrivs": nnp, "seccomp": seccomp, "seccompFilters": filters,
+    }))
+}
+
 /// Same-instance sandbox proof (SANDBOX-SAME-01): the renderer
 /// evidence must come from the browser process this handle
 /// spawned, over that browser's own CDP connection.
@@ -13285,6 +13368,8 @@ mod settled_wait_tests {
 }
 
 #[cfg(test)]
+mod moli_tests;
+#[cfg(test)]
 mod sends_tests;
 
 #[cfg(test)]
@@ -13314,9 +13399,6 @@ mod click_hit_check_tests {
     /// instead of letting it run unverified.
     fn run_fixture_page(html: &str) -> (String, Value) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let html_path = dir.path().join("fixture.html");
-        std::fs::write(&html_path, html).expect("write html");
-        let url = format!("file://{}", html_path.display());
         let env_guard = crate::cdp::CHROME_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -13326,8 +13408,12 @@ mod click_hit_check_tests {
             profile: None,
             egress_guard: None,
             egress_bundle_id: None,
+            chrome_only: false,
         })
         .expect("fixture Chrome launch failed (sandboxed launch is mandatory)");
+        let html_path = chrome.own_dir().unwrap_or(dir.path()).join("fixture.html");
+        std::fs::write(&html_path, html).expect("write html");
+        let url = format!("file://{}", html_path.display());
         // Discovery has read the env; the lock only guards the launch.
         drop(env_guard);
         let browser_pid = chrome.browser_pid().expect("browser pid");
@@ -13366,6 +13452,11 @@ mod click_hit_check_tests {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        if chrome.is_light() {
+            let evidence = light_sandbox_evidence(&chrome).expect("the jail's proof");
+            chrome.close();
+            return (payload, evidence);
+        }
         let proc_info = chrome
             .browser_call("SystemInfo.getProcessInfo", json!({}), 5000)
             .expect("process info");
@@ -13517,6 +13608,7 @@ mod click_hit_check_tests {
     }
 
     fn run_cases_in_chrome(hit_js: &str) -> Vec<(String, bool)> {
+        let weak = crate::moli::wanted();
         let html = format!(
             r#"<!doctype html><html><body><div id="out"></div><script>
 try {{
@@ -13538,7 +13630,7 @@ function run(name, markup, pick, setup, coords) {{
     y = r.top + r.height / 2;
   }}
   let ok;
-  try {{ ok = hit.call(el, x, y) === true; }} catch (_) {{ ok = false; }}
+  try {{ ok = hit.call(el, x, y, {weak}) === true; }} catch (_) {{ ok = false; }}
   results.push([name, ok]);
   host.remove();
 }}

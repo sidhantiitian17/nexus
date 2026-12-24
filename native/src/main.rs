@@ -25,6 +25,7 @@ mod gym_sim;
 mod human_approval;
 mod ide;
 mod ir;
+mod jail;
 mod lane;
 mod lane_cli;
 mod latency;
@@ -32,6 +33,7 @@ mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch
 mod mandate;
 mod mcp;
+mod moli;
 mod ocr;
 #[allow(dead_code)] // OUTBOX-01 transactional outbox, not yet wired into dispatch
 mod outbox;

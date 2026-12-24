@@ -186,6 +186,7 @@ impl Chrome {
             ],
             rem(),
         )?;
+        self.state_identity()?;
         let attach_ms = ms(t_attach);
         self.events.clear();
         Ok(json!({

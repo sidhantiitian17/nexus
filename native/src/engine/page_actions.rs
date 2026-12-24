@@ -400,7 +400,13 @@ impl Engine {
             let private = |_| EngineError::new("INTERNAL_ERROR", "No private folder for uploads");
             if self.upload_stage.is_none() {
                 // Made 0700 by tempfile.
-                let dir = tempfile::Builder::new().prefix("nexus-upload-").tempdir();
+                let mut b = tempfile::Builder::new();
+                b.prefix("nexus-upload-");
+                // The light engine reads nothing outside its own folder.
+                let dir = match self.chrome.as_ref().and_then(crate::cdp::Chrome::own_dir) {
+                    Some(own) => b.tempdir_in(own),
+                    None => b.tempdir(),
+                };
                 self.upload_stage = Some(dir.map_err(private)?);
             }
             let stage = self.upload_stage.as_ref().expect("made above").path();
