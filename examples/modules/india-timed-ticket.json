@@ -1,0 +1,128 @@
+{
+  "category": "travel_ticket",
+  "id": "india-timed-ticket",
+  "inputs": [
+    {
+      "kind": "date",
+      "name": "travel_date",
+      "required": true
+    },
+    {
+      "kind": "station_code",
+      "name": "origin_station",
+      "required": true
+    },
+    {
+      "kind": "station_code",
+      "name": "destination_station",
+      "required": true
+    },
+    {
+      "kind": "text_ref",
+      "name": "passenger_ref",
+      "required": true
+    },
+    {
+      "kind": "secret_ref",
+      "name": "account_ref",
+      "required": true
+    },
+    {
+      "kind": "money_minor",
+      "name": "fare_cap",
+      "required": true
+    },
+    {
+      "kind": "choice",
+      "name": "seat_class",
+      "required": false
+    },
+    {
+      "kind": "count",
+      "name": "passenger_count",
+      "required": true
+    }
+  ],
+  "permissions": {
+    "actions": [
+      "schedule",
+      "observe",
+      "fill",
+      "submit",
+      "pay_within_cap",
+      "account_access"
+    ],
+    "budget": {
+      "currency": "INR",
+      "max_minor": 500000
+    },
+    "data_classes": [
+      "travel_details",
+      "identity_ref",
+      "payment_authorization",
+      "contact_ref"
+    ],
+    "expires_at_unix": 4102444800,
+    "origins": [
+      "https://www.irctc.co.in"
+    ]
+  },
+  "schema_version": 1,
+  "steps": [
+    {
+      "action": "schedule",
+      "input": "travel_date",
+      "op": "schedule_at",
+      "reason": null
+    },
+    {
+      "action": "account_access",
+      "input": "account_ref",
+      "op": "require_account_permission",
+      "reason": null
+    },
+    {
+      "action": "pay_within_cap",
+      "input": "fare_cap",
+      "op": "check_wallet_cap",
+      "reason": null
+    },
+    {
+      "action": "fill",
+      "input": "origin_station",
+      "op": "prepare_form",
+      "reason": null
+    },
+    {
+      "action": "fill",
+      "input": "destination_station",
+      "op": "prepare_form",
+      "reason": null
+    },
+    {
+      "action": null,
+      "input": null,
+      "op": "stop_for_user",
+      "reason": "captcha"
+    },
+    {
+      "action": "submit",
+      "input": "passenger_ref",
+      "op": "submit_within_permission",
+      "reason": null
+    },
+    {
+      "action": "observe",
+      "input": null,
+      "op": "verify_result",
+      "reason": null
+    }
+  ],
+  "success": {
+    "condition": "external_result_unknown",
+    "outcome": "unknown"
+  },
+  "tier": "free_contribution",
+  "version": "1.0.0",
+  "visibility": "shareable"
+}

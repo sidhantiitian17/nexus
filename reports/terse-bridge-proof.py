@@ -20,9 +20,8 @@ import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BIN_SRC = os.path.expanduser(
-    "~/workspace/project-incoming/reports/cargo-target-native/release/nexus"
-)
+BIN_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 WORK = "/tmp/terse-bridge-proof"
 BIN = "/tmp/nexus-terse-bridge-bin"
 

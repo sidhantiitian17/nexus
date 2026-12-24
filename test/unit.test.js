@@ -24,10 +24,54 @@ import {
   runJsonlProtocolBenchmark,
   runRealBrowserBenchmark,
 } from '../bench/benchmark.js';
-import { PlaywrightBrowserDriver } from '../src/driver-playwright.js';
+import { isInertOrDisabled, PlaywrightBrowserDriver } from '../src/driver-playwright.js';
 import { parseInteractiveInput, validateCommand } from '../src/protocol.js';
 import { parseJsonlScript, substituteParams } from '../src/replay.js';
 import { sanitizePageText, validateCdpUrl, validateNavigationUrl } from '../src/security.js';
+
+
+// INERT-01: driver fill/press guard ka hisaab -- inert self/ancestor,
+// inert="false" (boolean attribute), modal dialog ke bahar ka hissa
+// (bina attribute), shadow host inert; dialog ke andar ka control aur
+// normal control bachein. Fake DOM: asal Chrome proof native ka hai
+// (reports/inert-proof.py), ye unit parity pin hai.
+test('inert: isInertOrDisabled covers self/ancestor/modal/shadow', () => {
+  const doc = (modals = []) => ({
+    nodeType: 9,
+    querySelectorAll: (sel) => (sel === 'dialog:modal' ? modals : []),
+  });
+  const el = ({ attrs = {}, parent = null, root = null, disabled = false } = {}) => ({
+    disabled,
+    parentElement: parent,
+    hasAttribute: (n) => n in attrs,
+    getAttribute: (n) => (n in attrs ? attrs[n] : null),
+    getRootNode: () => root,
+    ownerDocument: null,
+  });
+  const plainDoc = doc();
+  const body = el({ root: plainDoc });
+  const normal = el({ parent: body, root: plainDoc });
+  assert.equal(isInertOrDisabled(normal), false);
+  assert.equal(isInertOrDisabled(el({ attrs: { inert: '' }, parent: body, root: plainDoc })), true);
+  assert.equal(isInertOrDisabled(el({ attrs: { inert: 'false' }, parent: body, root: plainDoc })), true);
+  const wrap = el({ attrs: { inert: '' }, parent: body, root: plainDoc });
+  assert.equal(isInertOrDisabled(el({ parent: wrap, root: plainDoc })), true);
+  assert.equal(isInertOrDisabled(el({ disabled: true, parent: body, root: plainDoc })), true);
+  // Modal: dialog ke andar bacha, bahar inert.
+  const dialog = el({ root: null });
+  const modalDoc = doc([dialog]);
+  dialog.getRootNode = () => modalDoc;
+  dialog.contains = (n) => n === dialog || n.parentElement === dialog;
+  const inside = el({ parent: dialog, root: modalDoc });
+  const outside = el({ parent: el({ root: modalDoc }), root: modalDoc });
+  assert.equal(isInertOrDisabled(inside), false);
+  assert.equal(isInertOrDisabled(outside), true);
+  // Shadow: host inert toh andar ka control inert.
+  const host = el({ attrs: { inert: '' }, parent: body, root: plainDoc });
+  const shadowRoot = { nodeType: 11, host };
+  const shadowBtn = el({ root: shadowRoot });
+  assert.equal(isInertOrDisabled(shadowBtn), true);
+});
 
 const ROOT = process.cwd();
 const TEST_RUNTIME = path.join(ROOT, '.nexus', 'runtime', 'test-tmp');

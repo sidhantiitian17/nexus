@@ -8,8 +8,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 # return them verbatim. Direct extract of a script/hidden element refuses.
 # Visible text and non-sensitive values keep working.
 
-SRC = os.path.expanduser(
-    "~/workspace/project-incoming/reports/cargo-target-native/release/nexus")
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 BIN = "/tmp/nexus-extract-script"
 shutil.copy(SRC, BIN)
 os.chmod(BIN, 0o755)

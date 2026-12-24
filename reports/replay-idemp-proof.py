@@ -5,8 +5,8 @@ alag spec = conflict; galat key = MALFORMED; bina key purana
 behaviour. Chrome nahi chahiye (ping steps)."""
 import json, os, shutil, subprocess, sys, tempfile
 
-BIN_SRC = os.path.expanduser(
-    "~/workspace/project-incoming/reports/cargo-target-native/release/nexus")
+BIN_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 work = tempfile.mkdtemp(prefix="replay-idemp-proof-")
 os.chmod(work, 0o777)
 bin_path = os.path.join(work, "nexus")

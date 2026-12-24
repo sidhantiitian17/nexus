@@ -689,6 +689,58 @@ fn a_bad_step_stops_a_replay_before_it_starts() {
 }
 
 /// Hand-made menus and draggable things are listed, and work by their refs.
+/// The quick check that runs before the selector must let through everything
+/// that the selector names, or an action has no target to name.
+#[test]
+fn discover_quick_check_drops_nothing_the_selector_names() {
+    if root() {
+        return;
+    }
+    let (port, _) = site();
+    let mut e = plain(port);
+    js(
+        &mut e,
+        "{const u=document.createElement('section');u.innerHTML=`<details><summary id=q1>More</summary>x</details>\
+         <p id=q2 draggable=true>drag me</p><p id=q3 role=tab>tab</p><p id=q4 role=switch>switch</p>\
+         <p id=q5 role=menuitem>item</p><p id=q6 tabindex=0>stop</p>\
+         <a id=q8 href='/x'>link</a><textarea id=q9></textarea>`;document.body.prepend(u)}",
+    );
+    let r = ok(&mut e, json!({"id":"1","op":"discover","limit":100}));
+    let all = r["elements"].as_array().unwrap();
+    for id in ["q1", "q2", "q3", "q4", "q5", "q6", "q8", "q9"] {
+        assert!(all.iter().any(|x| x["id"] == id), "{id} not in {r}");
+    }
+}
+
+/// A control behind an open modal dialog is out of a person's reach, so it is
+/// out of an agent's reach too, by whatever name it is called.
+#[test]
+fn a_control_behind_a_modal_dialog_takes_no_action() {
+    if root() {
+        return;
+    }
+    let (port, _) = site();
+    let mut e = plain(port);
+    js(
+        &mut e,
+        "{const d=document.createElement('dialog');d.innerHTML='<select id=inside><option>1</option><option>2</option></select>';\
+         document.body.append(d);d.showModal()}",
+    );
+    for cmd in [
+        json!({"id":"1","op":"select","target":"#city","label":"Pune"}),
+        json!({"id":"2","op":"drag","target":"#li1","to":"#bin"}),
+        json!({"id":"3","op":"fill","target":"#d","value":"2026-05-06"}),
+    ] {
+        let r = e.execute(&cmd);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    assert_eq!(js(&mut e, "city.value+d.value+log.textContent"), "");
+    ok(
+        &mut e,
+        json!({"id":"4","op":"select","target":"#inside","label":"2"}),
+    );
+}
+
 #[test]
 fn discover_lists_menu_entries_and_draggable_things() {
     if root() {

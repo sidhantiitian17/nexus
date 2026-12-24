@@ -23,6 +23,7 @@ It never overwrites a key and never prints the private one.
 | `sudo -k nexus approve strategy <code>` | one strategy journal and its plan |
 | `sudo -k nexus approve bundle <code>` | one browser permission ([BUNDLE.md](BUNDLE.md)), before the task starts |
 | `sudo -k nexus approve payment <code>` | one payment ([PAYMENT.md](PAYMENT.md)), or that an unclear payment was not made |
+| `sudo -k nexus approve yes <code>` | something that stays allowed: a trusted site or an exception for one ([TRUST.md](TRUST.md)), a ticket plan ([TATKAL.md](TATKAL.md)), sharing free workflows ([MODULES.md](MODULES.md)) |
 
 The command shows the limits first, then the unchecked words of the program that asks. It signs only
 if you type the code. Read what this command prints, not what an agent told you about it.
@@ -45,9 +46,11 @@ All in `~/.nexus/approvals`, where the home directory comes from the password da
 `HOME` or `NEXUS_HOME`:
 
 - `pending/<kind>-<code>.json`: what is asked. `kind` is `run`, `consent`,
-  `strategy`, `bundle` or `payment`; `code` is the
+  `strategy`, `bundle`, `payment` or `yes`; `code` is the
   first 8 hex characters of the digest.
 - `signed/<kind>-<code>.json`: the answer. For a run: `{"planDigest","runId","keyId","signature"}`.
+- `human-yes.json` in the Nexus home: the signed answers of kind `yes`. Each is checked again whenever it
+  is used, for exactly that thing and that Nexus home; an entry written by hand counts for nothing.
 - `runs/used-runs`, `runs/<run id>.grant`: run ids that were opened, and what each run released.
 
 Root reads and writes these with the user's own rights: a helper thread gives up root, its groups and

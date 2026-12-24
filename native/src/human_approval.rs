@@ -11,6 +11,7 @@
 //! - `command`: the root commands that show the text and sign
 //! - `bundle_request`: a browser permission and the signature on it
 //! - `payment_request`: one payment, or the money of an unclear one
+//! - `standing`: a yes that stays, for a site, a ticket plan or the library
 //! - `plan_json`: strict JSON for a `RunPlan`
 //! - `runs`: opens an approved run and keeps its audit file
 //!
@@ -32,6 +33,7 @@ pub mod keys;
 pub mod payment_request;
 pub mod plan_json;
 pub mod runs;
+pub mod standing;
 
 pub use keys::{load_trusted_verifier, SigningKey};
 

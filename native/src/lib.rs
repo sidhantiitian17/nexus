@@ -3,4 +3,7 @@
 //! resident: `state_integrity`, so the supervisor (separate-UID
 //! deployment target) compiles the same dispatch guard the engine
 //! will call, instead of a copy that can drift.
+pub mod module;
 pub mod state_integrity;
+pub mod tatkal;
+pub mod trust;

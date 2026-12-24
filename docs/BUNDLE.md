@@ -76,7 +76,10 @@ Rules jo infrastructure enforce karta hai:
 - Expiry hadd: `expiresUnix` ab se 30 din se aage hai toh declare
   refuse (`BUNDLE_EXPIRY_TOO_FAR`) — ek approval saalon tak zinda nahi.
 - Storage `$NEXUS_HOME/bundles.jsonl`, 0600/0700, symlink refuse, corrupt
-  ya tampered snapshot (cap badha kar) fail-closed.
+  ya tampered snapshot (cap badha kar) fail-closed. Store I/O failure
+  (disk full, permission, read-only FS) `BUNDLE_CORRUPT` nahi banta —
+  kind ke saath `BUNDLE_IO_*` code aata hai (BUNDLE-IO-01,
+  docs/ERROR-CONTRACT.md); refuse phir bhi fail-closed hi hota hai.
 - Amounts minor units (paise/cents) mein, checked arithmetic.
 
 ## Evidence (2026-12-18)
@@ -385,3 +388,29 @@ fmt/clippy clean, native **658 pass** (lib 78 + main 540 + supervisor 40,
   reconcile 250ms tak navigation-start ka wait kar sakta hai.
 - Currency minor unit 100-per-major assume karta hai (INR/USD/EUR);
   zero-decimal currencies (JPY) ke liye formatting alag chahiye hogi.
+
+## Worker reuse (2026-12-21, WORKER-REUSE-01)
+
+Parallel workers pehle single-use the: har task ek fresh Chrome
+launch khaata tha, aur wahi CPU/task ka sabse bada hissa tha
+(measured 1.348 CPU-s/task, 12-task gated fixture, jobs=2).
+Reuse opt-in hai: `nexus parallel run --warm-reuse`
+([WARM-CONTEXT.md](WARM-CONTEXT.md)). Flag ke bina har task ko naya worker
+milta hai. Flag ke saath bhi worker tabhi agla task leta hai jab:
+transport poora saaf raha ho, worker ne kabhi provisioned secrets
+na liye hon, run cancel na hua ho, worker 50-task cap ke andar ho,
+aur post-task `reset` dono baatein sabit kare: bilkul naya
+BrowserContext (`isolation:"fresh_context"`) aur khaali cookie jar
+(`cookiesCleared:true`, engine jar dobara padh kar hi ye deta hai).
+Checkout pehle jaisa hi exact origin-pin maangta hai, isliye reused
+worker sirf usi origin ke task ko milta hai jis ke liye spawn hua
+tha. Secret-declaring task hamesha fresh worker leta hai aur woh
+worker kabhi reuse nahi hota.
+`task_finished` ab `workerId`, `workerReused`, `resetVerified`
+deta hai; `run_finished` mein `workersSpawned`/`workersReused`/`warmReused`.
+Purane reset (ek hi context, storage saaf) par measured (usi fixture, asal Chrome, nobody): 12 task, 2 worker,
+10 reused, har task ko pichhla cookie/localStorage canary nahi
+dikha, CPU/task 0.462 aur 0.384 CPU-s (do runs), wall
+13.6s -> 4.9/3.9s. Multi-origin run mein pin mismatch par
+worker recycle hokar fresh spawn hota hai, isliye bachat
+same-origin batches mein sabse zyada hai.

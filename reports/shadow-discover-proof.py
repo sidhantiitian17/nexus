@@ -7,8 +7,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 # hona chahiye. Closed shadow aur cross-origin iframe ke andar ka
 # content kabhi nahi dikhna chahiye. Light DOM pehle jaisa.
 
-SRC = os.path.expanduser(
-    "~/workspace/project-incoming/reports/cargo-target-native/release/nexus")
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 BIN = "/tmp/nexus-shadow-discover"
 shutil.copy(SRC, BIN)
 os.chmod(BIN, 0o755)

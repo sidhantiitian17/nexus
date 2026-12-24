@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Gate replay verification: positive control + three negative controls.
+// Gate replay verification: positive control + negative controls.
 //
 // Positive: the real fixture starts idle/empty with submit count 0 and
 // only produces RESULT:<query> after a real submit. The replay must
@@ -35,6 +35,9 @@
 // validation (ledger queries must equal ["alpha-42"]) rejects it.
 // The positive control asserts the same equality on the real
 // fixture, so the query check itself is falsifiable both ways.
+//
+// Negative E (unsigned file, no local exception): replay must refuse
+// before any step runs, because it needs a signed spec by default.
 //
 // Usage: node scripts/gate-replay-verify.mjs [nexus-binary]
 // Env:   NEXUS_BIN overrides the binary path.
@@ -125,7 +128,10 @@ const page = (status, value, script) => `<!doctype html><html><body>
 const noopSubmit = `document.getElementById('search-form')
   .addEventListener('submit', (e) => e.preventDefault());`;
 
-function runReplay(url) {
+function runReplay(url, flags = ['--allow-unsigned']) {
+  // The example is an unsigned local fixture. Replay refuses one by default
+  // (APISPEC-09), so these controls ask for the local exception by name;
+  // negative E below checks that the default itself still refuses.
   // Async spawn is required: the fixture servers live in this
   // process, and a synchronous spawn would block the event loop
   // and starve them (navigate then times out for the wrong reason).
@@ -133,8 +139,8 @@ function runReplay(url) {
   const t0 = Date.now();
   return new Promise((resolve) => {
     const child = (typeof process.getuid === 'function' && process.getuid() === 0)
-      ? spawn('setpriv', ['--reuid=nobody', '--regid=nogroup', '--clear-groups', bin, 'replay', replayFile, '--params', params])
-      : spawn(bin, ['replay', replayFile, '--params', params]);
+      ? spawn('setpriv', ['--reuid=nobody', '--regid=nogroup', '--clear-groups', bin, 'replay', replayFile, '--params', params, ...flags])
+      : spawn(bin, ['replay', replayFile, '--params', params, ...flags]);
     let out = '';
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { out += d; });
@@ -226,6 +232,15 @@ try {
     negD.status === 0 && dSteps === 11 && wrongQuery.getSubmits() === 1 &&
       JSON.stringify(dQueries) !== JSON.stringify(['alpha-42']),
     `exit=${negD.status} steps=${dSteps} ledger=${wrongQuery.getSubmits()} queries=${JSON.stringify(dQueries)}`);
+
+  const eTag = `${runTag}-e`;
+  const negE = await runReplay(`${good.url}?run=${eTag}`, []);
+  const e = failInfo(negE);
+  console.log(`\nNEGATIVE E (unsigned replay, no local exception): exit=${negE.status} ms=${negE.ms} code=${e.code}`);
+  check('negative E refused before any step',
+    negE.status !== 0 && e.code === 'APISPEC_INVALID' &&
+      negE.parsed?.error?.details?.stepsExecuted === 0 && good.getSubmits(eTag) === 0,
+    `code=${e.code} ledger=${good.getSubmits(eTag)}`);
 
   console.log(`\nRESULT: ${allOk ? 'ALL CONTROLS PASS' : 'CONTROL FAILURE'}`);
   process.exitCode = allOk ? 0 : 1; // not process.exit: finally must clean up

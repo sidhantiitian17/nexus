@@ -8,8 +8,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 # aria-hidden decorative canvas nahi aana chahiye. Discover label
 # script/style canary kabhi verbatim nahi dega (button ke andar bhi).
 
-SRC = os.path.expanduser(
-    "~/workspace/project-incoming/reports/cargo-target-native/release/nexus")
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 BIN = "/tmp/nexus-canvas-discover"
 shutil.copy(SRC, BIN)
 os.chmod(BIN, 0o755)
@@ -159,11 +159,15 @@ else:
     ck("fill canvas fail-closed", False, "no ref")
 
 # observe contract unchanged: top-document light DOM rows only,
-# canvas drawn content observe nahi karta (rows = light+leaky).
+# OBSERVE-DEEP-01: canvas rows observe mein bhi (tag 5), drawn
+# content phir bhi nahi. 2 button + 7 canvas (tiny/decor bahar,
+# hidden canvas visible=0 row ke saath).
 r = op(op="observe", force=True)
 rows = ((r.get("result") or {}).get("rows")) or []
-ck("observe rows light-DOM only (2)", r.get("ok") is True and len(rows) == 2,
-   r)
+ck("observe rows deep canvas samet (9, canvas 7)",
+   r.get("ok") is True and len(rows) == 9 and
+   sum(1 for x in rows if x[0] == 5) == 7 and
+   any(x[0] == 5 and x[2] == 0 for x in rows), rows)
 
 p.stdin.close()
 p.wait(timeout=30)

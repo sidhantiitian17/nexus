@@ -175,6 +175,14 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "Restart the session, re-observe state, then decide; do not blind-retry.",
         ),
         // Browser never started: no side effect possible.
+        // RESET-ISOLATION-01: isolation clear failed; reset is
+        // idempotent and retains its origin set, so one retry is
+        // safe. Never reuse the browser until a reset succeeds.
+        "RESET_FAILED" => spec(
+            true,
+            "retry_reset_once",
+            "Retry reset once; do not reuse this browser for another task until reset succeeds.",
+        ),
         "BROWSER_LAUNCH_FAILED" => spec(
             true,
             "run_sandbox_probe_then_retry",
@@ -409,7 +417,12 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "Printable press into sensitive focus is refused; fill secrets only via secretRef.",
         ),
         // ---- Paper run engine (docs/TRADE-RUN.md). ----
-        "TRADE_HUMAN_ONLY" | "BUNDLE_HUMAN_ONLY" | "PAY_HUMAN_ONLY" => spec(
+        "TRADE_HUMAN_ONLY"
+        | "BUNDLE_HUMAN_ONLY"
+        | "PAY_HUMAN_ONLY"
+        | "TRUST_HUMAN_ONLY"
+        | "TATKAL_HUMAN_ONLY"
+        | "MODULE_HUMAN_ONLY" => spec(
             false,
             "human_approval",
             "Show the person the limits and the approve command; only they can run it, in their own terminal.",
@@ -679,7 +692,7 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
         ),
         // Warm reset / CDP plumbing: the browser state is uncertain.
         "RESET_STALE_TARGET"
-        | "RESET_STALE_CONTEXT"
+        | "RESET_STALE_CONTEXT" | "RESET_COOKIES_REMAIN"
         | "CDP_PROTOCOL_ERROR"
         | "CDP_REMOTE_ERROR"
         | "CDP_SERIALIZE_ERROR" => spec(
@@ -696,6 +709,120 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             true,
             "initialize_then_retry",
             "Send initialize first; nothing ran, so the request is safe to resend.",
+        ),
+        // ERRCONTRACT-PARALLEL-01: parallel worker/journal codes.
+        // *_BEFORE_DISPATCH and spawn/lock refusals dispatched no
+        // step, so no effect can have happened: safe to resend.
+        "WORKER_TIMEOUT_BEFORE_DISPATCH"
+        | "WORKER_CRASH_BEFORE_DISPATCH"
+        | "PROTOCOL_DESYNC_BEFORE_DISPATCH"
+        | "WORKER_SPAWN_FAILED" => spec(
+            true,
+            "retry_task_once",
+            "No step was dispatched and no effect happened; retry the task once.",
+        ),
+        "OUTPUT_TOO_LARGE_BEFORE_DISPATCH" => spec(
+            true,
+            "narrow_request_then_retry",
+            "No step was dispatched; narrow the request, then retry the task once.",
+        ),
+        "JOURNAL_LOCKED" => spec(
+            true,
+            "wait_for_journal_then_retry",
+            "Another run holds this journal; wait for it to finish, then retry.",
+        ),
+        // Dispatched/mid-task failures: effect may have landed.
+        "WORKER_TIMEOUT"
+        | "WORKER_CRASH"
+        | "PROTOCOL_DESYNC"
+        | "DISPATCHED_UNKNOWN"
+        | "SCHEDULER_STUCK" => spec(
+            false,
+            "verify_state_before_retry",
+            "Outcome is unknown; re-observe state and reconcile, never blind-retry.",
+        ),
+        "STEP_FAILED" | "DEPENDENCY_FAILED" => spec(
+            false,
+            "inspect_failed_steps",
+            "Inspect the failed step or dependency and re-observe state before re-running.",
+        ),
+        // Journal/spec state: fix the state, never force past it.
+        "JOURNAL_CORRUPT" | "JOURNAL_SYMLINK" | "REPLAY_JOURNAL_CORRUPT" => spec(
+            false,
+            "repair_journal",
+            "Journal is corrupt or symlinked; repair or start a fresh journal, do not force it.",
+        ),
+        "JOURNAL_EXISTS" | "SPEC_MISMATCH" => spec(
+            false,
+            "use_matching_journal_or_spec",
+            "Journal already exists for a different spec; resume that spec or use a fresh journal.",
+        ),
+        "JOURNAL_IO" | "REPLAY_JOURNAL_UNAVAILABLE" => spec(
+            false,
+            "fix_journal_path",
+            "Journal could not be read or written; fix the path/permissions, then resend.",
+        ),
+        // Bundle gates in parallel/replay paths: approval fix only.
+        "BUNDLE_REQUIRED" | "BUNDLE_NOT_FOUND" | "BUNDLE_INVALID" => spec(
+            false,
+            "fix_permission_bundle",
+            "Declare and approve a permission bundle covering this action first.",
+        ),
+        "BUNDLE_CORRUPT" => spec(
+            false,
+            "repair_permission_bundle",
+            "Bundle record is corrupt; re-declare and re-approve it, do not bypass the gate.",
+        ),
+        // BUNDLE-IO-01: store I/O failure is not corruption; the
+        // kind is in the code, the fix is storage, not re-approval.
+        "BUNDLE_IO_STORAGE_FULL" | "BUNDLE_IO_QUOTA_EXCEEDED" | "BUNDLE_IO_FILE_TOO_LARGE" => {
+            spec(
+                false,
+                "free_storage_space",
+                "Storage is full or over quota; free space, then resend. Do not bypass the gate.",
+            )
+        }
+        "BUNDLE_IO_PERMISSION_DENIED"
+        | "BUNDLE_IO_READ_ONLY_FILESYSTEM"
+        | "BUNDLE_IO_NOT_FOUND"
+        | "BUNDLE_IO_ALREADY_EXISTS"
+        | "BUNDLE_IO_NOT_A_DIRECTORY"
+        | "BUNDLE_IO_IS_A_DIRECTORY"
+        | "BUNDLE_IO_TOO_MANY_OPEN_FILES"
+        | "BUNDLE_IO_INVALID_FILENAME"
+        | "BUNDLE_IO_FILESYSTEM_LOOP"
+        | "BUNDLE_IO_INPUT_OUTPUT_ERROR"
+        | "BUNDLE_IO_INTERRUPTED"
+        | "BUNDLE_IO_OTHER" => spec(
+            false,
+            "fix_bundle_store",
+            "Bundle store I/O failed; fix the path, permissions or filesystem, then resend.",
+        ),
+        "PARALLEL_BUNDLE_BUDGET_FORBIDDEN" | "PROFILE_POOL_FORBIDDEN" => spec(
+            false,
+            "fix_parallel_spec",
+            "This parallel configuration is forbidden; correct the spec, do not bypass the gate.",
+        ),
+        "SECRET_HOST_INVALID" => spec(
+            false,
+            "verify_secret_host_binding",
+            "Secret host binding is invalid; re-provision it bound to the exact host.",
+        ),
+        "SECRET_VALUE_EMPTY" => spec(
+            false,
+            "provision_secret",
+            "Re-provision the secret with a non-empty value; never paste it in a request.",
+        ),
+        // Replay idempotency: a claimed key is never re-executed.
+        "REPLAY_DUPLICATE" | "REPLAY_IDEMPOTENCY_CONFLICT" => spec(
+            false,
+            "verify_state_before_retry",
+            "This replay key was already claimed; check details.priorOutcome, do not re-run effects.",
+        ),
+        "REPLAY_PREFLIGHT_FAILED" => spec(
+            false,
+            "fix_replay_preflight",
+            "Fix details.invalidSteps; zero steps executed, then send the corrected replay.",
         ),
         _ => return None,
     })
@@ -897,6 +1024,80 @@ mod tests {
         }
     }
 
+    /// ERRCONTRACT-PARALLEL-01: every code parallel/replay/bundle
+    /// actually emits must carry a nextStep, or a blind agent sees
+    /// only {code, retryable:false} and cannot tell a safe resend
+    /// (nothing dispatched) from an unknown outcome (verify first).
+    #[test]
+    fn parallel_replay_bundle_codes_have_contract() {
+        // Nothing was dispatched / refusal was pre-dispatch: the
+        // same logical request is safe after the next step.
+        for code in [
+            "WORKER_TIMEOUT_BEFORE_DISPATCH",
+            "WORKER_CRASH_BEFORE_DISPATCH",
+            "PROTOCOL_DESYNC_BEFORE_DISPATCH",
+            "OUTPUT_TOO_LARGE_BEFORE_DISPATCH",
+            "WORKER_SPAWN_FAILED",
+            "JOURNAL_LOCKED",
+        ] {
+            let s = error_contract_for(code).unwrap_or_else(|| panic!("{code} unmapped"));
+            assert!(s.retryable, "{code} pre-dispatch should be retryable");
+        }
+        // Unknown outcome / policy / corrupt state: never blind-retry.
+        for code in [
+            "WORKER_TIMEOUT",
+            "WORKER_CRASH",
+            "PROTOCOL_DESYNC",
+            "DISPATCHED_UNKNOWN",
+            "STEP_FAILED",
+            "DEPENDENCY_FAILED",
+            "SCHEDULER_STUCK",
+            "JOURNAL_CORRUPT",
+            "JOURNAL_EXISTS",
+            "JOURNAL_SYMLINK",
+            "JOURNAL_IO",
+            "SPEC_MISMATCH",
+            "BUNDLE_REQUIRED",
+            "BUNDLE_NOT_FOUND",
+            "BUNDLE_CORRUPT",
+            "BUNDLE_IO_STORAGE_FULL",
+            "BUNDLE_IO_QUOTA_EXCEEDED",
+            "BUNDLE_IO_PERMISSION_DENIED",
+            "BUNDLE_IO_READ_ONLY_FILESYSTEM",
+            "BUNDLE_IO_NOT_FOUND",
+            "BUNDLE_IO_ALREADY_EXISTS",
+            "BUNDLE_IO_NOT_A_DIRECTORY",
+            "BUNDLE_IO_IS_A_DIRECTORY",
+            "BUNDLE_IO_TOO_MANY_OPEN_FILES",
+            "BUNDLE_IO_FILE_TOO_LARGE",
+            "BUNDLE_IO_INVALID_FILENAME",
+            "BUNDLE_IO_FILESYSTEM_LOOP",
+            "BUNDLE_IO_INPUT_OUTPUT_ERROR",
+            "BUNDLE_IO_INTERRUPTED",
+            "BUNDLE_IO_OTHER",
+            "BUNDLE_INVALID",
+            "PARALLEL_BUNDLE_BUDGET_FORBIDDEN",
+            "PROFILE_POOL_FORBIDDEN",
+            "SECRET_HOST_INVALID",
+            "SECRET_VALUE_EMPTY",
+            "REPLAY_DUPLICATE",
+            "REPLAY_IDEMPOTENCY_CONFLICT",
+            "REPLAY_JOURNAL_CORRUPT",
+            "REPLAY_JOURNAL_UNAVAILABLE",
+            "REPLAY_PREFLIGHT_FAILED",
+        ] {
+            let s = error_contract_for(code).unwrap_or_else(|| panic!("{code} unmapped"));
+            assert!(!s.retryable, "{code} must not be blind-retryable");
+            assert!(
+                s.next_step_kind
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_'),
+                "{code} kind not snake_case"
+            );
+            assert!(s.next_step_message.len() <= 160, "{code} hint unbounded");
+        }
+    }
+
     #[test]
     fn browser_error_contract_unknown_code_fails_closed() {
         assert!(error_contract_for("SOME_FUTURE_CODE").is_none());
@@ -1057,6 +1258,9 @@ mod tests {
             "CONSENT_HUMAN_ONLY",
             "BUNDLE_HUMAN_ONLY",
             "PAY_HUMAN_ONLY",
+            "TRUST_HUMAN_ONLY",
+            "TATKAL_HUMAN_ONLY",
+            "MODULE_HUMAN_ONLY",
             "SEND_NOT_APPROVED",
             "CONSENT_SEND_OUTCOME_UNKNOWN",
             "CONSENT_SEND_UNREACHABLE",
@@ -1070,6 +1274,7 @@ mod tests {
             "GUARD_FAILED",
             "TRIGGER_STREAM_CLOSED",
             "RESET_STALE_TARGET",
+            "RESET_COOKIES_REMAIN",
             "RESET_STALE_CONTEXT",
         ] {
             let s = error_contract_for(code).unwrap_or_else(|| panic!("{code} unmapped"));

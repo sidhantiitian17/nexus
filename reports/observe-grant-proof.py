@@ -11,8 +11,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 # approve hokar chalna chahiye; observe grant na ho toh reject;
 # discover/extract us bundle mein reject; api ab bhi non-grantable.
 
-SRC = os.path.expanduser(
-    "~/workspace/project-incoming/reports/cargo-target-native/release/nexus")
+SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 BIN = "/tmp/nexus-observe-grant"
 shutil.copy(SRC, BIN)
 os.chmod(BIN, 0o755)

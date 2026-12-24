@@ -117,6 +117,10 @@ impl Fixture {
         self.answers(&Kind::Payment, code, code)
     }
 
+    pub fn person_says_yes(&self, code: &str) -> (Result<String, Refusal>, String) {
+        self.answers(&Kind::Standing, code, code)
+    }
+
     /// Saves `plan`, has the person sign it, and returns both file paths.
     pub fn approved_run(&self, plan: &RunPlan) -> (PathBuf, PathBuf) {
         let file = self.home.join("plan.json");
@@ -1163,5 +1167,119 @@ mod payments {
         );
         release(&journal, what("pay-1")).unwrap();
         release(&journal, what("pay-2")).unwrap_err();
+    }
+}
+
+mod standing {
+    use super::super::standing::{Asked, Standing, What};
+    use super::*;
+
+    fn asked(s: &Standing, what: &What) -> String {
+        match s.ask(what.clone()).unwrap() {
+            Asked::Ask(command) => command.rsplit(' ').next().unwrap().to_string(),
+            Asked::Yes(_) => panic!("nobody said yes"),
+        }
+    }
+
+    fn origin(o: &str) -> What {
+        What::TrustOrigin { origin: o.into() }
+    }
+
+    #[test]
+    fn a_yes_needs_the_persons_signature_and_only_covers_that_thing() {
+        let f = Fixture::new();
+        let home = f.home.join("nx");
+        let s = Standing::open(&home).unwrap();
+        let shop = origin("https://shop.example.com");
+        assert!(s.since(&shop).is_none());
+        let code = asked(&s, &shop);
+        // Asking again, as an agent would, changes nothing.
+        assert_eq!(asked(&s, &shop), code);
+        let (r, text) = f.person_says_yes(&code);
+        r.unwrap();
+        assert!(text.contains("https://shop.example.com"), "{text}");
+        assert!(matches!(s.ask(shop.clone()), Ok(Asked::Yes(_))));
+        assert!(s.since(&shop).is_some());
+        assert!(s.since(&origin("https://other.example.com")).is_none());
+        // The signature names the home: a copy in another one is worth nothing.
+        let other = f.home.join("other");
+        let o = Standing::open(&other).unwrap();
+        std::fs::copy(home.join("human-yes.json"), other.join("human-yes.json")).unwrap();
+        assert!(o.since(&shop).is_none());
+        // Taking it back needs nobody, and it has to be asked again.
+        s.forget(&shop).unwrap();
+        assert!(s.since(&shop).is_none());
+        asked(&s, &shop);
+    }
+
+    #[test]
+    fn a_yes_written_by_hand_or_with_another_key_is_none() {
+        let f = Fixture::new();
+        let home = f.home.join("nx");
+        let s = Standing::open(&home).unwrap();
+        let shop = origin("https://shop.example.com");
+        f.person_says_yes(&asked(&s, &shop)).0.unwrap();
+        s.ask(shop.clone()).unwrap();
+        let file = home.join("human-yes.json");
+        let good = std::fs::read_to_string(&file).unwrap();
+        let sig = good.split("\"signature\":\"").nth(1).unwrap()[..128].to_string();
+        std::fs::write(&file, good.replace(&sig, &"0".repeat(128))).unwrap();
+        assert!(s.since(&shop).is_none());
+        std::fs::write(&file, "not json").unwrap();
+        assert!(s.since(&shop).is_none());
+        std::fs::write(&file, &good).unwrap();
+        assert!(s.since(&shop).is_some());
+        // Another machine's approver.
+        let _other = Fixture::new();
+        assert!(s.since(&shop).is_none());
+    }
+
+    #[test]
+    fn a_ticket_plan_is_signed_whole_and_a_changed_cap_is_not() {
+        let f = Fixture::new();
+        let s = Standing::open(&f.home.join("nx")).unwrap();
+        let open = crate::bundle::now_unix() + 3600;
+        let plan = crate::tatkal::example_plan(open);
+        let what = What::tatkal(&plan);
+        let (r, text) = f.person_says_yes(&asked(&s, &what));
+        r.unwrap();
+        let cap = plan.wallet_cap_minor;
+        assert!(
+            text.contains(&format!("at most {}.{:02} INR", cap / 100, cap % 100)),
+            "{text}"
+        );
+        s.ask(what.clone()).unwrap();
+        assert!(s.since(&what).is_some());
+        // The stored plan carries a hash of itself; that is the same plan.
+        let mut stored = plan.clone();
+        stored.approval_hash = Some(stored.approval_hash());
+        assert!(s.since(&What::tatkal(&stored)).is_some());
+        let mut dearer = plan;
+        dearer.wallet_cap_minor += 1;
+        assert!(s.since(&What::tatkal(&dearer)).is_none());
+    }
+
+    #[test]
+    fn what_cannot_be_allowed_is_not_even_asked() {
+        let f = Fixture::new();
+        let s = Standing::open(&f.home.join("nx")).unwrap();
+        for bad in [
+            origin("http://shop.example.com:80"),
+            origin("https://shop.example.com/path"),
+            origin("shop.example.com"),
+            What::TrustOverride {
+                origin: "https://shop.example.com".into(),
+                action: crate::trust::TrustAction::Payment,
+                expires: 1,
+            },
+            What::tatkal(&crate::tatkal::example_plan(1_000)),
+            What::FreeLibrary {
+                text_version: 1,
+                text_sha256: "0".repeat(64),
+            },
+        ] {
+            assert!(s.ask(bad.clone()).is_err(), "{bad:?}");
+        }
+        assert!(matches!(s.ask(What::free_library()), Ok(Asked::Ask(_))));
     }
 }
