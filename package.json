@@ -13,7 +13,7 @@
     "test:native": "bash ./scripts/native-test.sh",
     "bench:native": "node bench/native-oracle.mjs",
     "test:unit": "node --test test/unit.test.js test/isolation.test.js test/input.test.js test/gate-scripts.test.js test/wait-replacement.test.js test/error-contract.test.js test/capture-capname.test.js",
-    "test:e2e": "node --test test/browser.e2e.test.js",
+    "test:e2e": "node --test test/browser.e2e.test.js test/app-page.e2e.test.js",
     "test:worker": "node --test test/deployment.test.js test/stages.test.js test/worker.test.js test/pipes.test.js",
     "test": "node --test test/unit.test.js test/isolation.test.js test/input.test.js test/browser.e2e.test.js test/gate-scripts.test.js",
     "bench": "node ./bench/benchmark.js",

@@ -18,7 +18,7 @@ use std::time::Instant;
 
 // ---------- CRC32 + stored zip (zero dependency) ----------
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for (i, slot) in table.iter_mut().enumerate() {
         let mut c = i as u32;

@@ -1,5 +1,6 @@
 mod adblock;
 mod apispec;
+mod app;
 mod artifact;
 mod avatar;
 mod bridge;
@@ -121,6 +122,7 @@ enum Mode {
     Trust,
     Tatkal,
     Avatar,
+    App,
     Help,
     Version,
 }
@@ -175,6 +177,7 @@ struct CliOpts {
     tatkal_args: Vec<String>,
     avatar_args: Vec<String>,
     avatar_hud: bool,
+    app_args: Vec<String>,
     bundle_id: Option<String>,
     bundle_origin: Option<String>,
     help_topic: Option<String>,
@@ -370,6 +373,7 @@ Usage:
   nexus bundle approve --id <id>                Tumhare sudo wale sign ko lagata hai; khud approve nahi karta
   nexus bundle check --id <id> --action <op> --site <host>
   nexus bundle spend --id <id> --site <host> --amount-minor <n> --currency <INR> --spend-id <id>
+  nexus app [--port <n>] [--no-open]      Ek screen: kaam likhein, aapka AI kare, file dekh kar haan karein (docs/APP.md)
   nexus template demo [--out-dir <dir>]   Template PPT recreation: same design, naya problem, color variation
   nexus template parse <file.pptx>        Asli template parse: geometry/colors/fonts + unsupported list
   sudo -k nexus approve init              Make the approver key (once per machine; root and your password)
@@ -628,6 +632,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut trust_args: Vec<String> = Vec::new();
     let mut tatkal_args: Vec<String> = Vec::new();
     let mut avatar_args: Vec<String> = Vec::new();
+    let mut app_args: Vec<String> = Vec::new();
     let mut bundle_id: Option<String> = None;
     let mut bundle_origin: Option<String> = None;
     let mut worker_grant: Option<String> = None;
@@ -707,6 +712,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "approve" if mode.is_none() => {
                 mode = Some(Mode::Approve);
                 approve_args = args[i + 1..].to_vec();
+                break;
+            }
+            "app" if mode.is_none() => {
+                mode = Some(Mode::App);
+                app_args = args[i + 1..].to_vec();
                 break;
             }
             "trade" if mode.is_none() => {
@@ -1367,6 +1377,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         tatkal_args,
         avatar_args,
         avatar_hud,
+        app_args,
         bundle_id,
         bundle_origin,
         worker_grant,
@@ -4718,6 +4729,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
         Mode::Trust => Some(("trust", &opts.trust_args)),
         Mode::Tatkal => Some(("tatkal", &opts.tatkal_args)),
         Mode::Avatar => Some(("avatar", &opts.avatar_args)),
+        Mode::App => Some(("app", &opts.app_args)),
         _ => None,
     }
 }
@@ -7447,6 +7459,7 @@ fn main() -> ExitCode {
         Mode::Trust => run_trust_mode(&opts.trust_args),
         Mode::Tatkal => run_tatkal_mode(&opts.tatkal_args),
         Mode::Avatar => avatar::run_avatar_mode(&opts.avatar_args),
+        Mode::App => app::run_cli(&opts.app_args),
         Mode::Replay | Mode::Jsonl | Mode::Interactive => {
             let term_flag = Arc::new(AtomicBool::new(false));
             let _ = flag::register(SIGINT, Arc::clone(&term_flag));

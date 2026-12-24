@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="hi-Latn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nexus</title>
+<link rel="stylesheet" href="/page.css">
+</head>
+<body>
+<header>
+  <h1>nexus</h1>
+  <span id="line" role="status"></span>
+  <button id="facts-open" type="button">Meri details</button>
+  <button id="stop-all" type="button" hidden>Sab rokein <kbd>Esc Esc</kbd></button>
+</header>
+<main>
+  <nav id="jobs" aria-label="Kaam"></nav>
+  <section id="job" aria-label="Chuna hua kaam">
+    <div id="empty">
+      <p>Kaam apne shabdon mein likhein aur file jodein.</p>
+      <p class="quiet">Aapka AI kaam karega. Aapse sirf permission, kami wali jaankari aur aakhri haan poochhi jayegi.</p>
+      <ul id="examples"></ul>
+    </div>
+    <div id="view" hidden>
+      <p id="task"></p>
+      <div id="files" class="chips"></div>
+      <ol id="plan"></ol>
+      <div id="ask"></div>
+      <div id="result"></div>
+    </div>
+  </section>
+</main>
+<form id="new">
+  <div id="picked" class="chips"></div>
+  <label class="sr" for="words">Kaam</label>
+  <textarea id="words" rows="2" placeholder="Jaise: is tender form ko meri company ki details se bhar do"></textarea>
+  <div class="row">
+    <input id="pick" type="file" multiple hidden>
+    <button id="add" type="button">+ File</button>
+    <label class="check"><input id="plan-first" type="checkbox"> Pehle plan dikhayein</label>
+    <label class="sr" for="agent">AI</label>
+    <select id="agent"></select>
+    <button id="send" class="main">Shuru karein</button>
+  </div>
+  <p id="note" class="quiet">File ka text aapke AI ko jaata hai. Saved details, PAN, GSTIN, lambe number aur email ki jagah use sirf naam dikhta hai.</p>
+</form>
+<dialog id="facts">
+  <form method="dialog" id="facts-form">
+    <h2>Meri details</h2>
+    <p class="quiet">Yeh sirf is computer par rehti hain. AI ko naam dikhta hai, value nahi. Har line: naam, phir do bindi, phir value.</p>
+    <label class="sr" for="facts-text">Details</label>
+    <textarea id="facts-text" rows="14" spellcheck="false" placeholder="Company: …&#10;GSTIN: …&#10;PAN: …&#10;Bank account: …"></textarea>
+    <p id="facts-error" class="bad" role="alert"></p>
+    <div class="row"><button value="no" type="button" id="facts-close">Band karein</button><button class="main" type="button" id="facts-save">Save karein</button></div>
+  </form>
+</dialog>
+<script src="/page.js"></script>
+</body>
+</html>
