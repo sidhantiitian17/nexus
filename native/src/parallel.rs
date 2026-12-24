@@ -2787,50 +2787,39 @@ fn replenish_pool(
     tasks: &[Task],
     states: &[RunState],
     running: usize,
+    origin_running: &HashMap<String, usize>,
     cfg: &Config,
     gate: Option<&WorkerGate>,
     next_worker_id: &mut u64,
 ) {
-    let pending = states.iter().filter(|s| **s == RunState::Pending).count();
+    // A task that needs a secret always gets its own new worker, so a
+    // worker started ahead of time can never serve one: not counted.
+    let pending = tasks
+        .iter()
+        .filter(|t| states[t.seq] == RunState::Pending && t.secret_refs().is_empty())
+        .count();
     let target = cfg.jobs.min(pending + running);
     while pool.idle.len() + running < target {
-        let pin: Option<String> = if gate.is_some() {
-            let mut origins: Vec<String> = Vec::new();
-            for task in tasks {
-                if states[task.seq] == RunState::Pending
-                    && needs_browser(task)
-                    && !origins.contains(&task.origin)
-                {
-                    origins.push(task.origin.clone());
-                }
-            }
-            origins.into_iter().min_by_key(|origin| {
-                pool.idle
-                    .iter()
-                    .filter(|w| w.pin.as_deref() == Some(origin.as_str()))
-                    .count()
-            })
-        } else {
-            None
+        let idle_pins: Vec<Option<String>> = pool.idle.iter().map(|w| w.pin.clone()).collect();
+        let Some(pin) = prewarm_pin(
+            tasks,
+            states,
+            &idle_pins,
+            origin_running,
+            cfg,
+            gate.is_some(),
+        ) else {
+            break;
         };
-        if gate.is_some() && pin.is_none() && pending > 0 {
-            // Only non-browser tasks pending: an unpinned worker
-            // serves them; gated browser workers are never
-            // spawned without a pin.
-            *next_worker_id += 1;
-            match spawn_worker(root, exe, *next_worker_id, registry, None, None, &[]) {
-                Ok(w) => pool.idle.push(w),
-                Err(_) => break,
-            }
-            continue;
-        }
+        // Gated browser workers are never spawned without a pin.
+        let worker_gate = if pin.is_some() { gate } else { None };
         *next_worker_id += 1;
         match spawn_worker(
             root,
             exe,
             *next_worker_id,
             registry,
-            gate,
+            worker_gate,
             pin.as_deref(),
             &[],
         ) {
@@ -2838,6 +2827,41 @@ fn replenish_pool(
             Err(_) => break,
         }
     }
+}
+
+/// PARALLEL-SCALE-01: which worker to start ahead of time, if any.
+/// `None`: nothing pending can use one more. `Some(pin)`: start one for
+/// that origin (`Some(None)` serves tasks without a browser, or any task
+/// of an ungated run). Every worker is a whole Chrome, so with
+/// `--warm-reuse` an origin gets no more workers than `--per-origin`
+/// lets run: the ones already there serve the next tasks.
+fn prewarm_pin(
+    tasks: &[Task],
+    states: &[RunState],
+    idle_pins: &[Option<String>],
+    origin_running: &HashMap<String, usize>,
+    cfg: &Config,
+    gated: bool,
+) -> Option<Option<String>> {
+    let waiting = |t: &&Task| states[t.seq] == RunState::Pending && t.secret_refs().is_empty();
+    if !gated {
+        return tasks.iter().any(|t| waiting(&t)).then_some(None);
+    }
+    let idle = |pin: Option<&str>| idle_pins.iter().filter(|p| p.as_deref() == pin).count();
+    let mut origins: Vec<&str> = Vec::new();
+    for task in tasks.iter().filter(waiting).filter(|t| needs_browser(t)) {
+        let busy = origin_running.get(&task.origin).copied().unwrap_or(0);
+        if !origins.contains(&task.origin.as_str())
+            && !(cfg.warm_reuse && busy + idle(Some(&task.origin)) >= cfg.per_origin)
+        {
+            origins.push(&task.origin);
+        }
+    }
+    if let Some(origin) = origins.into_iter().min_by_key(|o| idle(Some(o))) {
+        return Some(Some(origin.to_string()));
+    }
+    let plain = tasks.iter().filter(waiting).filter(|t| !needs_browser(t));
+    (plain.count() > idle(None)).then_some(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3004,6 +3028,7 @@ fn execute_run(
                 &tasks,
                 &states,
                 running,
+                &origin_running,
                 &cfg,
                 gate.as_ref(),
                 &mut next_worker_id,
@@ -3226,6 +3251,7 @@ fn execute_run(
                             &tasks,
                             &states,
                             running,
+                            &origin_running,
                             &cfg,
                             gate.as_ref(),
                             &mut next_worker_id,
@@ -3829,6 +3855,51 @@ mod tests {
             &origin_running,
             1
         ));
+    }
+
+    #[test]
+    fn prewarm_starts_only_workers_a_waiting_task_can_use() {
+        let line = |id: &str, port: u16, step: &str| {
+            format!(
+                "{{\"id\":\"{id}\",\"origin\":\"http://127.0.0.1:{port}\",\"effect\":\"read\",\"steps\":[{step}]}}\n"
+            )
+        };
+        let open = |p: u16| format!("{{\"op\":\"navigate\",\"url\":\"http://127.0.0.1:{p}/\"}}");
+        let secret = "{\"op\":\"fill\",\"selector\":\"#p\",\"secretRef\":\"shop-login\"}";
+        let origin = |p: u16| Some(format!("http://127.0.0.1:{p}"));
+        let warm = Config {
+            warm_reuse: true,
+            ..cfg()
+        };
+        let none = HashMap::new();
+        let ask = |spec: &str,
+                   idle: &[Option<String>],
+                   busy: &HashMap<String, usize>,
+                   c: &Config,
+                   gated| {
+            let tasks = parse_tasks(spec, c).unwrap();
+            let states = vec![RunState::Pending; tasks.len()];
+            prewarm_pin(&tasks, &states, idle, busy, c, gated)
+        };
+
+        // Only sign-in tasks wait: each gets its own worker later.
+        let login = line("a", 81, &format!("{},{secret}", open(81)));
+        assert_eq!(ask(&login, &[], &none, &warm, true), None);
+        assert_eq!(ask(&login, &[], &none, &cfg(), false), None);
+
+        // With reuse, an origin never gets more than may run on it (2).
+        let one: String = (0..6)
+            .map(|i| line(&format!("t{i}"), 81, &open(81)))
+            .collect();
+        let one_idle = [origin(81)];
+        let busy = HashMap::from([(origin(81).unwrap(), 1usize)]);
+        assert_eq!(ask(&one, &one_idle, &none, &warm, true), Some(origin(81)));
+        assert_eq!(ask(&one, &one_idle, &busy, &warm, true), None);
+        // Without reuse a spare worker is the next task's: unchanged.
+        assert_eq!(ask(&one, &one_idle, &busy, &cfg(), true), Some(origin(81)));
+        // Another origin is still served, the one with fewest idle first.
+        let two = format!("{one}{}", line("z", 82, &open(82)));
+        assert_eq!(ask(&two, &one_idle, &busy, &warm, true), Some(origin(82)));
     }
 
     #[test]
