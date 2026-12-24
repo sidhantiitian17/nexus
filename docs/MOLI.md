@@ -42,7 +42,7 @@ The start is slower because the 120 MB file is checked each time.
 
 ## Tests
 
-The whole Rust suite runs on both engines: 1553 pass on each, and the same 3 fail on the build machine (its git signing).
+The whole Rust suite runs on both engines: 1553 pass on each before the fallback test was added, and the same 3 fail on the build machine (its git signing).
 Where Moli differs, the test says so: its sliders do not follow a drag (refused, not claimed), it keeps no HTTP cache, a
 clear field with a visible placeholder is left out of the default list, and a plain button is a darker grey, so white text
 on it can be read out. `.localhost` names need a line in `/etc/hosts`. Of 19 ways for a script to send, none got past the
@@ -55,7 +55,8 @@ each stopped by both kernel layers, so one alone changes nothing.
 
 ## Open
 
-- No real site, no HTTPS and no login has been tried. The hosted gate does not run Moli.
+- No real site, no HTTPS and no login has been tried. The hosted gate does not run Moli, and its
+  container forbids Landlock, so the jail's own test runs only outside it. It does check that Nexus then uses Chrome.
 - The jail does not hide the network from Moli when no permission is active, nor protect one page's data from another's
   inside the engine.
 - Other machines: the makers ship ARM, Mac and Windows files. The jail exists for Linux only.

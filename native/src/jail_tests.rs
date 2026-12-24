@@ -111,6 +111,20 @@ fn run(jailed: bool, gated: bool) -> Vec<String> {
 
 #[test]
 fn a_jailed_program_reaches_only_its_folder_and_the_gate() {
+    let exe = File::open(std::env::current_exe().unwrap()).unwrap();
+    if let Err(e) = Jail::new(&exe, &std::env::temp_dir(), None) {
+        // Some containers forbid the calls. Then there is no light engine
+        // either (tests/light_engine.rs), and nothing to try here.
+        assert_eq!(e, "ENGINE_SANDBOX_UNAVAILABLE");
+        // SAFETY: asks for the version only.
+        let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, 0, 0, 1u32) };
+        assert!(
+            abi < 3,
+            "the kernel offers Landlock {abi} and the jail failed"
+        );
+        eprintln!("skip: this machine offers no Landlock 3");
+        return;
+    }
     // Without the jail every one of these works, so a "no" below means the jail.
     let free = run(false, false);
     for w in [
