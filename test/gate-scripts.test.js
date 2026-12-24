@@ -161,3 +161,50 @@ test('sigterm verifier: wait marker is request-id exact', async () => {
     false,
   );
 });
+
+// GATE-NONROOT-01: the gate must be one command even from a root shell
+// (this VM's agent, root CI). Chrome/worker tests refuse root by design
+// (ROOT_FORBIDDEN, sandbox never disabled), so a root gate.sh that runs
+// every stage as root is always red and masks real failures. Root mode
+// compiles as root, then executes the test binaries and Node suites as
+// nobody from a staged copy outside the (nobody-inaccessible) home tree,
+// and fails closed when privilege drop is unavailable.
+test('gate.sh drops privileges for execution stages when run as root', () => {
+  const gate = readFileSync(join(root, 'scripts/gate.sh'), 'utf8');
+  assert.match(gate, /id -u/, 'gate.sh must detect a root invocation');
+  assert.match(
+    gate,
+    /setpriv --reuid=65534 --regid=65534 --clear-groups/,
+    'execution stages must run as nobody via setpriv',
+  );
+  assert.match(
+    gate,
+    /mktemp -d/,
+    'root mode must stage a copy nobody can read (home tree is not traversable)',
+  );
+  assert.match(
+    gate,
+    /cargo test --locked --no-run/,
+    'root mode compiles test binaries, then executes them as nobody',
+  );
+  assert.match(
+    gate,
+    /rustc --print sysroot/,
+    'root mode must stage the toolchain nobody cannot reach under $HOME',
+  );
+  assert.match(
+    gate,
+    /NOBODY_PATH/,
+    'nobody PATH must drop entries nobody cannot traverse (EACCES, not ENOENT)',
+  );
+  assert.match(
+    gate,
+    /cargo build --release --locked/,
+    'gate must build the release binary replay spawns, not assume a stale one',
+  );
+  assert.doesNotMatch(
+    gate,
+    /--no-sandbox/,
+    'privilege drop must never be replaced by disabling the Chrome sandbox',
+  );
+});

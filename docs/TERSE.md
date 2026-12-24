@@ -42,13 +42,15 @@ docs/BRIDGE.md. Measured over the real bridge (ping+navigate+discover,
 | unknown op | result passed through unchanged under `r` |
 
 Discover element tuple: `[ref, tag, label]`, plus a 4th extras object only
-when needed: `t`=type, `r`=role, `i`=id, `d`=disabled, `v`=valuePreview,
+when needed: `t`=type, `r`=role, `i`=id, `d`=disabled, `s`=sensitive (password/code, secretRef-only),
+`v`=valuePreview,
 `tr`=label truncated, `rd`=label redacted.
 
 Documented defaults (absent means default):
 - absent `r` (role) means role == tag;
 - absent `t` (type) on `<input>` means `"text"` (HTML default);
-- absent `d` means enabled.
+- absent `d` means enabled;
+- absent `s` means not sensitive (plain fill allowed).
 
 Delta discover replies use the terse patch shape in docs/DIFF.md
 (`a` added tuples, `h` changed, `x` removed, `o` refs in new order

@@ -927,8 +927,8 @@ async function runNativeRegressionChecks(serverUrl, workDir, exitFailures) {
   fs.writeFileSync(replayFile, `${replaySteps.map((s) => JSON.stringify(s)).join('\n')}\n`, { mode: 0o600 });
 
   const paramsJson = JSON.stringify({ url: `${serverUrl}?delay=20`, q: 'nexus-oracle' });
-  const normalRun = await runBoundedCli(['replay', replayFile, '--params', paramsJson], workDir, 20000);
-  const compactRun = await runBoundedCli(['replay', replayFile, '--params', paramsJson, '--compact'], workDir, 20000);
+  const normalRun = await runBoundedCli(['replay', replayFile, '--allow-unsigned', '--params', paramsJson], workDir, 20000);
+  const compactRun = await runBoundedCli(['replay', replayFile, '--allow-unsigned', '--params', paramsJson, '--compact'], workDir, 20000);
 
   if (normalRun.code !== 0 || normalRun.signal !== null) {
     exitFailures.push({ phase: 'replay-normal', side: 'native', code: normalRun.code, signal: normalRun.signal });

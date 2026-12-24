@@ -7,9 +7,8 @@ import fcntl, json, os, subprocess, sys, tempfile, time
 
 BIN = os.environ.get(
     "NEXUS_BIN",
-    os.path.expanduser(
-        "~/workspace/project-incoming/reports/cargo-target-native/release/nexus"
-    ),
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus"),
 )
 
 def run(*args):

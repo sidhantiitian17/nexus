@@ -43,7 +43,23 @@ function makeDomNode(opts) {
     isConnected: true,
     isContentEditable: Boolean(opts.isContentEditable),
     children: [],
+    parentElement: null,
     _valueReads: 0,
+    // CANARY-MATRIX-01: html sanitize pair-walk (original/clone)
+    // childNodes/attributes/remove maangta hai -- mock ko asal DOM
+    // jaisa rakho taaki driver code wahi raasta le jo browser mein.
+    get childNodes() {
+      return this.children;
+    },
+    get attributes() {
+      return Array.from(attrs.entries()).map(([name, value]) => ({ name, value }));
+    },
+    remove() {
+      if (this.parentElement) {
+        const i = this.parentElement.children.indexOf(this);
+        if (i !== -1) this.parentElement.children.splice(i, 1);
+      }
+    },
     getAttribute(key) {
       return attrs.has(key) ? attrs.get(key) : null;
     },
@@ -118,6 +134,7 @@ function makeDomNode(opts) {
       }
       if (deep) {
         cloned.children = this.children.map((c) => c.cloneNode(true));
+        for (const c of cloned.children) c.parentElement = cloned;
       }
       return cloned;
     },
@@ -230,6 +247,7 @@ function createDriverWithDomHarness() {
     readonlyBox,
     submitBtn
   );
+  for (const c of form.children) c.parentElement = form;
 
   const allNodes = [
     form,

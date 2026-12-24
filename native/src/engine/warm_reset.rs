@@ -37,6 +37,8 @@ impl Engine {
             ok.data["resetMs"] = json!(elapsed_ms(start));
             return Ok(ok);
         }
+        let mut visited = self.visited_origins.clone();
+        visited.extend(self.current_url.as_deref().and_then(super::origin_string));
         self.current_host = None;
         self.current_url = None;
         self.current_loader_id = None;
@@ -59,7 +61,13 @@ impl Engine {
         let guard_active = self.fetch_guard_installed;
         // W3: consent hold mode survives the swap (re-armed below).
         let hold_ttl = crate::consent_hold::suspend_for_reset(chrome);
-        let swap = chrome.swap_to_fresh_context(guard_active, timeout_ms);
+        let swap = chrome
+            .swap_to_fresh_context(guard_active, timeout_ms)
+            .and_then(|timings| {
+                // Verify, do not trust: the new context's jar must read
+                // back empty before anything reports it clean.
+                chrome.cookie_jar_is_empty(timeout_ms).map(|()| timings)
+            });
         let result = match swap {
             Ok(timings) => {
                 self.fetch_guard_installed = false;
@@ -89,8 +97,18 @@ impl Engine {
             }
         };
         let mut result = result;
+        // RESET-ISOLATION-01 evidence. The new context starts with no
+        // cookie, storage or cache of any origin the last lease saw; a
+        // closed browser proves nothing, so it claims nothing.
+        let warm = result.data["isolation"] == "fresh_context";
+        result.data["browserRunning"] = json!(warm);
+        result.data["clearedOrigins"] = json!(if warm { visited.len() } else { 0 });
+        result.data["cookiesCleared"] = json!(warm);
+        result.data["cacheCleared"] = json!(warm);
+        if warm {
+            self.visited_origins.clear();
+        }
         if hold_ttl.is_some() {
-            let warm = result.data["isolation"] == "fresh_context";
             result.data["consentHold"] = json!(warm);
             // W4: a closed browser re-arms hold mode on its next launch.
             result.data["consentHoldOnRelaunch"] = json!(!warm);

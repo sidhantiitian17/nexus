@@ -11,7 +11,7 @@ full cold launch inline.
 nexus --jsonl --prelaunch
 nexus --jsonl --prelaunch --profile gemini
 nexus bridge --profile gemini --bundle <approved-bundle-id> --prelaunch
-nexus replay task.jsonl --prelaunch
+nexus replay task.jsonl --allow-unsigned --prelaunch
 ```
 
 - Allowed modes: JSONL, interactive, bridge, replay. Refused (exit 2)

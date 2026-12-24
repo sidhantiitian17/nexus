@@ -20,8 +20,10 @@ nexus schedule run-due
   execution duration, and the next slot is the first grid slot after
   the run finishes. A failed run retries after at most 60s instead
   of waiting a full interval.
-- `run-due` executes each due job once as `nexus replay <file> --compact`
-  (plus `--profile` when set), persists state after every job, prints one
+- `run-due` executes each due job once as
+  `nexus replay <file> --allow-unsigned --compact` (plus `--profile`
+  when set; the store pins the file's hash at `schedule add`, and a
+  file changed later is refused), persists state after every job, prints one
   JSON line per job (`ok`, `ms`, `outputBytes`, `nextRunUnix`), and exits
   non-zero if any job failed. Replay files are stored as absolute paths,
   so `run-due` works from any working directory.

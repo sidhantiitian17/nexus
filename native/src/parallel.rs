@@ -19,11 +19,14 @@
 //! - Workers are pre-spawned up to the concurrency bound,
 //!   replenished on checkout, and single-use by default: after one
 //!   task a worker is exited/killed (process group), reaped and its
-//!   directory wiped. With opt-in `--warm-reuse` (WARM-RESET-01) a
-//!   worker that carries no provisioned secrets and ended its task
-//!   without a transport error is kept warm only if its `reset`
-//!   proves a fresh BrowserContext (every earlier context disposed;
-//!   leak canary in engine/warm_reset.rs); anything else recycles it.
+//!   directory wiped. With opt-in `--warm-reuse` (WARM-RESET-01 +
+//!   WORKER-REUSE-01) a worker serves the next task ONLY if its
+//!   `reset` proves a fresh BrowserContext with an empty cookie jar
+//!   (every earlier context disposed; leak canary in
+//!   engine/warm_reset.rs), only for the same origin pin it was
+//!   spawned with, and never if it ever held provisioned secrets,
+//!   hit a transport error, or served MAX_WORKER_TASKS tasks.
+//!   Anything else recycles it.
 //! - The journal is the sole commit point: `dispatched` is fsynced
 //!   before any step is sent to a worker, `terminal` is fsynced
 //!   before the completion line is emitted. Records are hash
@@ -996,8 +999,11 @@ fn resolve_gate(tasks: &[Task], cfg: &Config) -> Result<Option<WorkerGate>, PErr
     let path = crate::bundle::bundles_path();
     crate::human_approval::bundle_request::take_if_signed(&path, id);
     let bundles = crate::bundle::load_bundles(&path).map_err(|code| PErr {
-        code: "BUNDLE_CORRUPT",
-        msg: format!("permission bundle store unreadable ({code}); refusing to spawn workers"),
+        // BUNDLE-IO-01: surface the store I/O kind (e.g.
+        // BUNDLE_IO_STORAGE_FULL) instead of masking it as
+        // corruption; unknown strings still fail closed.
+        code: crate::bundle::static_bundle_error_code(&code),
+        msg: format!("permission bundle store unavailable ({code}); refusing to spawn workers"),
         exit: 2,
     })?;
     let Some(bundle) = bundles.into_iter().find(|b| &b.id == id) else {
@@ -1618,6 +1624,12 @@ struct Worker {
     /// Agent47: exact task origin this worker is pinned to
     /// (`--bundle-origin`); `None` only for ungated/non-browser.
     pin: Option<String>,
+    /// WORKER-REUSE-01: true if this worker was ever provisioned
+    /// with task secrets. Such a worker is never reused: its home
+    /// holds credential material for one task only.
+    has_secrets: bool,
+    /// Tasks this worker has already served (0 = fresh spawn).
+    tasks_served: u64,
 }
 
 static POOL_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1627,28 +1639,69 @@ fn make_private_dir(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
 }
 
-/// Short pool root under /tmp: Chrome unix-socket paths inside the
-/// worker TMPDIR stay far below the 108-byte sun_path limit (lane 08).
-fn make_pool_root() -> Result<PathBuf, PErr> {
-    for _ in 0..100 {
-        let n = POOL_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let root = PathBuf::from(format!("/tmp/nxp{}-{}", std::process::id(), n));
-        match std::fs::create_dir(&root) {
-            Ok(()) => {
-                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-                    .map_err(|e| runtime("WORKER_SPAWN_FAILED", format!("pool root chmod: {e}")))?;
-                return Ok(root);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(runtime(
-                    "WORKER_SPAWN_FAILED",
-                    format!("pool root create: {e}"),
-                ));
+/// Pool-root bases, preference order mein. Short root /tmp ke
+/// neeche: Chrome unix-socket paths worker TMPDIR ke andar
+/// 108-byte sun_path limit se bahut neeche rehte hain (lane 08).
+/// BUNDLE-IO-02: /tmp full/read-only ho toh operator ka TMPDIR
+/// fallback hai, lekin sirf bounded shape mein — absolute,
+/// `..` bina, 40 byte tak — taaki sun_path budget bache aur
+/// relative/ajeeb env value pool ko kahin aur na le jaaye.
+/// TMPDIR operator ka apna env hai (std::env::temp_dir bhi wahi
+/// padhta hai); root phir bhi create_dir + 0700 private banta hai.
+fn pool_bases_from(tmpdir: Option<&str>) -> Vec<PathBuf> {
+    let mut bases = vec![PathBuf::from("/tmp")];
+    if let Some(raw) = tmpdir {
+        let candidate = PathBuf::from(raw);
+        let bounded = candidate.is_absolute()
+            && candidate != Path::new("/")
+            && candidate.as_os_str().len() <= 40
+            && !candidate
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir));
+        if bounded && !bases.contains(&candidate) {
+            bases.push(candidate);
+        }
+    }
+    bases
+}
+
+fn make_pool_root_from(bases: &[PathBuf]) -> Result<PathBuf, PErr> {
+    let mut last_err: Option<io::Error> = None;
+    for base in bases {
+        for _ in 0..100 {
+            let n = POOL_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let root = base.join(format!("nxp{}-{}", std::process::id(), n));
+            match std::fs::create_dir(&root) {
+                Ok(()) => {
+                    match std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)) {
+                        Ok(()) => return Ok(root),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir(&root);
+                            last_err = Some(e);
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
             }
         }
     }
-    Err(runtime("WORKER_SPAWN_FAILED", "cannot allocate pool root"))
+    match last_err {
+        Some(e) => Err(runtime(
+            "WORKER_SPAWN_FAILED",
+            format!("pool root create: {e}"),
+        )),
+        None => Err(runtime("WORKER_SPAWN_FAILED", "cannot allocate pool root")),
+    }
+}
+
+fn make_pool_root() -> Result<PathBuf, PErr> {
+    let tmpdir = std::env::var("TMPDIR").ok();
+    make_pool_root_from(&pool_bases_from(tmpdir.as_deref()))
 }
 
 type Registry = Arc<Mutex<HashMap<u64, u32>>>;
@@ -1694,9 +1747,18 @@ fn spawn_worker(
         let store = nexus_home.join("bundles.jsonl");
         if let Err(code) = crate::bundle::append_bundle(&store, &gate.bundle) {
             let _ = std::fs::remove_dir_all(&dir);
+            // BUNDLE-IO-01: `code` now names the I/O kind (e.g.
+            // BUNDLE_IO_STORAGE_FULL on a full pool filesystem)
+            // instead of hiding it behind BUNDLE_CORRUPT.
+            let hint = match code.as_str() {
+                "BUNDLE_IO_STORAGE_FULL" | "BUNDLE_IO_QUOTA_EXCEEDED" => {
+                    "; free space on the worker pool filesystem, then retry"
+                }
+                _ => "",
+            };
             return Err(runtime(
                 "WORKER_SPAWN_FAILED",
-                format!("worker bundle provision failed ({code})"),
+                format!("worker bundle provision failed ({code}){hint}"),
             ));
         }
     }
@@ -1850,6 +1912,8 @@ fn spawn_worker(
         lines: rx,
         dir,
         pin: pin.map(str::to_string),
+        has_secrets: !secrets.is_empty(),
+        tasks_served: 0,
     })
 }
 
@@ -1938,6 +2002,12 @@ struct Outcome {
     /// values included) for `task_finished`; never journaled.
     step_results: Vec<Value>,
     step_results_truncated: bool,
+    /// WORKER-REUSE-01: which worker served the task, whether it
+    /// had already served an earlier task, and whether the
+    /// post-task verified reset passed (worker returned to pool).
+    worker_id: Option<u64>,
+    worker_reused: bool,
+    reset_verified: bool,
 }
 
 impl Outcome {
@@ -1958,8 +2028,51 @@ impl Outcome {
             skipped_duplicate: status == "succeeded",
             step_results: Vec::new(),
             step_results_truncated: false,
+            worker_id: None,
+            worker_reused: false,
+            reset_verified: false,
         }
     }
+}
+
+/// WORKER-REUSE-01: hard cap on tasks per worker process. Bounds
+/// slow accumulation (memory, profile growth, helper state) even
+/// when every reset verifies; the pool respawns past the cap.
+const MAX_WORKER_TASKS: u64 = 50;
+
+/// WORKER-REUSE-01 eligibility, decided BEFORE the reset call.
+/// All must hold: transport stayed clean for the whole task (no
+/// timeout/crash/desync/oversize), the worker never held secrets,
+/// the run is not cancelled, and the worker is under the task cap.
+/// The reset reply itself is verified separately
+/// (`reset_reply_verified`); eligibility alone never reuses.
+fn reuse_eligible(
+    has_secrets: bool,
+    transport_clean: bool,
+    cancelled: bool,
+    tasks_served: u64,
+) -> bool {
+    !has_secrets && transport_clean && !cancelled && tasks_served < MAX_WORKER_TASKS
+}
+
+/// The reset reply must prove isolation, not just claim it:
+/// ok + reset:true + cookiesCleared:true (engine re-reads the jar
+/// empty before reporting that). A browser task whose browser is
+/// somehow not running has nothing verified — refuse reuse. A
+/// non-browser task with no browser running has no page state to
+/// leak, so reset:true alone suffices there.
+fn reset_reply_verified(reply: &Value, needs_browser: bool) -> bool {
+    if reply.get("ok").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    let result = reply.get("result").cloned().unwrap_or(Value::Null);
+    if result.get("reset").and_then(Value::as_bool) != Some(true) {
+        return false;
+    }
+    if result.get("cookiesCleared").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    !needs_browser && result.get("browserRunning").and_then(Value::as_bool) == Some(false)
 }
 
 enum CallError {
@@ -2150,7 +2263,7 @@ fn run_task_with_warm_cap(
     registry: Registry,
     redactor: Arc<crate::engine::SecretRegistry>,
     warm_wait_cap: Duration,
-) -> Outcome {
+) -> (Outcome, Option<Worker>) {
     run_task_core(
         worker,
         task,
@@ -2160,31 +2273,39 @@ fn run_task_with_warm_cap(
         registry,
         redactor,
         warm_wait_cap,
-        false,
+        true,
     )
-    .0
 }
 
 /// WARM-RESET-01: ask the worker for an isolated reset. True only
 /// when the engine proves a fresh BrowserContext (or never launched
-/// a browser); anything else means the worker must be recycled.
-fn warm_reset_isolated(worker: &mut Worker, task_id: &str) -> bool {
-    let req = json!({"id": format!("p:{task_id}:reset"), "op": "reset", "timeoutMs": 15000});
+/// a browser) AND the reply shows the state it cleared
+/// (`reset_reply_verified`); anything else means the worker must be
+/// recycled.
+fn warm_reset_isolated(worker: &mut Worker, task: &Task) -> bool {
+    let req = json!({"id": format!("p:{}:reset", task.id), "op": "reset", "timeoutMs": 15000});
     match worker_call(
         worker,
         &req,
         "reset",
         Instant::now() + Duration::from_millis(16_000),
     ) {
-        Ok(reply) => matches!(
-            reply
-                .get("result")
-                .and_then(|r| r.get("isolation"))
-                .and_then(Value::as_str),
-            Some("fresh_context" | "no_browser")
-        ),
+        Ok(reply) => {
+            reset_reply_isolated(&reply) && reset_reply_verified(&reply, needs_browser(task))
+        }
         Err(_) => false,
     }
+}
+
+/// Only these two isolation words mean nothing of the last task is left.
+fn reset_reply_isolated(reply: &Value) -> bool {
+    matches!(
+        reply
+            .get("result")
+            .and_then(|r| r.get("isolation"))
+            .and_then(Value::as_str),
+        Some("fresh_context" | "no_browser")
+    )
 }
 
 /// Runs one task. With `reuse`, a worker whose task ended without a
@@ -2202,7 +2323,6 @@ fn run_task_core(
     warm_wait_cap: Duration,
     reuse: bool,
 ) -> (Outcome, Option<Worker>) {
-    let mut keep_worker = false;
     let started = Instant::now();
     let deadline = started + Duration::from_millis(timeout_ms);
     let mut outcome = Outcome {
@@ -2221,6 +2341,9 @@ fn run_task_core(
         skipped_duplicate: false,
         step_results: Vec::new(),
         step_results_truncated: false,
+        worker_id: Some(worker.id),
+        worker_reused: worker.tasks_served > 0,
+        reset_verified: false,
     };
     let mut hash_chain = "0".repeat(64);
     let mut transport_error: Option<CallError> = None;
@@ -2383,12 +2506,20 @@ fn run_task_core(
                 } else {
                     "failed".to_string()
                 };
-            // Known outcome: with warm reuse, keep the worker only if
-            // its reset proves a fresh context; otherwise ask it to
-            // exit cleanly so Chrome closes through the engine, then
-            // recycle.
-            keep_worker = reuse && warm_reset_isolated(&mut worker, &task.id);
-            if !keep_worker {
+            // Known outcome. With warm reuse on and an eligible worker,
+            // prove isolation with a verified reset and hand the
+            // worker back (same pin only — checkout enforces that);
+            // otherwise ask it to exit cleanly so Chrome closes
+            // through the engine, then recycle.
+            outcome.reset_verified = reuse
+                && reuse_eligible(
+                    worker.has_secrets,
+                    true,
+                    cancelled.load(Ordering::Relaxed),
+                    worker.tasks_served,
+                )
+                && warm_reset_isolated(&mut worker, &task);
+            if !outcome.reset_verified {
                 let req = json!({"id": format!("p:{}:exit", task.id), "op": "exit"});
                 let _ = worker_call(
                     &mut worker,
@@ -2442,11 +2573,13 @@ fn run_task_core(
     }
     outcome.output_hash = Some(hash_chain);
     outcome.duration_ms = started.elapsed().as_millis() as u64;
-    if keep_worker {
-        return (outcome, Some(worker));
+    if outcome.reset_verified {
+        worker.tasks_served += 1;
+        (outcome, Some(worker))
+    } else {
+        recycle_worker(worker, &registry);
+        (outcome, None)
     }
-    recycle_worker(worker, &registry);
-    (outcome, None)
 }
 
 // ---------------------------------------------------------------- scheduler
@@ -2485,6 +2618,35 @@ fn admissible(
     })
 }
 
+/// CPU-DECOMP-01: measured 2026-12-22, one gated worker launch
+/// costs ~1.89 CPU-s while a whole reused form task costs
+/// ~0.30 CPU-s, so dispatch must prefer tasks an idle worker is
+/// already pinned for. A task is warm iff an idle worker carries
+/// its exact pin; secret tasks are never warm (fresh worker with
+/// only their secrets, SECRET-PARALLEL unchanged).
+fn idle_pin_match(
+    idle_pins: &[Option<String>],
+    want_pin: &Option<String>,
+    has_secrets: bool,
+) -> bool {
+    !has_secrets && idle_pins.iter().any(|pin| pin == want_pin)
+}
+
+/// CPU-DECOMP-01: a cold dispatch (no idle pin match) that would
+/// recycle a warm idle worker to stay within the pool bound is
+/// deferred while other tasks run, when some pending task can
+/// still use an idle pin. Never defers at running==0, so the
+/// scheduler always makes progress; a deferred task dispatches
+/// cold once no pending task matches an idle pin.
+fn cold_dispatch_deferred(
+    running: usize,
+    idle_len: usize,
+    jobs: usize,
+    pending_matches_idle: bool,
+) -> bool {
+    running > 0 && idle_len > 0 && idle_len + running >= jobs && pending_matches_idle
+}
+
 fn emit(out: &mut impl Write, value: &Value) {
     if let Ok(line) = serde_json::to_string(value) {
         let _ = out.write_all(line.as_bytes());
@@ -2518,6 +2680,9 @@ fn task_finished_json(
     obj.insert("stepsFailed".to_string(), json!(outcome.steps_failed));
     obj.insert("outputHash".to_string(), json!(outcome.output_hash));
     obj.insert("warmReady".to_string(), json!(outcome.warm_ready));
+    obj.insert("workerId".to_string(), json!(outcome.worker_id));
+    obj.insert("workerReused".to_string(), json!(outcome.worker_reused));
+    obj.insert("resetVerified".to_string(), json!(outcome.reset_verified));
     obj.insert("gated".to_string(), json!(gate.is_some()));
     obj.insert(
         "bundleId".to_string(),
@@ -2877,155 +3042,195 @@ fn execute_run(
                 }
             }
 
-            // Deterministic dispatch scan in input order.
+            // Deterministic dispatch scan, input order within
+            // each pass. CPU-DECOMP-01: pass 0 dispatches only
+            // tasks an idle worker is already pinned for (warm
+            // reuse); pass 1 dispatches the rest, deferring a
+            // cold dispatch that would recycle a warm worker a
+            // pending task can still use. Admission (deps, caps)
+            // is identical in both passes; only order changes.
             if fatal.is_none() {
-                for task in &tasks {
-                    if states[task.seq] != RunState::Pending {
-                        continue;
-                    }
-                    if !admissible(
-                        task,
-                        &states,
-                        &seq_by_id,
-                        running,
-                        cfg.jobs,
-                        &origin_running,
-                        cfg.per_origin,
-                    ) {
-                        continue;
-                    }
-                    // Agent47: checkout only a worker pinned to
-                    // this task's exact origin. No warm match =
-                    // spawn fresh for this origin (recycling a
-                    // wrong-pin idle worker first if the pool is
-                    // full); never borrow another origin's worker.
-                    // SECRET-PARALLEL: a task declaring secretRefs
-                    // always gets a fresh worker provisioned with
-                    // ONLY those secrets; warm workers carry none.
-                    let want_pin = task_pin(task, gate.as_ref());
-                    let want_secrets = task_secrets(task, &resolved_secrets);
-                    let idle_idx = if want_secrets.is_empty() {
-                        pool.idle
-                            .iter()
-                            .position(|w| w.pin.as_deref() == want_pin.as_deref())
-                    } else {
-                        None
-                    };
-                    let worker = match idle_idx {
-                        Some(idx) => pool.idle.remove(idx),
-                        None => {
-                            if pool.idle.len() + running >= cfg.jobs && !pool.idle.is_empty() {
-                                let old = pool.idle.remove(0);
-                                recycle_worker(old, &registry);
-                            }
-                            next_worker_id += 1;
-                            let task_gate = if want_pin.is_some() {
-                                gate.as_ref()
-                            } else {
-                                None
-                            };
-                            match spawn_worker(
-                                &root,
-                                &exe,
-                                next_worker_id,
-                                &registry,
-                                task_gate,
-                                want_pin.as_deref(),
-                                &want_secrets,
-                            ) {
-                                Ok(w) => w,
-                                Err(e) => {
-                                    let mut outcome = Outcome::pre_terminal(task, "failed", None);
-                                    outcome.code = Some("WORKER_SPAWN_FAILED".to_string());
-                                    outcome.message = Some(e.msg.clone());
-                                    if let Err(je) =
-                                        journal.append("terminal", terminal_fields(task, &outcome))
-                                    {
-                                        fatal = Some(je);
-                                        break;
-                                    }
-                                    states[task.seq] = RunState::Done("failed".to_string());
-                                    outcomes.insert(task.seq, outcome);
-                                    continue;
-                                }
-                            }
-                        }
-                    };
-                    let dispatch_seq = next_dispatch_seq;
-                    let mut fields = Map::new();
-                    fields.insert("taskId".to_string(), json!(task.id));
-                    fields.insert("attempt".to_string(), json!(1));
-                    fields.insert("dispatchSeq".to_string(), json!(dispatch_seq));
-                    fields.insert("origin".to_string(), json!(task.origin));
-                    fields.insert("effect".to_string(), json!(task.effect.as_str()));
-                    fields.insert("idempotencyKey".to_string(), json!(task.idempotency_key));
-                    fields.insert("gated".to_string(), json!(gate.is_some()));
-                    fields.insert(
-                        "bundleId".to_string(),
-                        json!(gate.as_ref().map(|g| g.bundle_id.clone())),
-                    );
-                    fields.insert("pin".to_string(), json!(want_pin));
-                    // Dispatched is fsynced BEFORE any step is sent.
-                    if let Err(e) = journal.append("dispatched", fields) {
-                        pool.idle.push(worker);
-                        fatal = Some(e);
+                for pass in 0..2 {
+                    if fatal.is_some() {
                         break;
                     }
-                    next_dispatch_seq += 1;
-                    states[task.seq] = RunState::Running;
-                    running += 1;
-                    *origin_running.entry(task.origin.clone()).or_insert(0) += 1;
-                    emit(
-                        out,
-                        &json!({
-                            "v": 1,
-                            "event": "task_started",
-                            "runId": run_id,
-                            "taskId": task.id,
-                            "inputSeq": task.seq,
-                            "dispatchSeq": dispatch_seq,
-                            "attempt": 1,
-                            "origin": task.origin,
-                            "effect": task.effect.as_str(),
-                        }),
-                    );
-                    let tx = outcome_tx.clone();
-                    let task_clone = task.clone();
-                    let timeout_ms = task.timeout_ms.unwrap_or(cfg.timeout_ms);
-                    let cancelled_clone = Arc::clone(&cancelled);
-                    let registry_clone = Arc::clone(&registry);
-                    let redactor_clone = Arc::clone(&redactor);
-                    // WARM-RESET-01: only a worker that carries no
-                    // provisioned secrets may ever be reused.
-                    let reuse = cfg.warm_reuse && want_secrets.is_empty();
-                    std::thread::spawn(move || {
-                        let result = run_task_core(
-                            worker,
-                            task_clone,
-                            timeout_ms,
-                            dispatch_seq,
-                            cancelled_clone,
-                            registry_clone,
-                            redactor_clone,
-                            WARM_WAIT_CAP,
-                            reuse,
+                    for task in &tasks {
+                        if fatal.is_some() {
+                            break;
+                        }
+                        if states[task.seq] != RunState::Pending {
+                            continue;
+                        }
+                        if !admissible(
+                            task,
+                            &states,
+                            &seq_by_id,
+                            running,
+                            cfg.jobs,
+                            &origin_running,
+                            cfg.per_origin,
+                        ) {
+                            continue;
+                        }
+                        // Agent47: checkout only a worker pinned to
+                        // this task's exact origin. No warm match =
+                        // spawn fresh for this origin (recycling a
+                        // wrong-pin idle worker first if the pool is
+                        // full); never borrow another origin's worker.
+                        // SECRET-PARALLEL: a task declaring secretRefs
+                        // always gets a fresh worker provisioned with
+                        // ONLY those secrets; warm workers carry none.
+                        let want_pin = task_pin(task, gate.as_ref());
+                        let want_secrets = task_secrets(task, &resolved_secrets);
+                        let idle_pins: Vec<Option<String>> =
+                            pool.idle.iter().map(|w| w.pin.clone()).collect();
+                        let warm = idle_pin_match(&idle_pins, &want_pin, !want_secrets.is_empty());
+                        if pass == 0 && !warm {
+                            continue;
+                        }
+                        if pass == 1 && !warm {
+                            let pending_matches_idle = tasks.iter().any(|t| {
+                                states[t.seq] == RunState::Pending
+                                    && t.seq != task.seq
+                                    && idle_pin_match(
+                                        &idle_pins,
+                                        &task_pin(t, gate.as_ref()),
+                                        !task_secrets(t, &resolved_secrets).is_empty(),
+                                    )
+                            });
+                            if cold_dispatch_deferred(
+                                running,
+                                pool.idle.len(),
+                                cfg.jobs,
+                                pending_matches_idle,
+                            ) {
+                                continue;
+                            }
+                        }
+                        let idle_idx = if want_secrets.is_empty() {
+                            pool.idle
+                                .iter()
+                                .position(|w| w.pin.as_deref() == want_pin.as_deref())
+                        } else {
+                            None
+                        };
+                        let worker = match idle_idx {
+                            Some(idx) => pool.idle.remove(idx),
+                            None => {
+                                if pool.idle.len() + running >= cfg.jobs && !pool.idle.is_empty() {
+                                    let old = pool.idle.remove(0);
+                                    recycle_worker(old, &registry);
+                                }
+                                next_worker_id += 1;
+                                let task_gate = if want_pin.is_some() {
+                                    gate.as_ref()
+                                } else {
+                                    None
+                                };
+                                match spawn_worker(
+                                    &root,
+                                    &exe,
+                                    next_worker_id,
+                                    &registry,
+                                    task_gate,
+                                    want_pin.as_deref(),
+                                    &want_secrets,
+                                ) {
+                                    Ok(w) => w,
+                                    Err(e) => {
+                                        let mut outcome =
+                                            Outcome::pre_terminal(task, "failed", None);
+                                        outcome.code = Some("WORKER_SPAWN_FAILED".to_string());
+                                        outcome.message = Some(e.msg.clone());
+                                        if let Err(je) = journal
+                                            .append("terminal", terminal_fields(task, &outcome))
+                                        {
+                                            fatal = Some(je);
+                                            break;
+                                        }
+                                        states[task.seq] = RunState::Done("failed".to_string());
+                                        outcomes.insert(task.seq, outcome);
+                                        continue;
+                                    }
+                                }
+                            }
+                        };
+                        let dispatch_seq = next_dispatch_seq;
+                        let mut fields = Map::new();
+                        fields.insert("taskId".to_string(), json!(task.id));
+                        fields.insert("attempt".to_string(), json!(1));
+                        fields.insert("dispatchSeq".to_string(), json!(dispatch_seq));
+                        fields.insert("origin".to_string(), json!(task.origin));
+                        fields.insert("effect".to_string(), json!(task.effect.as_str()));
+                        fields.insert("idempotencyKey".to_string(), json!(task.idempotency_key));
+                        fields.insert("gated".to_string(), json!(gate.is_some()));
+                        fields.insert(
+                            "bundleId".to_string(),
+                            json!(gate.as_ref().map(|g| g.bundle_id.clone())),
                         );
-                        let _ = tx.send(result);
-                    });
-                    // Replenish immediately so a replacement warms
-                    // while this task runs.
-                    replenish_pool(
-                        &root,
-                        &exe,
-                        &mut pool,
-                        &registry,
-                        &tasks,
-                        &states,
-                        running,
-                        &cfg,
-                        gate.as_ref(),
-                        &mut next_worker_id,
-                    );
+                        fields.insert("pin".to_string(), json!(want_pin));
+                        // Dispatched is fsynced BEFORE any step is sent.
+                        if let Err(e) = journal.append("dispatched", fields) {
+                            pool.idle.push(worker);
+                            fatal = Some(e);
+                            break;
+                        }
+                        next_dispatch_seq += 1;
+                        states[task.seq] = RunState::Running;
+                        running += 1;
+                        *origin_running.entry(task.origin.clone()).or_insert(0) += 1;
+                        emit(
+                            out,
+                            &json!({
+                                "v": 1,
+                                "event": "task_started",
+                                "runId": run_id,
+                                "taskId": task.id,
+                                "inputSeq": task.seq,
+                                "dispatchSeq": dispatch_seq,
+                                "attempt": 1,
+                                "origin": task.origin,
+                                "effect": task.effect.as_str(),
+                            }),
+                        );
+                        let tx = outcome_tx.clone();
+                        let task_clone = task.clone();
+                        let timeout_ms = task.timeout_ms.unwrap_or(cfg.timeout_ms);
+                        let cancelled_clone = Arc::clone(&cancelled);
+                        let registry_clone = Arc::clone(&registry);
+                        let redactor_clone = Arc::clone(&redactor);
+                        // WARM-RESET-01: only a worker that carries no
+                        // provisioned secrets may ever be reused.
+                        let reuse = cfg.warm_reuse && want_secrets.is_empty();
+                        std::thread::spawn(move || {
+                            let result = run_task_core(
+                                worker,
+                                task_clone,
+                                timeout_ms,
+                                dispatch_seq,
+                                cancelled_clone,
+                                registry_clone,
+                                redactor_clone,
+                                WARM_WAIT_CAP,
+                                reuse,
+                            );
+                            let _ = tx.send(result);
+                        });
+                        // Replenish immediately so a replacement warms
+                        // while this task runs.
+                        replenish_pool(
+                            &root,
+                            &exe,
+                            &mut pool,
+                            &registry,
+                            &tasks,
+                            &states,
+                            running,
+                            &cfg,
+                            gate.as_ref(),
+                            &mut next_worker_id,
+                        );
+                    }
                 }
             }
         }
@@ -3174,6 +3379,7 @@ fn execute_run(
             // workers returned to the pool after a proven reset.
             "workersSpawned": next_worker_id,
             "warmReused": warm_reused,
+            "workersReused": outcomes.values().filter(|o| o.worker_reused).count(),
         }),
     );
     if signal_handled {
@@ -3625,6 +3831,100 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn warm_pin_dispatch_preference_and_cold_deferral() {
+        // CPU-DECOMP-01: a gated task whose pin matches an idle
+        // worker is warm; secret tasks never are (fresh worker).
+        let pins = vec![
+            Some("http://127.0.0.1:1".to_string()),
+            Some("http://127.0.0.1:2".to_string()),
+        ];
+        assert!(idle_pin_match(
+            &pins,
+            &Some("http://127.0.0.1:2".to_string()),
+            false
+        ));
+        assert!(!idle_pin_match(
+            &pins,
+            &Some("http://127.0.0.1:3".to_string()),
+            false
+        ));
+        assert!(!idle_pin_match(
+            &pins,
+            &Some("http://127.0.0.1:2".to_string()),
+            true
+        ));
+        assert!(idle_pin_match(&[None], &None, false));
+        assert!(!idle_pin_match(&pins, &None, false));
+        // Cold dispatch that would recycle a warm worker is
+        // deferred only while other work runs (progress proof:
+        // running==0 never defers) and only when a pending task
+        // can use an idle pin.
+        assert!(cold_dispatch_deferred(3, 1, 4, true));
+        assert!(!cold_dispatch_deferred(0, 1, 1, true));
+        assert!(!cold_dispatch_deferred(3, 1, 4, false));
+        assert!(!cold_dispatch_deferred(1, 1, 4, true));
+        assert!(!cold_dispatch_deferred(3, 0, 4, true));
+    }
+
+    #[test]
+    fn pool_root_tmpdir_fallback_is_bounded_and_private() {
+        // BUNDLE-IO-02: /tmp full/read-only ho toh operator ka
+        // TMPDIR fallback, lekin sirf bounded safe shape mein —
+        // short absolute path, taaki Chrome sun_path limit bache.
+        assert_eq!(pool_bases_from(None), vec![PathBuf::from("/tmp")]);
+        assert_eq!(
+            pool_bases_from(Some("/var/tmp")),
+            vec![PathBuf::from("/tmp"), PathBuf::from("/var/tmp")]
+        );
+        for bad in [
+            "",
+            "relative/tmp",
+            "/",
+            "/tmp",
+            "/tmp/",
+            "/a/../b",
+            "/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(
+                pool_bases_from(Some(bad)),
+                vec![PathBuf::from("/tmp")],
+                "{bad}"
+            );
+        }
+
+        let scratch = std::env::temp_dir().join(format!(
+            "nxpar-pool-{}-{}",
+            std::process::id(),
+            POOL_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch).unwrap();
+        let blocker = scratch.join("blocker-file");
+        std::fs::write(&blocker, b"x").unwrap();
+        let fallback = scratch.join("fallback");
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        // Pehla base kaam kare toh wahi jeet-ta hai (/tmp preference).
+        let root = make_pool_root_from(&[fallback.clone(), scratch.clone()]).unwrap();
+        assert!(root.starts_with(&fallback), "{root:?}");
+        assert_eq!(
+            std::fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Pehla base fail (file hai, ENOTDIR) toh fallback base.
+        let root = make_pool_root_from(&[blocker.clone(), fallback.clone()]).unwrap();
+        assert!(root.starts_with(&fallback), "{root:?}");
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // Sab fail toh fail-closed WORKER_SPAWN_FAILED.
+        let err = make_pool_root_from(&[blocker]).unwrap_err();
+        assert_eq!(err.code, "WORKER_SPAWN_FAILED");
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
     fn temp_journal(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("nxpar-test-{}-{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3767,11 +4067,18 @@ mod tests {
         let mut c = cfg();
         c.allow_ungated = true;
         assert!(resolve_gate(&tasks, &c).unwrap().is_none());
-        // Unknown bundle id refuses before spawn.
+        // Unknown bundle id refuses before spawn. The real store
+        // state varies by machine: absent id, corrupt store, or
+        // (BUNDLE-IO-01) an unreadable store surfacing its I/O kind.
         let mut c = cfg();
         c.bundle = Some("deadbeefdeadbeef".into());
         let err = resolve_gate(&tasks, &c).unwrap_err();
-        assert!(matches!(err.code, "BUNDLE_NOT_FOUND" | "BUNDLE_CORRUPT"));
+        assert!(
+            matches!(err.code, "BUNDLE_NOT_FOUND" | "BUNDLE_CORRUPT")
+                || err.code.starts_with("BUNDLE_IO_"),
+            "unexpected code {}",
+            err.code
+        );
     }
 
     #[test]
@@ -4164,6 +4471,8 @@ mod tests {
             lines: rx,
             dir,
             pin: None,
+            has_secrets: false,
+            tasks_served: 0,
         };
         (worker, root, profile_root, registry)
     }
@@ -4191,6 +4500,9 @@ while IFS= read -r line; do
       sleep 0.2
       printf '{"id":"%s","ok":true,"op":"ping","result":{"prelaunch":"ready"}}\n' "$id"
       ;;
+    *'"op":"reset"'*)
+      printf '{"id":"%s","ok":true,"op":"reset","result":{"reset":true,"isolation":"fresh_context","browserRunning":true,"cookiesCleared":true}}\n' "$id"
+      ;;
     *'"op":"exit"'*)
       printf '{"id":"%s","ok":true,"op":"exit","result":{}}\n' "$id"
       exit 0
@@ -4202,24 +4514,32 @@ while IFS= read -r line; do
 done
 "#;
         let (worker, root, _profile_root, registry) = fake_worker("slow-ping", script);
-        let outcome = run_task_with_warm_cap(
+        let (outcome, returned) = run_task_with_warm_cap(
             worker,
             mutating_browser_task(),
             2000,
             0,
             Arc::new(AtomicBool::new(false)),
-            registry,
+            Arc::clone(&registry),
             Arc::new(crate::engine::SecretRegistry::new()),
             Duration::from_millis(50),
         );
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(outcome.status, "succeeded", "outcome: {outcome:?}");
+        assert!(outcome.reset_verified, "outcome: {outcome:?}");
+        let returned = returned.expect("verified reset returns worker to pool");
+        assert_eq!(returned.tasks_served, 1);
+        recycle_worker(returned, &registry);
+        let _ = std::fs::remove_dir_all(&root);
         assert!(outcome.warm_ready);
         assert_eq!(outcome.steps_succeeded, 1);
         assert!(outcome.code.is_none());
     }
 
     fn reset_script(isolation: &str) -> String {
+        reset_script_with(isolation, true)
+    }
+
+    fn reset_script_with(isolation: &str, cookies_cleared: bool) -> String {
         format!(
             r#"
 while IFS= read -r line; do
@@ -4229,7 +4549,7 @@ while IFS= read -r line; do
       printf '{{"id":"%s","ok":true,"op":"ping","result":{{"prelaunch":"ready"}}}}\n' "$id"
       ;;
     *'"op":"reset"'*)
-      printf '{{"id":"%s","ok":true,"op":"reset","result":{{"reset":true,"isolation":"{isolation}"}}}}\n' "$id"
+      printf '{{"id":"%s","ok":true,"op":"reset","result":{{"reset":true,"isolation":"{isolation}","browserRunning":true,"cookiesCleared":{cookies_cleared}}}}}\n' "$id"
       ;;
     *'"op":"exit"'*)
       printf '{{"id":"%s","ok":true,"op":"exit","result":{{}}}}\n' "$id"
@@ -4288,6 +4608,36 @@ done
         }
     }
 
+    /// Both proofs are needed: a new context whose cookie jar was not
+    /// read back empty is not reused either.
+    #[test]
+    fn warm_reuse_needs_fresh_context_and_empty_cookie_jar() {
+        let (worker, root, _p, registry) =
+            fake_worker("reuse-jar", &reset_script_with("fresh_context", false));
+        let (outcome, kept) = run_reusable(worker, &registry, true);
+        assert_eq!(outcome.status, "succeeded");
+        assert!(!outcome.reset_verified);
+        assert!(kept.is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warm_reuse_stops_at_the_task_cap_and_for_secret_workers() {
+        for (label, secrets, served) in [
+            ("reuse-cap", false, MAX_WORKER_TASKS),
+            ("reuse-secret", true, 0),
+        ] {
+            let (mut worker, root, _p, registry) =
+                fake_worker(label, &reset_script("fresh_context"));
+            worker.has_secrets = secrets;
+            worker.tasks_served = served;
+            let (outcome, kept) = run_reusable(worker, &registry, true);
+            assert_eq!(outcome.status, "succeeded");
+            assert!(kept.is_none(), "{label} must be recycled");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     #[test]
     fn warm_reuse_off_never_keeps_worker() {
         let (worker, root, _p, registry) = fake_worker("reuse-off", &reset_script("fresh_context"));
@@ -4315,7 +4665,7 @@ done
     fn transport_failure_before_first_step_is_failed_not_unknown() {
         // Crash during warm ping before any step is dispatched.
         let (worker, root, _profile_root, registry) = fake_worker("crash-pre-step", "exit 1");
-        let outcome = run_task_with_warm_cap(
+        let (outcome, returned) = run_task_with_warm_cap(
             worker,
             mutating_browser_task(),
             2000,
@@ -4337,10 +4687,11 @@ done
             .as_deref()
             .unwrap_or("")
             .contains("no step was dispatched"));
+        assert!(returned.is_none(), "crashed worker never reused");
 
         // Timeout during warm ping before any step is dispatched.
         let (worker, root, _profile_root, registry) = fake_worker("timeout-pre-step", "sleep 5");
-        let outcome = run_task_with_warm_cap(
+        let (outcome, returned) = run_task_with_warm_cap(
             worker,
             mutating_browser_task(),
             150,
@@ -4357,11 +4708,44 @@ done
             outcome.code.as_deref(),
             Some("WORKER_TIMEOUT_BEFORE_DISPATCH")
         );
+        assert!(returned.is_none(), "timed-out worker never reused");
         assert!(outcome
             .message
             .as_deref()
             .unwrap_or("")
             .contains("no step was dispatched"));
+    }
+
+    #[test]
+    fn worker_reuse_eligibility_matrix() {
+        // Clean, secret-free, under cap: eligible.
+        assert!(reuse_eligible(false, true, false, 0));
+        assert!(reuse_eligible(false, true, false, MAX_WORKER_TASKS - 1));
+        // Ever held secrets: never.
+        assert!(!reuse_eligible(true, true, false, 0));
+        // Transport error: never.
+        assert!(!reuse_eligible(false, false, false, 0));
+        // Cancelled run: never.
+        assert!(!reuse_eligible(false, true, true, 0));
+        // At cap: respawn.
+        assert!(!reuse_eligible(false, true, false, MAX_WORKER_TASKS));
+        // Reset reply must prove isolation.
+        let good = json!({"ok": true, "result": {"reset": true,
+            "browserRunning": true, "cookiesCleared": true}});
+        assert!(reset_reply_verified(&good, true));
+        let uncleared = json!({"ok": true, "result": {"reset": true,
+            "browserRunning": true, "cookiesCleared": false}});
+        assert!(!reset_reply_verified(&uncleared, true));
+        assert!(!reset_reply_verified(&uncleared, false));
+        let no_browser = json!({"ok": true, "result": {"reset": true,
+            "browserRunning": false, "cookiesCleared": false}});
+        assert!(!reset_reply_verified(&no_browser, true));
+        assert!(reset_reply_verified(&no_browser, false));
+        let failed = json!({"ok": false, "result": {"reset": true,
+            "cookiesCleared": true}});
+        assert!(!reset_reply_verified(&failed, true));
+        let missing = json!({"ok": true, "result": {}});
+        assert!(!reset_reply_verified(&missing, false));
     }
 
     #[test]

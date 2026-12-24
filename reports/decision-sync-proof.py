@@ -5,8 +5,8 @@ signed bundle, multi-device merge dedupe, sync fail-closed,
 canary credential kahin nahi."""
 import json, os, shutil, subprocess, tempfile
 
-BIN_SRC = os.path.expanduser(
-    "~/workspace/project-incoming/reports/cargo-target-native/release/nexus")
+BIN_SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "native/target/release/nexus")
 work = tempfile.mkdtemp(prefix="decision-sync-proof-")
 os.chmod(work, 0o777)
 bin_path = os.path.join(work, "nexus")

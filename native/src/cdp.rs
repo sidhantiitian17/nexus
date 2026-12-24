@@ -1223,6 +1223,9 @@ pub struct FetchBlocked {
     /// EGRESS-01: foreign non-document requests stopped before the
     /// foreign server was hit (script/pixel/fetch/websocket/...).
     pub egress: u64,
+    /// ADBLOCK-01: ad/tracker requests stopped by the built-in
+    /// network matcher (never cosmetic, never main documents).
+    pub adblock: u64,
     /// Host only, never the full URL (query strings can carry secrets).
     pub last_host: Option<String>,
     /// Requests on declared sites that would have changed something there
@@ -2523,14 +2526,41 @@ impl Chrome {
             },
             None => None,
         };
-        let Some((request_id, url, frame_id, resource_type)) = fetch_paused_parts(msg) else {
+        let Some((request_id, url, frame_id, resource_type, referer_host)) =
+            fetch_paused_parts(msg)
+        else {
             return;
         };
         // EGRESS-01: every paused request is territory-checked,
         // documents and subresources alike.
         let is_document = resource_type == "Document";
-        let allow = egress_allow(&resource_type, &url, &*guard);
-        if !allow {
+        let territory_allow = egress_allow(&resource_type, &url, &*guard);
+        // ADBLOCK-01: network-only ad/tracker block, applied only
+        // to requests territory already allows. Main-frame
+        // documents are never blocked; unknown frame identity on
+        // the main session counts as main (never break a chosen
+        // navigation on a guess). Counted apart from egress so a
+        // blocked ad never fails the op like a territory breach.
+        let is_main_document = is_document
+            && kind.is_none()
+            && match (&frame_id, &self.main_frame_id) {
+                (Some(f), Some(m)) => f == m,
+                _ => true,
+            };
+        let ad_block = territory_allow
+            && crate::adblock::enabled()
+            && crate::adblock::is_ad_request_ctx(&crate::adblock::RequestCtx {
+                url: &url,
+                is_main_document,
+                resource_type: Some(&resource_type),
+                page_host: referer_host.as_deref(),
+            });
+        if ad_block {
+            self.fetch_blocked.adblock += 1;
+            self.fetch_blocked.last_host = Some(blocked_host_label(&url));
+        }
+        let allow = territory_allow && !ad_block;
+        if !territory_allow {
             match kind.as_ref().map(|(k, _)| *k) {
                 // EGRESS-02: blocked worker document/script/subresource
                 // always counts as egress, never main or popup.
@@ -2567,7 +2597,7 @@ impl Chrome {
         }
         let (method, params) = if allow {
             ("Fetch.continueRequest", json!({ "requestId": request_id }))
-        } else if !is_document {
+        } else if !is_document || ad_block {
             // Subresources fail as a network error the page can
             // handle (script onerror, fetch rejection, broken
             // image) — a synthetic 204 would lie to page code
@@ -2607,8 +2637,9 @@ impl Chrome {
         // closed outright — a blank foreign popup left open is a
         // loaded gun for later opener-script navigation, and the
         // agent never drives popups anyway. (Declared popups that
-        // stay inside territory are left alone.)
-        if !allow && is_document {
+        // stay inside territory are left alone, and so is one whose
+        // document was only an ad.)
+        if !allow && !ad_block && is_document {
             if let Some((GuardedKind::Popup, target_id)) = kind {
                 self.write_detached("Target.closeTarget", json!({ "targetId": target_id }), None);
             }
@@ -3186,10 +3217,14 @@ pub fn egress_allow(resource_type: &str, url: &str, guard: &dyn Fn(&str) -> bool
     guard(url)
 }
 
-/// Extract (requestId, url, frameId, resourceType) from a
-/// `Fetch.requestPaused` event. None when the event is malformed —
-/// an unanswerable pause stays paused (contained).
-fn fetch_paused_parts(msg: &Value) -> Option<(String, String, Option<String>, String)> {
+/// Extract (requestId, url, frameId, resourceType, refererHost)
+/// from a `Fetch.requestPaused` event. None when the event is
+/// malformed — an unanswerable pause stays paused (contained).
+/// Referer host (host only) is the page host for adblock
+/// $third-party/$domain= options; it is never stored or logged.
+type FetchPausedParts = (String, String, Option<String>, String, Option<String>);
+
+fn fetch_paused_parts(msg: &Value) -> Option<FetchPausedParts> {
     let params = msg.get("params")?;
     let request_id = params.get("requestId").and_then(Value::as_str)?.to_string();
     let url = params
@@ -3206,7 +3241,24 @@ fn fetch_paused_parts(msg: &Value) -> Option<(String, String, Option<String>, St
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    Some((request_id, url, frame_id, resource_type))
+    let referer_host = params
+        .get("request")
+        .and_then(|r| r.get("headers"))
+        .and_then(Value::as_object)
+        .and_then(|headers| {
+            headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                .and_then(|(_, v)| v.as_str())
+        })
+        .and_then(|referer| {
+            let rest = referer.split_once("://")?.1;
+            let authority = rest.split(['/', '?', '#']).next()?;
+            let hostport = authority.rsplit('@').next().unwrap_or(authority);
+            let host = hostport.split(':').next().unwrap_or(hostport);
+            (!host.is_empty()).then(|| host.to_ascii_lowercase())
+        });
+    Some((request_id, url, frame_id, resource_type, referer_host))
 }
 
 /// Host label for blocked stats: host only, never path/query.
@@ -3482,11 +3534,12 @@ mod chrome_discovery_tests {
     fn fetch_paused_parts_and_host_label() {
         let msg = json!({"method":"Fetch.requestPaused","sessionId":"s1","params":{
             "requestId":"r1","frameId":"F1","resourceType":"Document",
-            "request":{"url":"http://localhost:9/foreign?token=secret","method":"GET"}}});
-        let (rid, url, fid, rt) = fetch_paused_parts(&msg).unwrap();
+            "request":{"url":"http://localhost:9/foreign?token=secret","method":"GET","headers":{"Referer":"http://Example.COM:8080/page?x=1"}}}});
+        let (rid, url, fid, rt, referer_host) = fetch_paused_parts(&msg).unwrap();
         assert_eq!(rid, "r1");
         assert_eq!(fid.as_deref(), Some("F1"));
         assert_eq!(rt, "Document");
+        assert_eq!(referer_host.as_deref(), Some("example.com"));
         assert_eq!(blocked_host_label(&url), "localhost");
         assert_eq!(blocked_host_label("data:text/html,hi"), "data");
         assert_eq!(blocked_host_label(":::"), "unparseable");

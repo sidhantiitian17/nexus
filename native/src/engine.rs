@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -56,9 +56,9 @@ const JS_DISCOVER_ELEMENTS: &str = r#"function(opts) {
     '[tabindex]',
     // CANVAS-01: visible canvas (chart/game/signature) discover
     // mein aata hai taaki agent ko pata chale page par canvas hai
-    // aur ref se click kar sake. Sirf deep discover mein --
-    // observe ka contract (light-DOM rows, drawn content kabhi
-    // nahi) bilkul nahi badalta. Drawn pixels/controls ab bhi
+    // aur ref se click kar sake. Sirf deep walk mein (discover aur
+    // OBSERVE-DEEP-01 se observe rows bhi); drawn content kabhi
+    // nahi aata. Drawn pixels/controls ab bhi
     // DOM mein nahi hain; ye element ki maujoodgi hai, uske
     // andar ka semantic map nahi.
     // Entries of hand-made menus, and what can be dragged.
@@ -73,10 +73,1828 @@ const JS_DISCOVER_ELEMENTS: &str = r#"function(opts) {
   // iframe ka contentDocument null hota hai, dono kabhi nahi dikhte.
   // Bounded: depth 8, kul 50000 visited elements; cap lage toh
   // __nxIncomplete se truncated sach bataata hai, chup-chaap aadha
-  // jawab poora nahi kehlata. Observe deep nahi maangta (uska
-  // contract top-document light DOM hi hai).
+  // jawab poora nahi kehlata. OBSERVE-DEEP-01 se observe bhi deep
+  // maangta hai (showHidden ke saath, numeric rows hi).
   const visible = [];
   let visited = 0;
+  // CANDIDATE-HIDDEN-01: candidate khud ya uska composed ancestor
+  // (shadow host / frameElement samet) hard-hidden ho -- opacity:0,
+  // clip-path fully-inset, zero-size overflow-hidden, aria-hidden --
+  // toh default discover use list nahi karega: invisible honeypot
+  // control naam ke saath agent ko dikhta tha. includeHidden:true
+  // explicit opt-in hai (sr-only custom checkbox jaisi pattern).
+  // Ancestor visibility nahi dekhta: descendant override visible ho
+  // sakta hai, woh el ke apne computed style mein dikhta hai.
+  // Ancestor verdict memoize: shared wrapper baar-baar na naapo.
+  const hardHiddenMemo = new Map();
+  const hardHiddenSelf = function(node) {
+    let v = hardHiddenMemo.get(node);
+    if (v !== undefined) return v;
+    v = false;
+    try {
+      const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') v = true;
+      else {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs) {
+          if (cs.display === 'none' || parseFloat(cs.opacity) === 0) v = true;
+          else {
+            const w = parseFloat(cs.width);
+            const h = parseFloat(cs.height);
+            if ((w === 0 && cs.overflowX === 'hidden') ||
+                (h === 0 && cs.overflowY === 'hidden')) v = true;
+            else if (cs.clipPath && cs.clipPath !== 'none') {
+              const rect = node.getBoundingClientRect();
+              const s = String(cs.clipPath).trim().toLowerCase();
+              if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) v = true;
+              else {
+                const m = s.match(/^inset\(([^)]*)\)/);
+                if (m) {
+                  const raw = m[1].trim().split(/\s+/).slice(0, 4);
+                  if (raw.length && raw[0] !== '') {
+                    const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+                      : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+                      : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+                    const dim = [rect.height, rect.width, rect.height, rect.width];
+                    const px = vals.map(function(val, i) {
+                      const n = parseFloat(val);
+                      if (!isFinite(n)) return 0;
+                      return val.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+                    });
+                    if (px[0] + px[2] >= rect.height - 0.5 ||
+                        px[1] + px[3] >= rect.width - 0.5) v = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (_) { v = false; }
+    hardHiddenMemo.set(node, v);
+    return v;
+  };
+  const hardHidden = function(el) {
+    let node = el;
+    for (let depth = 0; node && depth < 64; depth++) {
+      if (hardHiddenSelf(node)) return true;
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+    }
+    return false;
+  };
+  // INERT-01: element khud ya composed ancestor (shadow host /
+  // frameElement samet) inert ho toh woh control agent ke liye
+  // maujood hi nahi hai -- modal ke peeche ka background enabled
+  // control ki tarah list hota tha, aur inert input par fill/press
+  // chup-chaap kahin aur jaata tha. inert boolean attribute hai:
+  // inert="false" bhi inert hai (hasAttribute hi sahi hisaab).
+  // Modal dialog ke bahar ka hissa browser khud inert karta hai
+  // bina attribute ke; woh dialog:modal se pakda jaata hai --
+  // segment-start node (el / shadow host / frameElement) kisi
+  // modal dialog ke andar nahi toh inert. Ancestor chain par
+  // modal check nahi lagta, warna dialog ke andar ka control bhi
+  // body ancestor se inert ho jaata. Must stay identical across
+  // discover, discover meta, revalidate and browse-discover.
+  const modalCache = new Map();
+  const inertOf = function(el) {
+    let node = el;
+    let segmentStart = true;
+    for (let depth = 0; node && depth < 64; depth++) {
+      try {
+        if (node.hasAttribute && node.hasAttribute('inert')) return true;
+        if (segmentStart) {
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.nodeType === 9) {
+            let modals = modalCache.get(rootNode);
+            if (modals === undefined) {
+              modals = Array.from(rootNode.querySelectorAll('dialog:modal'));
+              modalCache.set(rootNode, modals);
+            }
+            if (modals.length &&
+                !modals.some(function(m) { return m.contains(node); })) {
+              return true;
+            }
+          }
+          segmentStart = false;
+        }
+      } catch (_) {}
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        node = rootNode.host; segmentStart = true; continue;
+      }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+      segmentStart = true;
+    }
+    return false;
+  };
+
+  // GEO-HIDDEN-01: geometry se gayab candidate -- transform
+  // scaleX(0)/scaleY(0)/scale(tiny) se rect ek dim <1px, ya
+  // far-above/far-left document (top:-10000, translateY(-10000);
+  // pehle sirf rect.right<-100 horizontal check tha, dono-dim-zero
+  // hi rukta tha). Document coord = rect + scroll, taaki scroll
+  // ke baad upar/left wala asal control bacha rahe; self/ancestor
+  // position:fixed ho toh viewport rect hi hisaab hai (scroll
+  // fixed ko document mein wapas nahi laata). Must stay identical
+  // across discover, discover meta, revalidate, browse-discover
+  // and the JS driver.
+  const geoHidden = function(el) {
+    try {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) return true;
+      if (rect.right >= -100 && rect.bottom >= -100) return false;
+      let node = el;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs && cs.position === 'fixed') {
+          return rect.right < -100 || rect.bottom < -100;
+        }
+        if (node.parentElement) { node = node.parentElement; continue; }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+        const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+        node = v2 ? v2.frameElement : null;
+      }
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const sx = view ? (view.scrollX || 0) : 0;
+      const sy = view ? (view.scrollY || 0) : 0;
+      return rect.right + sx < -100 || rect.bottom + sy < -100;
+    } catch (_) { return false; }
+  };
+
+  // TEXT-HIDDEN-01 + TEXT-HIDDEN-02 + TEXT-HIDDEN-03 +
+  // TEXT-HIDDEN-04: text paint gayab wala
+  // candidate bada box rakh kar bhi kuch paint nahi karta tha --
+  // naam ke saath invisible honeypot list hota tha. Channel:
+  // font-size:0, effective text fill alpha-0 (color /
+  // -webkit-text-fill-color transparent), same/near-colour camouflage
+  // (TEXT-HIDDEN-03: alpha-blended effective text rang ka
+  // WCAG contrast ratio background se < 1.25 aur max channel
+  // delta <= 40; 1.25 isliye ki grey-230/white 1.248 padhna
+  // namumkin hai par grey-225 1.308, black alpha .10 1.254
+  // aur asal halki UI #aaa 2.32 bachi rehti hai; delta guard
+  // hue-different equal-luminance text ko ghost nahi banata; effective background apna ya ancestor
+  // chain ka pehla opaque, bounded walk; gradient/image/
+  // semi-transparent background ancestor par composite
+  // (SEMI-GRADIENT-01), unknown layer fail-open, candidate
+  // visible rahega), aur bada negative text-indent jisse text
+  // box/clip/document se bahar chala jaye (Range rects se asal
+  // paint jagah, input par indent magnitude se), aur
+  // element/ancestor partial opacity (TEXT-HIDDEN-04:
+  // effective alpha = fill alpha * opacity product,
+  // filter:opacity() samet, composed ancestor chain; wahi
+  // ghostColor faisla, rescue paint bhi utna hi fade hota
+  // hai). Par sirf text
+  // gayab hona kaafi nahi: visible background-shape/border/
+  // outline/shadow, underline, text-shadow, ::before/::after
+  // content, placeholder, native widget paint, ya descendant
+  // icon/override text ho toh control asal mein dikhta hai, woh
+  // bacha rahega. Ancestor font/color inherit hokar el ke
+  // computed style mein hi dikhta hai. Must stay identical
+  // across discover, discover meta, revalidate, browse-discover
+  // and the JS driver.
+  const alphaZero = function(s) {
+    if (!s) return false;
+    const v = String(s).trim().toLowerCase();
+    if (v === 'transparent') return true;
+    let m = v.match(/^(?:rgba|hsla)\(([^)]*)\)$/);
+    if (m) {
+      const parts = m[1].split(',');
+      const a = parseFloat(parts[parts.length - 1]);
+      return isFinite(a) && a === 0;
+    }
+    m = v.match(/\/\s*([0-9.]+)%?\s*\)$/);
+    if (m) return parseFloat(m[1]) === 0;
+    return false;
+  };
+  // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+  // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+  // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+  // ghost fail-open leak hota tha (candidate + extract/label/
+  // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+  // bahar clamp. Must stay identical across all copies.
+  const parseColor = function(s) {
+    if (!s) return null;
+    const v = String(s).trim().toLowerCase();
+    if (v === 'transparent') return [0, 0, 0, 0];
+    const clamp255 = function(x) {
+      return Math.round(Math.min(255, Math.max(0, x)));
+    };
+    const gamma = function(c) {
+      return c <= 0.0031308 ? 12.92 * c :
+        1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    };
+    const fromLinear = function(r, g, b, a) {
+      return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+        clamp255(gamma(b) * 255), a];
+    };
+    const xyzToSrgb = function(x, y, z, a) {
+      return fromLinear(
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+    };
+    const num = function(tok, pctScale) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+      return n;
+    };
+    const hue = function(tok) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('turn') !== -1) n = n * 360;
+      else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+      else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+      return n * Math.PI / 180;
+    };
+    const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+    if (!m) return null;
+    const fn = m[1];
+    const slash = m[2].split('/');
+    const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+      .filter(function(x) { return x.length > 0; });
+    let alpha = 1;
+    const alphaTok = slash.length > 1 ? slash[1].trim() :
+      (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+        parts[3] : null);
+    if (alphaTok !== null && alphaTok !== '') {
+      alpha = num(alphaTok, 1);
+      if (alpha === null) return null;
+    }
+    if (fn === 'rgb' || fn === 'rgba') {
+      if (parts.length < 3) return null;
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        const n = num(parts[i], 255);
+        if (n === null) return null;
+        out.push(clamp255(n));
+      }
+      out.push(alpha);
+      return out;
+    }
+    if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+      if (parts.length < 3) return null;
+      const h = hue(parts[0]);
+      const s1 = num(parts[1], 1);
+      const s2 = num(parts[2], 1);
+      if (h === null || s1 === null || s2 === null) return null;
+      let r, g, b;
+      if (fn === 'hwb') {
+        const pure = [0, 1, 2].map(function(i) {
+          const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        });
+        const w = Math.min(1, Math.max(0, s1));
+        const bl = Math.min(1, Math.max(0, s2));
+        if (w + bl >= 1) {
+          const grey = w / (w + bl);
+          r = g = b = grey;
+        } else {
+          r = pure[0] * (1 - w - bl) + w;
+          g = pure[1] * (1 - w - bl) + w;
+          b = pure[2] * (1 - w - bl) + w;
+        }
+      } else {
+        const sat = Math.min(1, Math.max(0, s1));
+        const li = Math.min(1, Math.max(0, s2));
+        const a2 = sat * Math.min(li, 1 - li);
+        const f = function(n) {
+          const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        };
+        r = f(0); g = f(8); b = f(4);
+      }
+      return [clamp255(r * 255), clamp255(g * 255),
+        clamp255(b * 255), alpha];
+    }
+    if (fn === 'oklch' || fn === 'oklab') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 1);
+      let oa, ob;
+      if (fn === 'oklch') {
+        const C = num(parts[1], 0.4);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        oa = C * Math.cos(H); ob = C * Math.sin(H);
+      } else {
+        oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+      }
+      if (L === null || oa === null || ob === null) return null;
+      const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+      const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+      const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+      return fromLinear(
+        4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+        -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+        -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+        alpha);
+    }
+    if (fn === 'lab' || fn === 'lch') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 100);
+      let la, lb;
+      if (fn === 'lch') {
+        const C = num(parts[1], 150);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        la = C * Math.cos(H); lb = C * Math.sin(H);
+      } else {
+        la = num(parts[1], 125); lb = num(parts[2], 125);
+      }
+      if (L === null || la === null || lb === null) return null;
+      const fy = (L + 16) / 116;
+      const fx = fy + la / 500;
+      const fz = fy - lb / 200;
+      const finv = function(t) {
+        return t > 6 / 29 ? t * t * t :
+          3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+      };
+      const x50 = 0.96422 * finv(fx);
+      const y50 = finv(fy);
+      const z50 = 0.82521 * finv(fz);
+      return xyzToSrgb(
+        0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+        -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+        0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+        alpha);
+    }
+    if (fn === 'color') {
+      if (parts.length < 4) return null;
+      const space = parts[0];
+      const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+      if (c[0] === null || c[1] === null || c[2] === null) return null;
+      if (space === 'srgb') {
+        return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+          clamp255(c[2] * 255), alpha];
+      }
+      if (space === 'srgb-linear') {
+        return fromLinear(c[0], c[1], c[2], alpha);
+      }
+      const degamma = function(x) {
+        return x <= 0.04045 ? x / 12.92 :
+          Math.pow((x + 0.055) / 1.055, 2.4);
+      };
+      if (space === 'display-p3') {
+        const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+        return xyzToSrgb(
+          0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+          0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+          0.0451133819 * g + 1.0439443689 * b, alpha);
+      }
+      if (space === 'rec2020') {
+        const dg = function(x) {
+          const ax = Math.abs(x);
+          const lin = ax < 0.081 ? ax / 4.5 :
+            Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+          return x < 0 ? -lin : lin;
+        };
+        const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+        return xyzToSrgb(
+          0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+          0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+          0.0280726930 * g + 1.0609850577 * b, alpha);
+      }
+      // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+      // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+      // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+      // null par camo ghost fail-open leak hota tha.
+      if (space === 'xyz' || space === 'xyz-d65') {
+        return xyzToSrgb(c[0], c[1], c[2], alpha);
+      }
+      if (space === 'xyz-d50') {
+        return xyzToSrgb(
+          0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+          -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+          0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+          alpha);
+      }
+      if (space === 'a98-rgb') {
+        const dg98 = function(x) {
+          return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+        };
+        const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+        return xyzToSrgb(
+          0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+          0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+          0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+          alpha);
+      }
+      if (space === 'prophoto-rgb') {
+        const dgpp = function(x) {
+          return Math.abs(x) <= 0.03125 ? x / 16 :
+            (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+        };
+        const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+        const x50 = 0.7977667167 * r + 0.1351816932 * g +
+          0.0313473496 * b;
+        const y50 = 0.2880748285 * r + 0.7118352343 * g +
+          0.0000856539 * b;
+        const z50 = 0.8251651007 * b;
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      return null;
+    }
+    return null;
+  };
+  // TEXT-HIDDEN-03 ghost rang: fg ko bg par alpha-blend karke
+  // (effective = fg*alpha + bg*(1-alpha)) WCAG relative
+  // luminance contrast ratio < 1.25 aur blended max channel
+  // delta <= 40 toh paint background se alag padha hi nahi ja
+  // sakta. Threshold conservative hai: WCAG AA 4.5/3 se bahut
+  // neeche, asal low-contrast UI (#aaa/white 2.32, grey-200
+  // 1.67, black alpha .20 1.61) bachi rehti hai; boundary
+  // grey-230/white 1.248 ghost, grey-225 1.308 keep, black
+  // alpha .08 1.196 ghost, alpha .10 1.254 keep. Delta guard
+  // hue-different equal-luminance (red/green148 ratio ~1.0)
+  // ko bachaata hai. Same-rgb semi-transparent ka blended
+  // rang har alpha par bg hi hai, woh bhi yahin pakda jaata hai.
+  const ghostColor = function(fg, bg) {
+    if (!fg || !bg) return false;
+    if (fg.lo || bg.lo) {
+      const corners = function(c, alpha) {
+        if (!c.lo) return [c];
+        const out = [];
+        for (let i = 0; i < 8; i++) out.push([
+          (i & 1) ? c.hi[0] : c.lo[0],
+          (i & 2) ? c.hi[1] : c.lo[1],
+          (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+        return out;
+      };
+      const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+      const bgs = corners(bg, bg[3]);
+      for (let i = 0; i < fgs.length; i++) {
+        for (let j = 0; j < bgs.length; j++) {
+          if (!ghostColor(fgs[i], bgs[j])) return false;
+        }
+      }
+      return true;
+    }
+    const a = Math.min(1, Math.max(0, fg[3]));
+    const eff = [0, 1, 2].map(function(i) {
+      return fg[i] * a + bg[i] * (1 - a);
+    });
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(eff[i] - bg[i]) > 40) return false;
+    }
+    const lum = function(c) {
+      const f = function(v) {
+        v = v / 255;
+        return v <= 0.03928 ? v / 12.92 :
+          Math.pow((v + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+        0.0722 * f(c[2]);
+    };
+    const le = lum(eff);
+    const lb = lum(bg);
+    const hi = Math.max(le, lb);
+    const lo = Math.min(le, lb);
+    return (hi + 0.05) / (lo + 0.05) < 1.25;
+  };
+  const parentOf = function(node) {
+    let next = node.parentElement || null;
+    if (!next && node.getRootNode) {
+      try {
+        const root = node.getRootNode();
+        next = root && root.host ? root.host : null;
+      } catch (_) {}
+    }
+    if (!next) {
+      try {
+        const v = node.ownerDocument &&
+          node.ownerDocument.defaultView;
+        next = v ? v.frameElement : null;
+      } catch (_) {}
+    }
+    return next;
+  };
+  // TEXT-HIDDEN-04 effective opacity: element + composed
+  // ancestor chain (shadow host / frameElement samet, bounded
+  // 64) ke opacity aur filter:opacity() ka product. Descendant
+  // ancestor opacity cancel nahi kar sakta -- product hi asal
+  // paint alpha hai (opacity .05 ratio 1.117 ghost, .08 1.196
+  // ghost, product .3*.3=.09 1.225 ghost, .10 1.254 keep,
+  // .20 1.606 keep, .50 3.977 keep, black-on-white).
+  // Unknown/unparseable = fail-open (product 1, candidate
+  // visible), TEXT-HIDDEN-01 wala sabak: unknown !=
+  // transparent. Depth bound par partial product upper bound
+  // hai: ghost faisla tab bhi sahi, keep fail-open.
+  const scaledColor = function(c, scale) {
+  if (!c) return null;
+  const out = [c[0], c[1], c[2], c[3] * scale];
+  if (c.lo) {
+    out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * scale];
+    out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * scale];
+  }
+  return out;
+};
+  const filterOpacity = function(cs) {
+    try {
+      const f = String((cs && cs.filter) || 'none')
+        .trim().toLowerCase();
+      if (!f || f === 'none') return 1;
+      if (f.indexOf('url(') !== -1) return null;
+      let prod = 1;
+      const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+      let m;
+      while ((m = re.exec(f)) !== null) {
+        let v = parseFloat(m[1]);
+        if (!isFinite(v)) return null;
+        if (m[2] === '%') v = v / 100;
+        prod *= Math.min(1, Math.max(0, v));
+      }
+      return prod;
+    } catch (_) { return null; }
+  };
+  const opacityProduct = function(el, csOpt) {
+    let prod = 1;
+    let node = el;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      try {
+        const view = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        const cs = (node === el && csOpt) ? csOpt :
+          view.getComputedStyle(node);
+        const o = parseFloat(cs.opacity);
+        if (!isFinite(o)) return 1;
+        prod *= Math.min(1, Math.max(0, o));
+        const fo = filterOpacity(cs);
+        if (fo === null) return 1;
+        prod *= fo;
+        if (prod === 0) return 0;
+      } catch (_) { return 1; }
+      node = parentOf(node);
+    }
+    return prod;
+  };
+  // Unknown paint (image/native widget/unparseable rang) tabhi
+  // rescue hai jab scale par sabse zyada contrast wala paint
+  // (kala ya safed) background se ghost na ho; bg unknown ho
+  // toh fail-open visible.
+  const unknownPaintVisible = function(scale, bg) {
+    if (!bg) return true;
+    return !(ghostColor([0, 0, 0, scale], bg) &&
+      ghostColor([255, 255, 255, scale], bg));
+  };
+  // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+  // rang hai -- har layer gradient ho aur saare stops ek dusre
+  // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+  // background wahi rang hai (backgroundColor par composite
+  // samet, upar wali opaque layer neeche wali ko dhak deti
+  // hai). Transparent gradient ignore (false); asal multi-
+  // colour gradient, url()/image-set, chhota background-size
+  // ya unparseable stop unknown (null) -- fail-open.
+  const solidGradientBg = function(cs, el) {
+      // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+      // range hai. Multi-colour gradient / solid data-SVG /
+      // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+      // ghost tabhi jab text range ke har kone par camo ho
+      // (ghostColor range-aware hai). Partial patch (chhota
+      // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+      // patch ke bahar wala ancestor rang bhi range mein rahe --
+      // readable surround par text bacha rahega. Unknown image/
+      // unparseable stop ab bhi null fail-open.
+      try {
+        const img = String((cs && cs.backgroundImage) || 'none').trim();
+        if (!img || img === 'none') return false;
+        const splitTop = function(s) {
+          const out = [];
+          let depth = 0, start = 0, quote = '';
+          for (let p = 0; p < s.length; p++) {
+            const ch = s[p];
+            if (quote) {
+              if (ch === quote && s[p - 1] !== '\\') quote = '';
+            } else if (ch === '"' || ch === "'") quote = ch;
+            else if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            else if (ch === ',' && depth === 0) {
+              out.push(s.slice(start, p));
+              start = p + 1;
+            }
+          }
+          out.push(s.slice(start));
+          return out;
+        };
+        const mkRange = function(lo, hi) {
+          const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          r.lo = lo.slice();
+          r.hi = hi.slice();
+          return r;
+        };
+        const solidRange = function(c) { return mkRange(c, c); };
+        const unionRange = function(a, b) {
+          if (!a) return b;
+          if (!b) return a;
+          const lo = [], hi = [];
+          for (let i = 0; i < 4; i++) {
+            lo.push(Math.min(a.lo[i], b.lo[i]));
+            hi.push(Math.max(a.hi[i], b.hi[i]));
+          }
+          return mkRange(lo, hi);
+        };
+        const overRange = function(top, under) {
+          if (!under) return top;
+          if (top.lo[3] >= 1) return top;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [top.lo[ch], top.hi[ch]];
+            const ta = [top.lo[3], top.hi[3]];
+            const uv = [under.lo[ch], under.hi[ch]];
+            const ua = [under.lo[3], under.hi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+          hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+          return mkRange(lo, hi);
+        };
+        const named = {white:[255,255,255,1],black:[0,0,0,1],
+          red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+          yellow:[255,255,0,1],gray:[128,128,128,1],
+          grey:[128,128,128,1],silver:[192,192,192,1],
+          maroon:[128,0,0,1],purple:[128,0,128,1],
+          fuchsia:[255,0,255,1],lime:[0,255,0,1],
+          olive:[128,128,0,1],navy:[0,0,128,1],
+          teal:[0,128,128,1],aqua:[0,255,255,1],
+          orange:[255,165,0,1],transparent:[0,0,0,0]};
+        const anyColor = function(tok) {
+          const t = String(tok).trim().toLowerCase();
+          if (named[t]) return named[t].slice();
+          if (t[0] === '#') {
+            let h = t.slice(1);
+            if (h.length === 3 || h.length === 4) {
+              h = h.split('').map(function(x) { return x + x; }).join('');
+            }
+            if (h.length !== 6 && h.length !== 8) return null;
+            return [parseInt(h.slice(0, 2), 16),
+              parseInt(h.slice(2, 4), 16),
+              parseInt(h.slice(4, 6), 16),
+              h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+          }
+          return parseColor(t);
+        };
+        const svgRange = function(url) {
+          // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+          // paints (multi rect/circle/path..., gradient-fill stops,
+          // default kala fill, stroke) ka union rang-range; rect
+          // coverage (halves/viewBox-full samet) se alpha-lo, warna
+          // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+          // range mein rahe. Script/image/use/pattern/filter/mask/
+          // style/class/g-inheritance/currentColor/var unknown
+          // (null) -- fail-open, readable mix bacha rahega.
+          try {
+            const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+            if (!m) return null;
+            let svg = m[1];
+            if (/^[\s\S]{0,56};base64,/i.test(url)) {
+              svg = atob(svg.replace(/\s/g, ''));
+            } else {
+              svg = decodeURIComponent(svg);
+            }
+            if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+            const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+            if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+            if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+            const attr = function(tag, name) {
+              const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+              return am ? am[1].trim() : null;
+            };
+            const styleVal = function(tag, name) {
+              const style = attr(tag, 'style') || '';
+              const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+              return sm ? sm[1].trim() : null;
+            };
+            const pick = function(tag, name) {
+              const v = styleVal(tag, name);
+              return v !== null ? v : attr(tag, name);
+            };
+            const opOf = function(tag, name) {
+              const v = pick(tag, name);
+              if (v === null) return 1;
+              const n = parseFloat(v);
+              if (!isFinite(n)) return -1;
+              return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+            };
+            const paint = function(value, mul) {
+              // Rangon ki list, [] = paint nahi, null = unknown.
+              if (value === null) value = 'black';
+              const v = String(value).trim();
+              if (/^none$/i.test(v)) return [];
+              if (/var\(|currentColor/i.test(v)) return null;
+              const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+              if (um) {
+                const gre = new RegExp(
+                  '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                  um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                const gm = svg.match(gre);
+                if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                if (!stops.length) return null;
+                const out = [];
+                for (let i = 0; i < stops.length; i++) {
+                  if (/\bclass\s*=/i.test(stops[i])) return null;
+                  const so = opOf(stops[i], 'stop-opacity');
+                  if (so < 0) return null;
+                  const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                  if (!sc || sc.length !== 1) return null;
+                  out.push(sc[0]);
+                }
+                return out;
+              }
+              if (/^url\(/i.test(v)) return null;
+              const c = anyColor(v);
+              if (!c) return null;
+              c[3] *= mul;
+              return [c];
+            };
+            const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+              .map(parseFloat);
+            const hasVb = vb.length === 4 && vb.every(isFinite) &&
+              vb[2] > 0 && vb[3] > 0;
+            const shapes = svg.match(
+              /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+            if (!shapes.length) return false;
+            if (shapes.length > 256) return null;
+            let acc = null;
+            const covRects = [];
+            for (let i = 0; i < shapes.length; i++) {
+              const tag = shapes[i];
+              const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+              if (/\bclass\s*=/i.test(tag)) return null;
+              const style = attr(tag, 'style') || '';
+              if (/var\(/i.test(style)) return null;
+              if (/display\s*:\s*none/i.test(style) ||
+                  /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                  /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                continue;
+              }
+              const op = opOf(tag, 'opacity');
+              const fo = opOf(tag, 'fill-opacity');
+              const so = opOf(tag, 'stroke-opacity');
+              if (op < 0 || fo < 0 || so < 0) return null;
+              const fills = paint(pick(tag, 'fill'), op * fo);
+              if (fills === null) return null;
+              let colors = fills.slice();
+              const stroke = pick(tag, 'stroke');
+              if (stroke !== null) {
+                const sc = paint(stroke, op * so);
+                if (sc === null) return null;
+                colors = colors.concat(sc);
+              }
+              for (let j = 0; j < colors.length; j++) {
+                acc = unionRange(acc, solidRange(colors[j]));
+              }
+              // Rect coverage: geometry % ya viewBox units mein ho,
+              // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+              if (kind === 'rect' && fills.length &&
+                  !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                  !(parseFloat(attr(tag, 'rx')) > 0) &&
+                  !(parseFloat(attr(tag, 'ry')) > 0)) {
+                const axis = function(v, origin, span) {
+                  if (v === null) return null;
+                  const t = String(v).trim();
+                  const n = parseFloat(t);
+                  if (!isFinite(n)) return null;
+                  if (n === 0) return 0;
+                  if (/%$/.test(t)) return n;
+                  if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                    return (n - origin) / span * 100;
+                  }
+                  return null;
+                };
+                const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                const w = axis(attr(tag, 'width'), 0, vb[2]);
+                const h = axis(attr(tag, 'height'), 0, vb[3]);
+                // width/height % wahi hai; units mein span se % banta
+                // hai lekin origin ghataana galat hoga -- axis() width
+                // par origin 0 deta hai, isliye w/h seedha % hai.
+                if (x !== null && y !== null && w !== null && h !== null &&
+                    w > 0 && h > 0) {
+                  let minA = 1;
+                  for (let j = 0; j < fills.length; j++) {
+                    if (fills[j][3] < minA) minA = fills[j][3];
+                  }
+                  covRects.push([x, y, x + w, y + h, minA]);
+                }
+              }
+            }
+            if (!acc) return false;
+            let coverAlpha = 0;
+            if (covRects.length) {
+              const xs = [0, 100], ys = [0, 100];
+              for (let i = 0; i < covRects.length; i++) {
+                xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+              }
+              const uniq = function(a) {
+                return a.sort(function(p, q) { return p - q; })
+                  .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+              };
+              const ux = uniq(xs), uy = uniq(ys);
+              if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                coverAlpha = 1;
+                for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                  for (let yi = 0; yi + 1 < uy.length; yi++) {
+                    const cx = (ux[xi] + ux[xi + 1]) / 2;
+                    const cy = (uy[yi] + uy[yi + 1]) / 2;
+                    let best = 0;
+                    for (let i = 0; i < covRects.length; i++) {
+                      const r = covRects[i];
+                      if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                          cy <= r[3] && r[4] > best) best = r[4];
+                    }
+                    if (best < coverAlpha) coverAlpha = best;
+                    if (coverAlpha === 0) break;
+                  }
+                }
+              }
+            }
+            if (coverAlpha > 0 && hasVb) {
+              // viewBox letterbox (preserveAspectRatio meet) par
+              // viewport ke bahar transparent band rehta hai; aspect
+              // match ya background-size cover ho tabhi daava rakho.
+              const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                .trim().toLowerCase();
+              const bgSize = String((cs && cs.backgroundSize) || '');
+              if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                let okAspect = false;
+                try {
+                  if (el && el.getBoundingClientRect) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                      okAspect = Math.abs(
+                        (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                    }
+                  }
+                } catch (_) {}
+                if (!okAspect) coverAlpha = 0;
+              }
+            }
+            acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+            acc.lo[3] = coverAlpha;
+            if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+            return acc;
+          } catch (_) { return null; }
+        };
+        const layerRange = function(t) {
+          t = t.trim();
+          if (!t || t === 'none') return false;
+          let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+          if (m) {
+            const cands = splitTop(m[1]);
+            let acc = null;
+            for (let i = 0; i < cands.length; i++) {
+              let cand = cands[i].trim()
+                .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                .replace(/\s+type\([^)]*\)\s*$/i, '')
+                .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                .trim();
+              if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+              const r = layerRange(cand);
+              if (r === null) return null;
+              if (r) acc = unionRange(acc, r);
+            }
+            return acc || null;
+          }
+          m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+          if (m) {
+            const parts = splitTop(m[1]);
+            if (parts.length < 2) return null;
+            const a = layerRange(parts[0]);
+            const b = layerRange(parts[1]);
+            if (!a || !b) return null;
+            return unionRange(a, b);
+          }
+          m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+          if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+          m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+          if (!m) return null;
+          if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+          const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+          if (!toks.length) return null;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ti = 0; ti < toks.length; ti++) {
+            const c = anyColor(toks[ti]);
+            if (!c) return null;
+            for (let ch = 0; ch < 4; ch++) {
+              if (c[ch] < lo[ch]) lo[ch] = c[ch];
+              if (c[ch] > hi[ch]) hi[ch] = c[ch];
+            }
+          }
+          const r = mkRange(lo, hi);
+          r.isGradient = true;
+          return r;
+        };
+        const listAt = function(s, i) {
+          const parts = splitTop(String(s || ''));
+          return (parts[i % parts.length] || '').trim().toLowerCase();
+        };
+        const covers = function(li, range) {
+          const size = listAt(cs.backgroundSize || 'auto', li);
+          const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+          const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+          const rt = repeat.split(/\s+/);
+          let repX = false, repY = false;
+          if (repeat === 'repeat' || repeat === 'space' ||
+              repeat === 'round') { repX = repY = true; }
+          else if (repeat === 'repeat-x') repX = true;
+          else if (repeat === 'repeat-y') repY = true;
+          else if (rt.length === 2) {
+            repX = rt[0] !== 'no-repeat';
+            repY = rt[1] !== 'no-repeat';
+          } else if (repeat !== 'no-repeat') return null;
+          if (size === 'cover') return true;
+          if (size === 'contain' && range.isGradient) return true;
+          let areaW = 0, areaH = 0;
+          if (el && el.getBoundingClientRect) {
+            const rect = el.getBoundingClientRect();
+            areaW = rect.width;
+            areaH = rect.height;
+            const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+            if (origin === 'padding-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0);
+            } else if (origin === 'content-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0) +
+                (parseFloat(cs.paddingLeft) || 0) +
+                (parseFloat(cs.paddingRight) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0) +
+                (parseFloat(cs.paddingTop) || 0) +
+                (parseFloat(cs.paddingBottom) || 0);
+            }
+          }
+          const st = size.split(/\s+/);
+          const posT = pos.split(/\s+/);
+          const axis = function(tok, area, rep, posTok) {
+            if (!tok || tok === 'auto') {
+              return !!(range.isGradient || range.svgFill || rep);
+            }
+            if (tok === 'cover') return true;
+            if (tok === 'contain') return !!range.isGradient;
+            let sizePx = null;
+            if (/%$/.test(tok)) {
+              if (!(area > 0)) {
+                return parseFloat(tok) >= 100 && rep === false ?
+                  true : (rep || parseFloat(tok) >= 100);
+              }
+              sizePx = parseFloat(tok) / 100 * area;
+            } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+            else return null;
+            if (!(sizePx > 0)) return false;
+            if (rep) return true;
+            if (!(area > 0)) return false;
+            let off = 0;
+            if (posTok && /%$/.test(posTok)) {
+              off = (area - sizePx) * parseFloat(posTok) / 100;
+            } else if (posTok && /px$/.test(posTok)) {
+              off = parseFloat(posTok);
+            }
+            return off <= 0.5 && off + sizePx >= area - 0.5;
+          };
+          const cx = axis(st[0], areaW, repX, posT[0]);
+          const cy = axis(st.length > 1 ? st[1] : 'auto',
+            areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+          if (cx === null || cy === null) return null;
+          return cx && cy;
+        };
+        const layers = splitTop(img);
+        let acc = null;
+        for (let li = 0; li < layers.length; li++) {
+          const range = layerRange(layers[li]);
+          if (range === false) continue;
+          if (!range) return null;
+          const cov = covers(li, range);
+          if (cov === null) return null;
+          if (!cov) range.lo[3] = 0;
+          acc = acc ? overRange(acc, range) : range;
+          if (acc.lo[3] >= 0.999) {
+            acc.lo[3] = 1;
+            acc.hi[3] = 1;
+            acc[3] = 1;
+            return acc;
+          }
+        }
+        if (!acc || acc.hi[3] === 0) return false;
+        const bgc = parseColor(cs.backgroundColor);
+        if (!bgc) return null;
+        if (bgc[3] === 0) return acc;
+        return overRange(acc, solidRange(bgc));
+      } catch (_) { return null; }
+    }
+  const paintVisible = function(cs, scale, eff, anc, el) {
+    // TEXT-HIDDEN-04: faded paint ka rescue rang-aware hai;
+    // scale 1 par purana hisaab bilkul waisa hi.
+    if (scale !== undefined && scale < 1) {
+      return camoPaintVisible(cs, eff, anc, scale, el);
+    }
+    try {
+      const gradBg = (cs.backgroundImage &&
+          cs.backgroundImage !== 'none') ?
+        solidGradientBg(cs, el) : false;
+      if (gradBg === null) return true;
+      if (gradBg && (gradBg.hi ? gradBg.hi[3] : gradBg[3]) > 0) {
+        const clipBg = String(cs.webkitBackgroundClip ||
+          cs.backgroundClip || '').toLowerCase() === 'text';
+        if (!clipBg || !anc ||
+            !ghostColor(scaledColor(gradBg,
+              scale === undefined ? 1 : scale), anc)) return true;
+      } else if (!alphaZero(cs.backgroundColor)) return true;
+      const sides = ['Top', 'Right', 'Bottom', 'Left'];
+      for (let i = 0; i < 4; i++) {
+        const w = parseFloat(cs['border' + sides[i] + 'Width']);
+        const st = cs['border' + sides[i] + 'Style'];
+        if (w > 0 && st !== 'none' && st !== 'hidden' &&
+            !alphaZero(cs['border' + sides[i] + 'Color'])) return true;
+      }
+      if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none' &&
+          cs.outlineStyle !== 'hidden' && !alphaZero(cs.outlineColor)) {
+        return true;
+      }
+      if (cs.boxShadow && cs.boxShadow !== 'none') return true;
+    } catch (_) {}
+    return false;
+  };
+  // Camouflage mein shape tabhi visible hai jab woh effective /
+  // peeche wale background se alag rang ka ho; anc null (unknown
+  // peeche) par fail-open visible maano.
+  const camoPaintVisible = function(cs, eff, anc, scale, el) {
+    const sc = scale === undefined ? 1 : scale;
+    try {
+      let gradBg = false;
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') {
+        gradBg = solidGradientBg(cs, el);
+        if (gradBg === null) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+        if (gradBg && (gradBg.hi ? gradBg.hi[3] : gradBg[3]) > 0 &&
+            (!anc || !ghostColor(scaledColor(gradBg, sc), anc))) {
+          return true;
+        }
+      }
+      if (!gradBg) {
+        const bg = parseColor(cs.backgroundColor);
+        if (bg && bg[3] > 0 &&
+            (!anc || !ghostColor(scaledColor(bg, sc), anc))) {
+          return true;
+        }
+        if (!bg && cs.backgroundColor &&
+            !alphaZero(cs.backgroundColor)) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      const sides = ['Top', 'Right', 'Bottom', 'Left'];
+      for (let i = 0; i < 4; i++) {
+        const w = parseFloat(cs['border' + sides[i] + 'Width']);
+        const st = cs['border' + sides[i] + 'Style'];
+        if (!(w > 0 && st !== 'none' && st !== 'hidden')) continue;
+        const bc = parseColor(cs['border' + sides[i] + 'Color']);
+        if (bc && bc[3] > 0 &&
+            !(ghostColor(scaledColor(bc, sc), eff) && anc &&
+              ghostColor(scaledColor(bc, sc), anc))) {
+          return true;
+        }
+        if (!bc && !alphaZero(cs['border' + sides[i] + 'Color'])) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none' &&
+          cs.outlineStyle !== 'hidden') {
+        const oc = parseColor(cs.outlineColor);
+        if (oc && oc[3] > 0 &&
+            (!anc || !ghostColor(scaledColor(oc, sc), anc))) {
+          return true;
+        }
+        if (!oc && !alphaZero(cs.outlineColor)) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      if (cs.boxShadow && cs.boxShadow !== 'none') {
+        if (sc >= 1) return true;
+        const sm = String(cs.boxShadow).match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+        const shc = sm ? parseColor(sm[0]) : null;
+        if (shc ? (shc[3] > 0 &&
+              !ghostColor(scaledColor(shc, sc), anc || eff)) :
+            unknownPaintVisible(sc, anc || eff)) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+  // Effective background: apna layer peeche wale ancestor
+  // composite par (SEMI-GRADIENT-01, bounded 64). Unknown
+  // layer (multi-colour/url/unparseable) semi ke neeche ho
+  // toh unknown (null) -- fail-open.
+  const effectiveBg = function(el, cs, view) {
+    // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+    // transparent backgroundColor par, ya semi bgColor)
+    // ancestor chain par composite hota hai -- pehle semi
+    // par null (fail-open) tha aur composite-rang camo text
+    // leak hota tha. Unknown layer (multi-colour/url/
+    // unparseable) semi ke neeche ho toh ab bhi null
+    // fail-open; opaque apna ho toh anc unknown null.
+    // eff = apna layer anc (peeche wala composite) par;
+    // apna transparent ho toh eff = anc. Koi opaque na
+    // mile toh default canvas: light mein safed, dark
+    // mein unknown. Bounded walk 64.
+        const over = function(top, under) {
+          const tlo = top.lo || top, thi = top.hi || top;
+          if (tlo[3] >= 1) return top;
+          if (!under) return null;
+          const ulo = under.lo || under, uhi = under.hi || under;
+          const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+            const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+          hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+          const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          out.lo = lo;
+          out.hi = hi;
+          return out;
+        };
+    const ovParse = parseColor;
+    const ovSolid = solidGradientBg;
+    const ovOpacity = opacityProduct;
+    const ovParent = parentOf;
+    const ovStyle = function(node) {
+      try {
+        const v = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        return v.getComputedStyle(node);
+      } catch (_) { return null; }
+    };
+    // GHOST-OVERLAP-01: effective background sirf ancestor
+    // chain nahi hai -- candidate ke peeche paint hone wala
+    // non-ancestor element (absolute sibling overlay, negative
+    // z-index, pointer-events:none samet) asal background hai.
+    // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+    // 8 text rect): peeche wale painted layer cell-coverage se
+    // composite hote hain (halves/partial samet; partial par
+    // ancestor rang union mein rehta hai isliye readable hissa
+    // bacha rehta hai), paint order elementsFromPoint stack se,
+    // pointer-events:none / viewport-bahar par sibling z-index/
+    // DOM fallback se. Unknown peeche paint (raster/external
+    // image, transform, clip-path, filter) cell mein dikhe toh
+    // null fail-open; order unknown (non-sibling pe-none,
+    // shadow/frame paar) layer ignore = purana fail-open.
+    // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+    // naapa jaata hai -- har text-rect cell mein front
+    // composite alpha lo >= 0.98 ho toh text occluded
+    // (result par occluded flag), partial/semi readable/
+    // unknown-alpha (raster/external) front fail-open keep.
+    const overlapAdjust = function(el, anc) {
+      try {
+        if (!el || el.nodeType !== 1) return anc;
+        const doc = el.ownerDocument;
+        if (!doc) return anc;
+        const view = doc.defaultView || window;
+        const er = el.getBoundingClientRect();
+        if (!(er.width > 0) || !(er.height > 0)) return anc;
+        let targets = [];
+        let targetsTruncated = false;
+        try {
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length && targets.length < 8; i++) {
+            const r = rects[i];
+            if (r.width > 0 && r.height > 0) targets.push(r);
+          }
+        if (rects.length > 8) targetsTruncated = true;
+        } catch (_) {}
+        if (!targets.length) targets = [er];
+        const root = el.getRootNode ? el.getRootNode() : doc;
+        const cache = effectiveBg.__ovCache || (effectiveBg.__ovCache = new WeakMap());
+        let list = cache.get(root);
+        if (list === undefined) {
+          list = null;
+          const all = root.querySelectorAll ?
+            root.querySelectorAll('*') : [];
+          if (all.length <= 6000) {
+            list = [];
+            for (let i = 0; i < all.length; i++) {
+              const o = all[i];
+              try {
+                const r = o.getBoundingClientRect();
+                if (!(r.width > 0) || !(r.height > 0)) continue;
+                const cs = ovStyle(o);
+                if (!cs || cs.display === 'none' ||
+                    cs.visibility === 'hidden' ||
+                    cs.visibility === 'collapse') continue;
+                const hasImg = cs.backgroundImage &&
+                  cs.backgroundImage !== 'none';
+                const bgc = ovParse(cs.backgroundColor);
+                if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                let unknown = false;
+                if (cs.transform && cs.transform !== 'none') {
+                  unknown = true;
+                }
+                if (cs.clipPath && cs.clipPath !== 'none') {
+                  unknown = true;
+                }
+                const filt = String(cs.filter || 'none')
+                  .trim().toLowerCase();
+                if (filt && filt !== 'none' &&
+                    filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                  unknown = true;
+                }
+                let radius = 0;
+                const rads = [cs.borderTopLeftRadius,
+                  cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                  cs.borderBottomLeftRadius];
+                for (let k = 0; k < 4; k++) {
+                  const v = parseFloat(rads[k]);
+                  if (isFinite(v) && v > radius) radius = v;
+                }
+                list.push({ o: o, r: r, cs: cs,
+                  unknown: unknown, radius: radius });
+              } catch (_) {}
+            }
+          }
+          cache.set(root, list);
+        }
+        if (!list || list.length > 2000) return anc;
+        const ancSet = new Set();
+        let p = ovParent(el);
+        for (let d = 0; d < 64 && p; d++) {
+          ancSet.add(p);
+          p = ovParent(p);
+        }
+        const layerOf = function(en) {
+          if (en.unknown) return null;
+          let c = null;
+          try {
+            c = ovParse(en.cs.backgroundColor);
+            if (en.cs.backgroundImage &&
+                en.cs.backgroundImage !== 'none') {
+              const g = ovSolid(en.cs, en.o);
+              if (g === null) return null;
+              if (g) c = g;
+            }
+          } catch (_) { return null; }
+          if (!c) return null;
+          const prod = ovOpacity(en.o, en.cs);
+          if (!(prod > 0)) return false;
+          if (prod >= 1) return c;
+          const out = [c[0], c[1], c[2], c[3] * prod];
+          if (c.lo) {
+            out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+            out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+          }
+          return out;
+        };
+        const layerKey = function(cs) {
+          const zn = (!cs || cs.zIndex === 'auto' ||
+            cs.zIndex === undefined || cs.zIndex === null) ?
+            null : parseInt(cs.zIndex, 10);
+          const pos = cs ? cs.position : 'static';
+          if (pos !== 'static' && zn !== null && isFinite(zn) &&
+              zn < 0) return [-1, zn];
+          if (pos === 'static') return [0, 0];
+          if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+          return [1, 0];
+        };
+        const elKey = layerKey(ovStyle(el));
+        const stackIdx = function(t) {
+          const cx = (t.left + t.right) / 2;
+          const cy = (t.top + t.bottom) / 2;
+          if (!(cx >= 0 && cy >= 0 &&
+              cx <= (view.innerWidth || 0) &&
+              cy <= (view.innerHeight || 0))) return null;
+          try {
+            return (root.elementsFromPoint ? root : doc)
+              .elementsFromPoint(cx, cy);
+          } catch (_) { return null; }
+        };
+        const orderOf = function(en, stack) {
+          if (stack) {
+            let ei = -1;
+            let oi = -1;
+            for (let i = 0; i < stack.length; i++) {
+              if (oi < 0 && stack[i] === en.o) oi = i;
+              if (ei < 0 && (stack[i] === el ||
+                  (el.contains && el.contains(stack[i])))) ei = i;
+            }
+            if (ei >= 0 && oi >= 0) {
+              return oi > ei ? 'behind' : 'front';
+            }
+          }
+          if (!en.o.parentNode ||
+              en.o.parentNode !== el.parentNode) return 'unknown';
+          const ok = layerKey(en.cs);
+          if (ok[0] !== elKey[0]) {
+            return ok[0] < elKey[0] ? 'behind' : 'front';
+          }
+          if (ok[0] === 0) return 'behind';
+          if (ok[1] !== elKey[1]) {
+            return ok[1] < elKey[1] ? 'behind' : 'front';
+          }
+          return (en.o.compareDocumentPosition(el) & 4) ?
+            'behind' : 'front';
+        };
+        let union = null;
+        let anyBehind = false;
+        let occludedAll = !targetsTruncated;
+        let behindUnknown = false;
+        const unionInto = function(c) {
+          const lo = c.lo || c;
+          const hi = c.hi || c;
+          if (!union) {
+            union = [c[0], c[1], c[2], c[3]];
+            union.lo = [lo[0], lo[1], lo[2], lo[3]];
+            union.hi = [hi[0], hi[1], hi[2], hi[3]];
+            return;
+          }
+          for (let ch = 0; ch < 4; ch++) {
+            if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+            if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+            union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+          }
+        };
+        for (let ti = 0; ti < targets.length; ti++) {
+          const t = targets[ti];
+          const stack = stackIdx(t);
+          const layers = [];
+          const frontLayers = [];
+          for (let i = 0; i < list.length; i++) {
+            const en = list[i];
+            if (en.o === el || ancSet.has(en.o)) continue;
+            if (el.contains && el.contains(en.o)) continue;
+            const rr = {
+              left: en.r.left + en.radius,
+              right: en.r.right - en.radius,
+              top: en.r.top + en.radius,
+              bottom: en.r.bottom - en.radius
+            };
+            if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+            if (rr.right <= t.left || rr.left >= t.right ||
+                rr.bottom <= t.top || rr.top >= t.bottom) continue;
+            const ord = orderOf(en, stack);
+            if (ord !== 'behind' && ord !== 'front') continue;
+            const c = layerOf(en);
+            if (c === false) continue;
+            if (ord === 'front' && c === null) continue;
+            let si = -1;
+            if (stack) {
+              for (let s = 0; s < stack.length; s++) {
+                if (stack[s] === en.o) { si = s; break; }
+              }
+            }
+            if (ord === 'front') {
+              frontLayers.push({ en: en, rr: rr, c: c, si: si });
+            } else {
+              layers.push({ en: en, rr: rr, c: c, si: si });
+            }
+            if (layers.length + frontLayers.length > 16) return anc;
+          }
+          if (!layers.length && !frontLayers.length) {
+            occludedAll = false;
+            if (anc) unionInto(anc);
+            continue;
+          }
+          if (layers.length) anyBehind = true;
+          layers.sort(function(a, b) {
+            if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+            const ka = layerKey(a.en.cs);
+            const kb = layerKey(b.en.cs);
+            if (ka[0] !== kb[0]) return kb[0] - ka[0];
+            if (ka[1] !== kb[1]) return kb[1] - ka[1];
+            return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+              1 : -1;
+          });
+          const xs = [t.left, t.right];
+          const ys = [t.top, t.bottom];
+          const allLayers = layers.concat(frontLayers);
+          for (let i = 0; i < allLayers.length; i++) {
+            const rr = allLayers[i].rr;
+            xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+            xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+          }
+          const uniq = function(a) {
+            a.sort(function(x, y) { return x - y; });
+            return a.filter(function(v, i) {
+              return i === 0 || v - a[i - 1] > 0.01;
+            });
+          };
+          const ux = uniq(xs);
+          const uy = uniq(ys);
+          if (ux.length > 18 || uy.length > 18) return anc;
+          for (let xi = 0; xi + 1 < ux.length; xi++) {
+            for (let yi = 0; yi + 1 < uy.length; yi++) {
+              const cx = (ux[xi] + ux[xi + 1]) / 2;
+              const cy = (uy[yi] + uy[yi + 1]) / 2;
+              let acc = anc;
+              for (let i = layers.length - 1; i >= 0; i--) {
+                const rr = layers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const c = layers[i].c;
+                if (c === null) {
+                  acc = null;
+                } else if (!acc) {
+                  if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                } else {
+                  acc = over(c, acc);
+                }
+              }
+              if (!acc) behindUnknown = true;
+              else unionInto(acc);
+              let remain = 1;
+              for (let i = 0; i < frontLayers.length; i++) {
+                const rr = frontLayers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const fc = frontLayers[i].c;
+                remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+              }
+              if (1 - remain < 0.98) occludedAll = false;
+            }
+          }
+        }
+        if (occludedAll) {
+          const base = (anyBehind && union) ? union :
+            (anc || [0, 0, 0, 1]);
+          const out = [base[0], base[1], base[2], base[3]];
+          if (base.lo) {
+            out.lo = base.lo.slice();
+            out.hi = base.hi.slice();
+          }
+          out.occluded = true;
+          return out;
+        }
+        if (behindUnknown) return null;
+        return anyBehind ? union : anc;
+      } catch (_) { return anc; }
+    };
+    const layers = [];
+    let node = el;
+    let ncs = cs;
+    let behind = null;
+    let exhausted = false;
+    let stoppedUnknown = false;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      let c = null;
+      let unknown = false;
+      try {
+        c = parseColor(ncs.backgroundColor);
+        if (ncs.backgroundImage &&
+            ncs.backgroundImage !== 'none') {
+          const gradBg = solidGradientBg(ncs, node);
+          if (gradBg === null) unknown = true;
+          else if (gradBg) c = gradBg;
+        }
+      } catch (_) { unknown = true; }
+      if (unknown || !c) { stoppedUnknown = true; break; }
+      layers.push(c);
+      if (layers.length > 1 && (c.lo ? c.lo[3] : c[3]) >= 1) {
+        exhausted = true;
+        break;
+      }
+      node = parentOf(node);
+      if (node) {
+        try { ncs = view.getComputedStyle(node); } catch (_) {
+          stoppedUnknown = true;
+          break;
+        }
+      }
+    }
+    if (!layers.length) return null;
+    if (!exhausted && !stoppedUnknown && !node) {
+      let scheme = '';
+      try {
+        scheme = String(view.getComputedStyle(
+          view.document.documentElement).colorScheme || '');
+      } catch (_) {}
+      const darkOnly = scheme.indexOf('dark') !== -1 &&
+        scheme.indexOf('light') === -1;
+      behind = darkOnly ? null : [255, 255, 255, 1];
+    }
+    let anc = behind;
+    for (let i = layers.length - 1; i >= 1; i--) {
+      anc = over(layers[i], anc);
+    }
+    anc = overlapAdjust(el, anc);
+    if (anc && anc.occluded) {
+      return { eff: anc, anc: anc, occluded: true };
+    }
+    if ((layers[0].hi ? layers[0].hi[3] : layers[0][3]) === 0) {
+      return anc ? { eff: anc, anc: anc } : null;
+    }
+    const eff = over(layers[0], anc);
+    return eff ? { eff: eff, anc: anc } : null;
+  };
+  const indentGhost = function(el, cs, view) {
+    try {
+      if (el.tagName === 'TEXTAREA') return false;
+      const indent = parseFloat(cs.textIndent);
+      if (!isFinite(indent) || indent >= 0) return false;
+      const rect = el.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return false;
+      if (el.tagName === 'INPUT') {
+        const txt = String(el.value || '') +
+          String(el.getAttribute && el.getAttribute('placeholder') || '');
+        const est = txt.length * (parseFloat(cs.fontSize) || 0);
+        return indent <= -(rect.width + est);
+      }
+      const doc = el.ownerDocument;
+      const de = doc && doc.documentElement;
+      const sx = view.scrollX || 0;
+      const sy = view.scrollY || 0;
+      const docW = Math.max((de && de.scrollWidth) || 0,
+        view.innerWidth || 0);
+      const docH = Math.max((de && de.scrollHeight) || 0,
+        view.innerHeight || 0);
+      let clip = {
+        left: -sx, top: -sy,
+        right: docW > 0 ? docW - sx : Infinity,
+        bottom: docH > 0 ? docH - sy : Infinity
+      };
+      let node = el;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        let ncs = node === el ? cs : null;
+        try { ncs = ncs || view.getComputedStyle(node); } catch (_) {
+          break;
+        }
+        const clipX = ncs.overflowX === 'hidden' ||
+          ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+          ncs.overflowX === 'scroll';
+        const clipY = ncs.overflowY === 'hidden' ||
+          ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+          ncs.overflowY === 'scroll';
+        if (clipX || clipY) {
+          const nr = node.getBoundingClientRect();
+          if (clipX) {
+            clip.left = Math.max(clip.left, nr.left);
+            clip.right = Math.min(clip.right, nr.right);
+          }
+          if (clipY) {
+            clip.top = Math.max(clip.top, nr.top);
+            clip.bottom = Math.min(clip.bottom, nr.bottom);
+          }
+        }
+        node = parentOf(node);
+      }
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      const rects = range.getClientRects();
+      let any = false;
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (r.width === 0 && r.height === 0) continue;
+        any = true;
+        if (r.right > clip.left && r.left < clip.right &&
+            r.bottom > clip.top && r.top < clip.bottom) return false;
+      }
+      return any;
+    } catch (_) { return false; }
+  };
+  const textGhost = function(el, csOpt) {
+    try {
+      const tag = el.tagName;
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const cs = csOpt || view.getComputedStyle(el);
+      const opProd = opacityProduct(el, cs);
+      const faded = opProd < 1;
+      const font0 = parseFloat(cs.fontSize) === 0;
+      const fillStr = cs.webkitTextFillColor || cs.color;
+      const fill0 = alphaZero(fillStr);
+      const fill = parseColor(fillStr);
+      const bgInfo = effectiveBg(el, cs, view);
+      if (bgInfo && bgInfo.occluded) return true;
+      const camo = !!(!font0 && !fill0 && fill && fill[3] > 0 &&
+        bgInfo && ghostColor(scaledColor(fill, opProd), bgInfo.eff));
+      const indent = indentGhost(el, cs, view);
+      // Native paint (canvas/img/select/checkbox...) ka rang
+      // unknown hai: faded tabhi ghost jab sabse zyada
+      // contrast wala paint bhi eff aur anc dono par ghost ho.
+      const nativeFade = !!(faded && bgInfo &&
+        !unknownPaintVisible(opProd, bgInfo.eff) &&
+        !unknownPaintVisible(opProd, bgInfo.anc || bgInfo.eff));
+      if (!font0 && !fill0 && !camo && !indent && !nativeFade) {
+        return false;
+      }
+      const nativeTag = ['CANVAS', 'IMG', 'VIDEO', 'IFRAME',
+        'EMBED', 'OBJECT', 'svg', 'SELECT'].indexOf(tag) !== -1;
+      let nativeInput = false;
+      if (tag === 'INPUT') {
+        const t = String(el.getAttribute('type') || 'text').toLowerCase();
+        nativeInput = ['checkbox', 'radio', 'range', 'color',
+          'file', 'date', 'time', 'month', 'week',
+          'datetime-local'].indexOf(t) !== -1;
+      }
+      if ((nativeTag || nativeInput) && !nativeFade) return false;
+      const eff = bgInfo ? bgInfo.eff : null;
+      const anc = bgInfo ? bgInfo.anc : null;
+      const docVisible = function(r) {
+        try {
+          const de = el.ownerDocument &&
+            el.ownerDocument.documentElement;
+          const docW = Math.max((de && de.scrollWidth) || 0,
+            view.innerWidth || 0);
+          const docH = Math.max((de && de.scrollHeight) || 0,
+            view.innerHeight || 0);
+          if (!(docW > 0) || !(docH > 0)) return true;
+          return r.right > -(view.scrollX || 0) &&
+            r.bottom > -(view.scrollY || 0) &&
+            r.left < docW - (view.scrollX || 0) &&
+            r.top < docH - (view.scrollY || 0);
+        } catch (_) { return true; }
+      };
+      const visiblePaint = function(mode) {
+        if (mode === 'camo' ?
+            camoPaintVisible(cs, eff, anc, opProd, el) :
+            paintVisible(cs, opProd, eff, anc, el)) return true;
+        if (mode === 'base' && !font0 && !faded) {
+          if (cs.textShadow && cs.textShadow !== 'none') return true;
+          if (cs.textDecorationLine && cs.textDecorationLine !== 'none' &&
+              !alphaZero(cs.textDecorationColor)) return true;
+        }
+        if (mode === 'camo' || (faded && mode === 'base')) {
+          if (cs.textShadow && cs.textShadow !== 'none') {
+            const sm = String(cs.textShadow)
+              .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+            const sc = sm ? parseColor(sm[0]) : null;
+            if (sc ? (sc[3] > 0 &&
+                  !ghostColor(scaledColor(sc, opProd), eff)) :
+                unknownPaintVisible(opProd, eff)) return true;
+          }
+          if (cs.textDecorationLine && cs.textDecorationLine !== 'none') {
+            const dc = parseColor(cs.textDecorationColor);
+            if (dc ? (dc[3] > 0 &&
+                  !ghostColor(scaledColor(dc, opProd), eff)) :
+                (!alphaZero(cs.textDecorationColor) &&
+                  unknownPaintVisible(opProd, eff))) return true;
+          }
+        }
+        if (mode === 'indent' && cs.textShadow &&
+            cs.textShadow !== 'none') {
+          const sm = String(cs.textShadow).match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+          const shc = sm ? parseColor(sm[0]) : null;
+          const shadowVisible = shc ? (shc[3] > 0 &&
+              !ghostColor(scaledColor(shc, opProd), eff)) :
+            unknownPaintVisible(opProd, eff);
+          const nums = String(cs.textShadow).match(/-?[0-9.]+px/g) || [];
+          for (let i = 0; i < nums.length; i++) {
+            if (Math.abs(parseFloat(nums[i])) > 200 &&
+                shadowVisible) return true;
+          }
+        }
+        const pseudos = ['::before', '::after'];
+        for (let i = 0; i < pseudos.length; i++) {
+          try {
+            const ps = view.getComputedStyle(el, pseudos[i]);
+            if (!ps) continue;
+            if (mode === 'indent' && ps.position !== 'absolute' &&
+                ps.position !== 'fixed') continue;
+            const psOpacity = parseFloat(ps.opacity);
+            const psFilter = filterOpacity(ps);
+            const psProd = opProd *
+              (isFinite(psOpacity) ?
+                Math.min(1, Math.max(0, psOpacity)) : 1) *
+              (psFilter === null ? 1 : psFilter);
+            if (mode === 'camo' ?
+                camoPaintVisible(ps, eff, eff, psProd, el) :
+                paintVisible(ps, psProd, eff, eff, el)) return true;
+            if (ps.content && ps.content !== 'none' &&
+                ps.content !== 'normal' && ps.content !== '""' &&
+                ps.content !== "''" && parseFloat(ps.fontSize) > 0) {
+              const pf = parseColor(ps.webkitTextFillColor || ps.color);
+              if (pf ? (pf[3] > 0 &&
+                    (!eff ||
+                      !ghostColor(scaledColor(pf, psProd), eff))) :
+                  (!alphaZero(ps.webkitTextFillColor || ps.color) &&
+                    unknownPaintVisible(psProd, eff))) {
+                return true;
+              }
+            }
+          } catch (_) {}
+        }
+        if (mode !== 'indent' &&
+            (tag === 'INPUT' || tag === 'TEXTAREA') &&
+            el.getAttribute && el.getAttribute('placeholder')) {
+          try {
+            const ph = view.getComputedStyle(el, '::placeholder');
+            if (ph && parseFloat(ph.fontSize) > 0 &&
+                parseFloat(ph.opacity || '1') > 0) {
+              const phOpacity = parseFloat(ph.opacity || '1');
+              const phFilter = filterOpacity(ph);
+              const phProd = opProd *
+                Math.min(1, Math.max(0, phOpacity)) *
+                (phFilter === null ? 1 : phFilter);
+              const pf = parseColor(ph.webkitTextFillColor || ph.color);
+              if (pf ? (pf[3] > 0 &&
+                    (!eff ||
+                      !ghostColor(scaledColor(pf, phProd), eff))) :
+                  (!alphaZero(ph.webkitTextFillColor || ph.color) &&
+                    unknownPaintVisible(phProd, eff))) {
+                return true;
+              }
+            }
+          } catch (_) {}
+        }
+        const scopes = [el];
+        if (el.shadowRoot) scopes.push(el.shadowRoot);
+        for (let s = 0; s < scopes.length; s++) {
+          const desc = scopes[s].querySelectorAll ?
+            scopes[s].querySelectorAll('*') : [];
+          const cap = Math.min(desc.length, 200);
+          for (let i = 0; i < cap; i++) {
+            const d = desc[i];
+            try {
+              const dr = d.getBoundingClientRect();
+              if (dr.width === 0 && dr.height === 0) continue;
+              if (!docVisible(dr)) continue;
+              const dcs = view.getComputedStyle(d);
+              if (dcs.display === 'none' || dcs.visibility === 'hidden' ||
+                  parseFloat(dcs.opacity) === 0) continue;
+              const dProd = opacityProduct(d, dcs);
+              if (mode === 'camo' ?
+                  camoPaintVisible(dcs, eff, eff, dProd, d) :
+                  paintVisible(dcs, dProd, eff, eff, d)) return true;
+              const dt = d.tagName;
+              if ((dt === 'svg' || dt === 'IMG' || dt === 'CANVAS' ||
+                   dt === 'VIDEO' || dt === 'INPUT' || dt === 'SELECT' ||
+                   dt === 'TEXTAREA') && dr.width > 0 && dr.height > 0 &&
+                  unknownPaintVisible(dProd, eff)) {
+                return true;
+              }
+              let hasText = false;
+              for (let j = 0; j < d.childNodes.length; j++) {
+                if (d.childNodes[j].nodeType === 3 &&
+                    d.childNodes[j].textContent.trim()) {
+                  hasText = true;
+                  break;
+                }
+              }
+              if (hasText && parseFloat(dcs.fontSize) > 0) {
+                const df = parseColor(
+                  dcs.webkitTextFillColor || dcs.color);
+                if (df ? (df[3] > 0 &&
+                      (!eff ||
+                        !ghostColor(scaledColor(df, dProd), eff))) :
+                    (!alphaZero(dcs.webkitTextFillColor || dcs.color) &&
+                      unknownPaintVisible(dProd, eff))) {
+                  return true;
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        return false;
+      };
+      if (nativeTag || nativeInput) {
+        return nativeFade && !visiblePaint('camo');
+      }
+      if ((font0 || fill0) && !visiblePaint('base')) return true;
+      if (camo && !visiblePaint('camo')) return true;
+      if (indent && !visiblePaint('indent')) return true;
+      if (nativeFade && !visiblePaint('camo')) return true;
+      return false;
+    } catch (_) { return false; }
+  };
+
   let incomplete = false;
   const consider = function(el) {
     if (visible.length >= maxItems + 1) return;
@@ -95,7 +1913,9 @@ const JS_DISCOVER_ELEMENTS: &str = r#"function(opts) {
       if (
         style.display === 'none' ||
         style.visibility === 'hidden' ||
-        (rect.width === 0 && rect.height === 0)
+        style.visibility === 'collapse' ||
+        geoHidden(el) ||
+        hardHidden(el) || inertOf(el) || textGhost(el, style)
       ) {
         return;
       }
@@ -122,7 +1942,8 @@ const JS_DISCOVER_ELEMENTS: &str = r#"function(opts) {
     const style = view.getComputedStyle(el);
     const rect = el.getBoundingClientRect();
     return style.display === 'none' || style.visibility === 'hidden' ||
-      rect.width === 0 || rect.height === 0;
+      geoHidden(el) ||
+      hardHidden(el) || inertOf(el) || textGhost(el, style);
   };
   const walk = function(scope, depth) {
     if (scope.nodeType === 1 && scope.matches(selector)) consider(scope);
@@ -135,7 +1956,17 @@ const JS_DISCOVER_ELEMENTS: &str = r#"function(opts) {
       if (visible.length >= maxItems + 1) return;
       if (++visited > 50000) { incomplete = true; return; }
       const el = all[i];
-      if (el.matches(selector)) consider(el);
+      // OBSERVE-DEEP-01: matches(selector) har element par mehenga
+      // hai (20k-div page par observe p50 10.7ms); sasta superset
+      // pre-filter pehle -- selector ke har hisse ka tag/attr yahan
+      // hai, isliye koi candidate nahi chhootta.
+      const t = el.tagName;
+      if ((t === 'A' || t === 'BUTTON' || t === 'INPUT' ||
+           t === 'SELECT' || t === 'TEXTAREA' || t === 'CANVAS' ||
+           t === 'SUMMARY' || el.hasAttribute('draggable') ||
+           el.hasAttribute('role') || el.hasAttribute('tabindex') ||
+           el.hasAttribute('contenteditable')) &&
+          el.matches(selector)) consider(el);
       if (el.shadowRoot) {
         if (depth < 8) walk(el.shadowRoot, depth + 1);
         else incomplete = true;
@@ -237,15 +2068,3510 @@ const JS_COLLECT_DISCOVER_META: &str = r#"function(maxItems) {
   // Clone par strip, page mutate nahi; saaf element par purana
   // raasta. Must stay identical across discover and revalidate,
   // warna REF_CHANGED false-positive hoga.
-  const visibleText = function(node) {
+  // LABEL-HIDDEN-01: visible label/button/link ke andar nested
+  // hidden descendant (display:none, visibility:hidden, opacity:0,
+  // font-size:0, transparent, far-offscreen, clip-path, zero-size
+  // overflow-hidden, aria-hidden, closed <details> non-summary) ka
+  // text discover name mein verbatim leak hota tha. Clone par
+  // computed style nahi milta, isliye original par walk: hard-hidden
+  // subtree poora skip, soft state (visibility/font/color) computed
+  // style se -- descendant override phir visible. Root ka apna
+  // hard-hidden nahi lagta (sr-only aria-labelledby target bacha
+  // rahe; label element labelVisible se pehle hi gate hai), root ka
+  // soft state lagta hai. Extract ke CANARY-MATRIX-01 rules mirror.
+  // Must stay identical across discover, revalidate, resolve-target.
+  const visibleText = function(node, stripControls) {
     if (!node) return '';
-    const stripSel = 'script, style, noscript, template, input[type="hidden" i]';
-    if (!node.querySelector || !node.querySelector(stripSel)) {
-      return node.textContent || '';
+    const stripSel = stripControls
+      ? 'script, style, noscript, template, input, select, textarea, button'
+      : 'script, style, noscript, template, input[type="hidden" i]';
+    const colorAlphaZero = function(color) {
+      if (!color) return false;
+      const s = String(color).trim().toLowerCase();
+      if (s === 'transparent') return true;
+      let m = s.match(/^(?:rgba|hsla)\((.*)\)$/);
+      if (m) {
+        const parts = m[1].split(',');
+        return parts.length === 4 && parseFloat(parts[3]) === 0;
+      }
+      m = s.match(/\/\s*([0-9.]+)%?\s*\)$/);
+      return Boolean(m) && parseFloat(m[1]) === 0;
+    };
+    const clipFullyInset = function(clipPath, rect) {
+      if (!clipPath || clipPath === 'none') return false;
+      const s = String(clipPath).trim().toLowerCase();
+      if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) return true;
+      const m = s.match(/^inset\(([^)]*)\)/);
+      if (!m || !rect) return false;
+      const raw = m[1].trim().split(/\s+/).slice(0, 4);
+      if (!raw.length || raw[0] === '') return false;
+      const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+        : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+        : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+      const dim = [rect.height, rect.width, rect.height, rect.width];
+      const px = vals.map(function(v, i) {
+        const n = parseFloat(v);
+        if (!isFinite(n)) return 0;
+        return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+      });
+      return px[0] + px[2] >= rect.height - 0.5 ||
+        px[1] + px[3] >= rect.width - 0.5;
+    };
+    // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+    // document (top:-10000, translateY(-10000), fixed wahi)
+    // ya transform scale se rect dim <1px jabki layout size
+    // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+    // bhi; child rect wahi dikhata hai). Document coord =
+    // rect + scroll, scroll ke baad asal text bacha rahe;
+    // self/ancestor fixed ho toh viewport rect hi hisaab.
+    // width:0/height:0 overflow-visible paint (layout 0)
+    // ghost nahi. Must stay identical across discover /
+    // meta / revalidate / browse / extract / assert / JS.
+    const geoTextHidden = function(el, rect) {
+      try {
+        if (!rect) return false;
+        if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+            (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+          let scaled = false;
+          let sn = el;
+          for (let d = 0; sn && d < 64; d++) {
+            const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+            const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+            if (scs && ((scs.transform && scs.transform !== 'none') ||
+                (scs.scale && scs.scale !== 'none') ||
+                (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+            if (sn.parentElement) { sn = sn.parentElement; continue; }
+            const srn = sn.getRootNode ? sn.getRootNode() : null;
+            if (srn && srn.host) { sn = srn.host; continue; }
+            const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+            sn = sv2 ? sv2.frameElement : null;
+          }
+          if (scaled) return true;
+        }
+        if (rect.right >= -100 && rect.bottom >= -100) return false;
+        let node = el;
+        for (let depth = 0; node && depth < 64; depth++) {
+          const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+          const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+          if (cs && cs.position === 'fixed') {
+            return rect.right < -100 || rect.bottom < -100;
+          }
+          if (node.parentElement) { node = node.parentElement; continue; }
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+          const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+          node = v2 ? v2.frameElement : null;
+        }
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+          rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01: text-paint ghost -- same/near-colour camouflage,
+    // semi-transparent fill, partial opacity (self/ancestor/filter),
+    // -webkit-text-fill-color transparent/camo. Candidate wala hisaab
+    // (TEXT-HIDDEN-01..04): alpha-blended fill (opacity product samet)
+    // ka WCAG contrast effective background se < 1.25 aur max channel
+    // delta <= 40 toh text padha hi nahi ja sakta. Unknown background
+    // (gradient/image unknown/dark canvas) fail-open;
+  // semi layer ancestor par composite (SEMI-GRADIENT-01).
+    // background-clip:text, visible text-shadow/text-stroke rescue.
+    // Descendant colour override apne computed style mein dikhta hai;
+    // ancestor opacity cancel nahi ho sakta. Shape/border rescue yahan
+    // nahi: woh candidate ko dikhata hai, text ko nahi. Must stay
+    // identical across discover / meta / revalidate / browse /
+    // extract / assert / JS.
+    const paintCache = new WeakMap();
+    const paintProdCache = new WeakMap();
+    const paintBgCache = new WeakMap();
+    const paintParentOf = function(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      try {
+        const rn = node.getRootNode ? node.getRootNode() : null;
+        if (rn && rn.host) return rn.host;
+      } catch (_) {}
+      try {
+        const v = node.ownerDocument && node.ownerDocument.defaultView;
+        return v ? v.frameElement : null;
+      } catch (_) { return null; }
+    };
+    const paintStyleOf = function(node) {
+      try {
+        const view = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        return view && view.getComputedStyle ?
+          view.getComputedStyle(node) : null;
+      } catch (_) { return null; }
+    };
+    // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+    // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+    // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+    // ghost fail-open leak hota tha (candidate + extract/label/
+    // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+    // bahar clamp. Must stay identical across all copies.
+    const paintParseColor = function(s) {
+      if (!s) return null;
+      const v = String(s).trim().toLowerCase();
+      if (v === 'transparent') return [0, 0, 0, 0];
+      const clamp255 = function(x) {
+        return Math.round(Math.min(255, Math.max(0, x)));
+      };
+      const gamma = function(c) {
+        return c <= 0.0031308 ? 12.92 * c :
+          1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      };
+      const fromLinear = function(r, g, b, a) {
+        return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+          clamp255(gamma(b) * 255), a];
+      };
+      const xyzToSrgb = function(x, y, z, a) {
+        return fromLinear(
+          3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+          -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+          0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+      };
+      const num = function(tok, pctScale) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+        return n;
+      };
+      const hue = function(tok) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('turn') !== -1) n = n * 360;
+        else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+        else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+        return n * Math.PI / 180;
+      };
+      const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+      if (!m) return null;
+      const fn = m[1];
+      const slash = m[2].split('/');
+      const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+        .filter(function(x) { return x.length > 0; });
+      let alpha = 1;
+      const alphaTok = slash.length > 1 ? slash[1].trim() :
+        (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+          parts[3] : null);
+      if (alphaTok !== null && alphaTok !== '') {
+        alpha = num(alphaTok, 1);
+        if (alpha === null) return null;
+      }
+      if (fn === 'rgb' || fn === 'rgba') {
+        if (parts.length < 3) return null;
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+          const n = num(parts[i], 255);
+          if (n === null) return null;
+          out.push(clamp255(n));
+        }
+        out.push(alpha);
+        return out;
+      }
+      if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+        if (parts.length < 3) return null;
+        const h = hue(parts[0]);
+        const s1 = num(parts[1], 1);
+        const s2 = num(parts[2], 1);
+        if (h === null || s1 === null || s2 === null) return null;
+        let r, g, b;
+        if (fn === 'hwb') {
+          const pure = [0, 1, 2].map(function(i) {
+            const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          });
+          const w = Math.min(1, Math.max(0, s1));
+          const bl = Math.min(1, Math.max(0, s2));
+          if (w + bl >= 1) {
+            const grey = w / (w + bl);
+            r = g = b = grey;
+          } else {
+            r = pure[0] * (1 - w - bl) + w;
+            g = pure[1] * (1 - w - bl) + w;
+            b = pure[2] * (1 - w - bl) + w;
+          }
+        } else {
+          const sat = Math.min(1, Math.max(0, s1));
+          const li = Math.min(1, Math.max(0, s2));
+          const a2 = sat * Math.min(li, 1 - li);
+          const f = function(n) {
+            const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          };
+          r = f(0); g = f(8); b = f(4);
+        }
+        return [clamp255(r * 255), clamp255(g * 255),
+          clamp255(b * 255), alpha];
+      }
+      if (fn === 'oklch' || fn === 'oklab') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 1);
+        let oa, ob;
+        if (fn === 'oklch') {
+          const C = num(parts[1], 0.4);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          oa = C * Math.cos(H); ob = C * Math.sin(H);
+        } else {
+          oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+        }
+        if (L === null || oa === null || ob === null) return null;
+        const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+        const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+        const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+        return fromLinear(
+          4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+          -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+          -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+          alpha);
+      }
+      if (fn === 'lab' || fn === 'lch') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 100);
+        let la, lb;
+        if (fn === 'lch') {
+          const C = num(parts[1], 150);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          la = C * Math.cos(H); lb = C * Math.sin(H);
+        } else {
+          la = num(parts[1], 125); lb = num(parts[2], 125);
+        }
+        if (L === null || la === null || lb === null) return null;
+        const fy = (L + 16) / 116;
+        const fx = fy + la / 500;
+        const fz = fy - lb / 200;
+        const finv = function(t) {
+          return t > 6 / 29 ? t * t * t :
+            3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+        };
+        const x50 = 0.96422 * finv(fx);
+        const y50 = finv(fy);
+        const z50 = 0.82521 * finv(fz);
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      if (fn === 'color') {
+        if (parts.length < 4) return null;
+        const space = parts[0];
+        const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+        if (c[0] === null || c[1] === null || c[2] === null) return null;
+        if (space === 'srgb') {
+          return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+            clamp255(c[2] * 255), alpha];
+        }
+        if (space === 'srgb-linear') {
+          return fromLinear(c[0], c[1], c[2], alpha);
+        }
+        const degamma = function(x) {
+          return x <= 0.04045 ? x / 12.92 :
+            Math.pow((x + 0.055) / 1.055, 2.4);
+        };
+        if (space === 'display-p3') {
+          const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+          return xyzToSrgb(
+            0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+            0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+            0.0451133819 * g + 1.0439443689 * b, alpha);
+        }
+        if (space === 'rec2020') {
+          const dg = function(x) {
+            const ax = Math.abs(x);
+            const lin = ax < 0.081 ? ax / 4.5 :
+              Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+            return x < 0 ? -lin : lin;
+          };
+          const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+          return xyzToSrgb(
+            0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+            0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+            0.0280726930 * g + 1.0609850577 * b, alpha);
+        }
+        // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+        // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+        // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+        // null par camo ghost fail-open leak hota tha.
+        if (space === 'xyz' || space === 'xyz-d65') {
+          return xyzToSrgb(c[0], c[1], c[2], alpha);
+        }
+        if (space === 'xyz-d50') {
+          return xyzToSrgb(
+            0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+            -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+            0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+            alpha);
+        }
+        if (space === 'a98-rgb') {
+          const dg98 = function(x) {
+            return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+          };
+          const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+          return xyzToSrgb(
+            0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+            0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+            0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+            alpha);
+        }
+        if (space === 'prophoto-rgb') {
+          const dgpp = function(x) {
+            return Math.abs(x) <= 0.03125 ? x / 16 :
+              (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+          };
+          const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+          const x50 = 0.7977667167 * r + 0.1351816932 * g +
+            0.0313473496 * b;
+          const y50 = 0.2880748285 * r + 0.7118352343 * g +
+            0.0000856539 * b;
+          const z50 = 0.8251651007 * b;
+          return xyzToSrgb(
+            0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+            -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+            0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+            alpha);
+        }
+        return null;
+      }
+      return null;
+    };
+    const paintGhostColor = function(fg, bg) {
+      if (!fg || !bg) return false;
+      if (fg.lo || bg.lo) {
+        const corners = function(c, alpha) {
+          if (!c.lo) return [c];
+          const out = [];
+          for (let i = 0; i < 8; i++) out.push([
+            (i & 1) ? c.hi[0] : c.lo[0],
+            (i & 2) ? c.hi[1] : c.lo[1],
+            (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+          return out;
+        };
+        const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+        const bgs = corners(bg, bg[3]);
+        for (let i = 0; i < fgs.length; i++) {
+          for (let j = 0; j < bgs.length; j++) {
+            if (!paintGhostColor(fgs[i], bgs[j])) return false;
+          }
+        }
+        return true;
+      }
+      const a = Math.min(1, Math.max(0, fg[3]));
+      const eff = [0, 1, 2].map(function(i) {
+        return fg[i] * a + bg[i] * (1 - a);
+      });
+      for (let i = 0; i < 3; i++) {
+        if (Math.abs(eff[i] - bg[i]) > 40) return false;
+      }
+      const lum = function(c) {
+        const f = function(v) {
+          v = v / 255;
+          return v <= 0.03928 ? v / 12.92 :
+            Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+          0.0722 * f(c[2]);
+      };
+      const le = lum(eff);
+      const lb = lum(bg);
+      const hi = Math.max(le, lb);
+      const lo = Math.min(le, lb);
+      return (hi + 0.05) / (lo + 0.05) < 1.25;
+    };
+    const paintOpacityProduct = function(el) {
+      const chain = [];
+      let node = el;
+      let prod = 1;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        const hit = paintProdCache.get(node);
+        if (hit !== undefined) { prod = hit; break; }
+        chain.push(node);
+        node = paintParentOf(node);
+        if (!node) prod = 1;
+      }
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const cs = paintStyleOf(chain[i]);
+        let own = 1;
+        if (cs) {
+          const o = parseFloat(cs.opacity);
+          if (isFinite(o)) own *= Math.min(1, Math.max(0, o));
+          const f = String(cs.filter || 'none').trim().toLowerCase();
+          if (f && f !== 'none' && f.indexOf('url(') === -1) {
+            const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+            let m;
+            while ((m = re.exec(f)) !== null) {
+              let v = parseFloat(m[1]);
+              if (isFinite(v)) {
+                if (m[2] === '%') v = v / 100;
+                own *= Math.min(1, Math.max(0, v));
+              }
+            }
+          }
+        }
+        prod = own * prod;
+        paintProdCache.set(chain[i], prod);
+      }
+      return paintProdCache.get(el);
+    };
+    // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+    // rang hai -- har layer gradient ho aur saare stops ek dusre
+    // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+    // background wahi rang hai (backgroundColor par composite
+    // samet, upar wali opaque layer neeche wali ko dhak deti
+    // hai). Transparent gradient ignore (false); asal multi-
+    // colour gradient, url()/image-set, chhota background-size
+    // ya unparseable stop unknown (null) -- fail-open.
+    const paintSolidGradientBg = function(cs, el) {
+        // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+        // range hai. Multi-colour gradient / solid data-SVG /
+        // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+        // ghost tabhi jab text range ke har kone par camo ho
+        // (ghostColor range-aware hai). Partial patch (chhota
+        // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+        // patch ke bahar wala ancestor rang bhi range mein rahe --
+        // readable surround par text bacha rahega. Unknown image/
+        // unparseable stop ab bhi null fail-open.
+        try {
+          const img = String((cs && cs.backgroundImage) || 'none').trim();
+          if (!img || img === 'none') return false;
+          const splitTop = function(s) {
+            const out = [];
+            let depth = 0, start = 0, quote = '';
+            for (let p = 0; p < s.length; p++) {
+              const ch = s[p];
+              if (quote) {
+                if (ch === quote && s[p - 1] !== '\\') quote = '';
+              } else if (ch === '"' || ch === "'") quote = ch;
+              else if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+              else if (ch === ',' && depth === 0) {
+                out.push(s.slice(start, p));
+                start = p + 1;
+              }
+            }
+            out.push(s.slice(start));
+            return out;
+          };
+          const mkRange = function(lo, hi) {
+            const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            r.lo = lo.slice();
+            r.hi = hi.slice();
+            return r;
+          };
+          const solidRange = function(c) { return mkRange(c, c); };
+          const unionRange = function(a, b) {
+            if (!a) return b;
+            if (!b) return a;
+            const lo = [], hi = [];
+            for (let i = 0; i < 4; i++) {
+              lo.push(Math.min(a.lo[i], b.lo[i]));
+              hi.push(Math.max(a.hi[i], b.hi[i]));
+            }
+            return mkRange(lo, hi);
+          };
+          const overRange = function(top, under) {
+            if (!under) return top;
+            if (top.lo[3] >= 1) return top;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [top.lo[ch], top.hi[ch]];
+              const ta = [top.lo[3], top.hi[3]];
+              const uv = [under.lo[ch], under.hi[ch]];
+              const ua = [under.lo[3], under.hi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+            hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+            return mkRange(lo, hi);
+          };
+          const named = {white:[255,255,255,1],black:[0,0,0,1],
+            red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+            yellow:[255,255,0,1],gray:[128,128,128,1],
+            grey:[128,128,128,1],silver:[192,192,192,1],
+            maroon:[128,0,0,1],purple:[128,0,128,1],
+            fuchsia:[255,0,255,1],lime:[0,255,0,1],
+            olive:[128,128,0,1],navy:[0,0,128,1],
+            teal:[0,128,128,1],aqua:[0,255,255,1],
+            orange:[255,165,0,1],transparent:[0,0,0,0]};
+          const anyColor = function(tok) {
+            const t = String(tok).trim().toLowerCase();
+            if (named[t]) return named[t].slice();
+            if (t[0] === '#') {
+              let h = t.slice(1);
+              if (h.length === 3 || h.length === 4) {
+                h = h.split('').map(function(x) { return x + x; }).join('');
+              }
+              if (h.length !== 6 && h.length !== 8) return null;
+              return [parseInt(h.slice(0, 2), 16),
+                parseInt(h.slice(2, 4), 16),
+                parseInt(h.slice(4, 6), 16),
+                h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+            }
+            return paintParseColor(t);
+          };
+          const svgRange = function(url) {
+            // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+            // paints (multi rect/circle/path..., gradient-fill stops,
+            // default kala fill, stroke) ka union rang-range; rect
+            // coverage (halves/viewBox-full samet) se alpha-lo, warna
+            // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+            // range mein rahe. Script/image/use/pattern/filter/mask/
+            // style/class/g-inheritance/currentColor/var unknown
+            // (null) -- fail-open, readable mix bacha rahega.
+            try {
+              const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+              if (!m) return null;
+              let svg = m[1];
+              if (/^[\s\S]{0,56};base64,/i.test(url)) {
+                svg = atob(svg.replace(/\s/g, ''));
+              } else {
+                svg = decodeURIComponent(svg);
+              }
+              if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+              const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+              if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+              if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+              const attr = function(tag, name) {
+                const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+                return am ? am[1].trim() : null;
+              };
+              const styleVal = function(tag, name) {
+                const style = attr(tag, 'style') || '';
+                const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+                return sm ? sm[1].trim() : null;
+              };
+              const pick = function(tag, name) {
+                const v = styleVal(tag, name);
+                return v !== null ? v : attr(tag, name);
+              };
+              const opOf = function(tag, name) {
+                const v = pick(tag, name);
+                if (v === null) return 1;
+                const n = parseFloat(v);
+                if (!isFinite(n)) return -1;
+                return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+              };
+              const paint = function(value, mul) {
+                // Rangon ki list, [] = paint nahi, null = unknown.
+                if (value === null) value = 'black';
+                const v = String(value).trim();
+                if (/^none$/i.test(v)) return [];
+                if (/var\(|currentColor/i.test(v)) return null;
+                const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+                if (um) {
+                  const gre = new RegExp(
+                    '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                    um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                  const gm = svg.match(gre);
+                  if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                  const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                  if (!stops.length) return null;
+                  const out = [];
+                  for (let i = 0; i < stops.length; i++) {
+                    if (/\bclass\s*=/i.test(stops[i])) return null;
+                    const so = opOf(stops[i], 'stop-opacity');
+                    if (so < 0) return null;
+                    const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                    if (!sc || sc.length !== 1) return null;
+                    out.push(sc[0]);
+                  }
+                  return out;
+                }
+                if (/^url\(/i.test(v)) return null;
+                const c = anyColor(v);
+                if (!c) return null;
+                c[3] *= mul;
+                return [c];
+              };
+              const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+                .map(parseFloat);
+              const hasVb = vb.length === 4 && vb.every(isFinite) &&
+                vb[2] > 0 && vb[3] > 0;
+              const shapes = svg.match(
+                /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+              if (!shapes.length) return false;
+              if (shapes.length > 256) return null;
+              let acc = null;
+              const covRects = [];
+              for (let i = 0; i < shapes.length; i++) {
+                const tag = shapes[i];
+                const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+                if (/\bclass\s*=/i.test(tag)) return null;
+                const style = attr(tag, 'style') || '';
+                if (/var\(/i.test(style)) return null;
+                if (/display\s*:\s*none/i.test(style) ||
+                    /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                    /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                  continue;
+                }
+                const op = opOf(tag, 'opacity');
+                const fo = opOf(tag, 'fill-opacity');
+                const so = opOf(tag, 'stroke-opacity');
+                if (op < 0 || fo < 0 || so < 0) return null;
+                const fills = paint(pick(tag, 'fill'), op * fo);
+                if (fills === null) return null;
+                let colors = fills.slice();
+                const stroke = pick(tag, 'stroke');
+                if (stroke !== null) {
+                  const sc = paint(stroke, op * so);
+                  if (sc === null) return null;
+                  colors = colors.concat(sc);
+                }
+                for (let j = 0; j < colors.length; j++) {
+                  acc = unionRange(acc, solidRange(colors[j]));
+                }
+                // Rect coverage: geometry % ya viewBox units mein ho,
+                // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+                if (kind === 'rect' && fills.length &&
+                    !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                    !(parseFloat(attr(tag, 'rx')) > 0) &&
+                    !(parseFloat(attr(tag, 'ry')) > 0)) {
+                  const axis = function(v, origin, span) {
+                    if (v === null) return null;
+                    const t = String(v).trim();
+                    const n = parseFloat(t);
+                    if (!isFinite(n)) return null;
+                    if (n === 0) return 0;
+                    if (/%$/.test(t)) return n;
+                    if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                      return (n - origin) / span * 100;
+                    }
+                    return null;
+                  };
+                  const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                  const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                  const w = axis(attr(tag, 'width'), 0, vb[2]);
+                  const h = axis(attr(tag, 'height'), 0, vb[3]);
+                  // width/height % wahi hai; units mein span se % banta
+                  // hai lekin origin ghataana galat hoga -- axis() width
+                  // par origin 0 deta hai, isliye w/h seedha % hai.
+                  if (x !== null && y !== null && w !== null && h !== null &&
+                      w > 0 && h > 0) {
+                    let minA = 1;
+                    for (let j = 0; j < fills.length; j++) {
+                      if (fills[j][3] < minA) minA = fills[j][3];
+                    }
+                    covRects.push([x, y, x + w, y + h, minA]);
+                  }
+                }
+              }
+              if (!acc) return false;
+              let coverAlpha = 0;
+              if (covRects.length) {
+                const xs = [0, 100], ys = [0, 100];
+                for (let i = 0; i < covRects.length; i++) {
+                  xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                  xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+                }
+                const uniq = function(a) {
+                  return a.sort(function(p, q) { return p - q; })
+                    .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+                };
+                const ux = uniq(xs), uy = uniq(ys);
+                if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                  coverAlpha = 1;
+                  for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                    for (let yi = 0; yi + 1 < uy.length; yi++) {
+                      const cx = (ux[xi] + ux[xi + 1]) / 2;
+                      const cy = (uy[yi] + uy[yi + 1]) / 2;
+                      let best = 0;
+                      for (let i = 0; i < covRects.length; i++) {
+                        const r = covRects[i];
+                        if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                            cy <= r[3] && r[4] > best) best = r[4];
+                      }
+                      if (best < coverAlpha) coverAlpha = best;
+                      if (coverAlpha === 0) break;
+                    }
+                  }
+                }
+              }
+              if (coverAlpha > 0 && hasVb) {
+                // viewBox letterbox (preserveAspectRatio meet) par
+                // viewport ke bahar transparent band rehta hai; aspect
+                // match ya background-size cover ho tabhi daava rakho.
+                const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                  .trim().toLowerCase();
+                const bgSize = String((cs && cs.backgroundSize) || '');
+                if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                  let okAspect = false;
+                  try {
+                    if (el && el.getBoundingClientRect) {
+                      const r = el.getBoundingClientRect();
+                      if (r.width > 0 && r.height > 0) {
+                        okAspect = Math.abs(
+                          (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                      }
+                    }
+                  } catch (_) {}
+                  if (!okAspect) coverAlpha = 0;
+                }
+              }
+              acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+              acc.lo[3] = coverAlpha;
+              if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+              return acc;
+            } catch (_) { return null; }
+          };
+          const layerRange = function(t) {
+            t = t.trim();
+            if (!t || t === 'none') return false;
+            let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+            if (m) {
+              const cands = splitTop(m[1]);
+              let acc = null;
+              for (let i = 0; i < cands.length; i++) {
+                let cand = cands[i].trim()
+                  .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                  .replace(/\s+type\([^)]*\)\s*$/i, '')
+                  .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                  .trim();
+                if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+                const r = layerRange(cand);
+                if (r === null) return null;
+                if (r) acc = unionRange(acc, r);
+              }
+              return acc || null;
+            }
+            m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+            if (m) {
+              const parts = splitTop(m[1]);
+              if (parts.length < 2) return null;
+              const a = layerRange(parts[0]);
+              const b = layerRange(parts[1]);
+              if (!a || !b) return null;
+              return unionRange(a, b);
+            }
+            m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+            if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+            m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+            if (!m) return null;
+            if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+            const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+            if (!toks.length) return null;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ti = 0; ti < toks.length; ti++) {
+              const c = anyColor(toks[ti]);
+              if (!c) return null;
+              for (let ch = 0; ch < 4; ch++) {
+                if (c[ch] < lo[ch]) lo[ch] = c[ch];
+                if (c[ch] > hi[ch]) hi[ch] = c[ch];
+              }
+            }
+            const r = mkRange(lo, hi);
+            r.isGradient = true;
+            return r;
+          };
+          const listAt = function(s, i) {
+            const parts = splitTop(String(s || ''));
+            return (parts[i % parts.length] || '').trim().toLowerCase();
+          };
+          const covers = function(li, range) {
+            const size = listAt(cs.backgroundSize || 'auto', li);
+            const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+            const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+            const rt = repeat.split(/\s+/);
+            let repX = false, repY = false;
+            if (repeat === 'repeat' || repeat === 'space' ||
+                repeat === 'round') { repX = repY = true; }
+            else if (repeat === 'repeat-x') repX = true;
+            else if (repeat === 'repeat-y') repY = true;
+            else if (rt.length === 2) {
+              repX = rt[0] !== 'no-repeat';
+              repY = rt[1] !== 'no-repeat';
+            } else if (repeat !== 'no-repeat') return null;
+            if (size === 'cover') return true;
+            if (size === 'contain' && range.isGradient) return true;
+            let areaW = 0, areaH = 0;
+            if (el && el.getBoundingClientRect) {
+              const rect = el.getBoundingClientRect();
+              areaW = rect.width;
+              areaH = rect.height;
+              const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+              if (origin === 'padding-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0);
+              } else if (origin === 'content-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0) +
+                  (parseFloat(cs.paddingLeft) || 0) +
+                  (parseFloat(cs.paddingRight) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0) +
+                  (parseFloat(cs.paddingTop) || 0) +
+                  (parseFloat(cs.paddingBottom) || 0);
+              }
+            }
+            const st = size.split(/\s+/);
+            const posT = pos.split(/\s+/);
+            const axis = function(tok, area, rep, posTok) {
+              if (!tok || tok === 'auto') {
+                return !!(range.isGradient || range.svgFill || rep);
+              }
+              if (tok === 'cover') return true;
+              if (tok === 'contain') return !!range.isGradient;
+              let sizePx = null;
+              if (/%$/.test(tok)) {
+                if (!(area > 0)) {
+                  return parseFloat(tok) >= 100 && rep === false ?
+                    true : (rep || parseFloat(tok) >= 100);
+                }
+                sizePx = parseFloat(tok) / 100 * area;
+              } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+              else return null;
+              if (!(sizePx > 0)) return false;
+              if (rep) return true;
+              if (!(area > 0)) return false;
+              let off = 0;
+              if (posTok && /%$/.test(posTok)) {
+                off = (area - sizePx) * parseFloat(posTok) / 100;
+              } else if (posTok && /px$/.test(posTok)) {
+                off = parseFloat(posTok);
+              }
+              return off <= 0.5 && off + sizePx >= area - 0.5;
+            };
+            const cx = axis(st[0], areaW, repX, posT[0]);
+            const cy = axis(st.length > 1 ? st[1] : 'auto',
+              areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+            if (cx === null || cy === null) return null;
+            return cx && cy;
+          };
+          const layers = splitTop(img);
+          let acc = null;
+          for (let li = 0; li < layers.length; li++) {
+            const range = layerRange(layers[li]);
+            if (range === false) continue;
+            if (!range) return null;
+            const cov = covers(li, range);
+            if (cov === null) return null;
+            if (!cov) range.lo[3] = 0;
+            acc = acc ? overRange(acc, range) : range;
+            if (acc.lo[3] >= 0.999) {
+              acc.lo[3] = 1;
+              acc.hi[3] = 1;
+              acc[3] = 1;
+              return acc;
+            }
+          }
+          if (!acc || acc.hi[3] === 0) return false;
+          const bgc = paintParseColor(cs.backgroundColor);
+          if (!bgc) return null;
+          if (bgc[3] === 0) return acc;
+          return overRange(acc, solidRange(bgc));
+        } catch (_) { return null; }
+      }
+    const paintEffectiveBg = function(el, skipOverlap) {
+      // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+      // transparent backgroundColor par, ya semi bgColor)
+      // ancestor chain par composite -- pehle semi par null
+      // (fail-open) tha aur composite-rang camo leak hota
+      // tha. Unknown layer semi ke neeche ho toh ab bhi
+      // null fail-open. Har chain node ka composite cache
+      // hota hai (descendant wahi reuse karta hai).
+      const chain = [];
+      const layers = [];
+      const over = function(top, under) {
+            const tlo = top.lo || top, thi = top.hi || top;
+            if (tlo[3] >= 1) return top;
+            if (!under) return null;
+            const ulo = under.lo || under, uhi = under.hi || under;
+            const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+              const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+            hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+            const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            out.lo = lo;
+            out.hi = hi;
+            return out;
+          };
+      const ovParse = paintParseColor;
+      const ovSolid = paintSolidGradientBg;
+      const ovOpacity = paintOpacityProduct;
+      const ovParent = paintParentOf;
+      const ovStyle = paintStyleOf;
+      // GHOST-OVERLAP-01: effective background sirf ancestor
+      // chain nahi hai -- candidate ke peeche paint hone wala
+      // non-ancestor element (absolute sibling overlay, negative
+      // z-index, pointer-events:none samet) asal background hai.
+      // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+      // 8 text rect): peeche wale painted layer cell-coverage se
+      // composite hote hain (halves/partial samet; partial par
+      // ancestor rang union mein rehta hai isliye readable hissa
+      // bacha rehta hai), paint order elementsFromPoint stack se,
+      // pointer-events:none / viewport-bahar par sibling z-index/
+      // DOM fallback se. Unknown peeche paint (raster/external
+      // image, transform, clip-path, filter) cell mein dikhe toh
+      // null fail-open; order unknown (non-sibling pe-none,
+      // shadow/frame paar) layer ignore = purana fail-open.
+      // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+      // naapa jaata hai -- har text-rect cell mein front
+      // composite alpha lo >= 0.98 ho toh text occluded
+      // (result par occluded flag), partial/semi readable/
+      // unknown-alpha (raster/external) front fail-open keep.
+      const overlapAdjust = function(el, anc) {
+        try {
+          if (!el || el.nodeType !== 1) return anc;
+          const doc = el.ownerDocument;
+          if (!doc) return anc;
+          const view = doc.defaultView || window;
+          const er = el.getBoundingClientRect();
+          if (!(er.width > 0) || !(er.height > 0)) return anc;
+          let targets = [];
+          let targetsTruncated = false;
+          try {
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            const rects = range.getClientRects();
+            for (let i = 0; i < rects.length && targets.length < 8; i++) {
+              const r = rects[i];
+              if (r.width > 0 && r.height > 0) targets.push(r);
+            }
+          if (rects.length > 8) targetsTruncated = true;
+          } catch (_) {}
+          if (!targets.length) targets = [er];
+          const root = el.getRootNode ? el.getRootNode() : doc;
+          const cache = paintEffectiveBg.__ovCache || (paintEffectiveBg.__ovCache = new WeakMap());
+          let list = cache.get(root);
+          if (list === undefined) {
+            list = null;
+            const all = root.querySelectorAll ?
+              root.querySelectorAll('*') : [];
+            if (all.length <= 6000) {
+              list = [];
+              for (let i = 0; i < all.length; i++) {
+                const o = all[i];
+                try {
+                  const r = o.getBoundingClientRect();
+                  if (!(r.width > 0) || !(r.height > 0)) continue;
+                  const cs = ovStyle(o);
+                  if (!cs || cs.display === 'none' ||
+                      cs.visibility === 'hidden' ||
+                      cs.visibility === 'collapse') continue;
+                  const hasImg = cs.backgroundImage &&
+                    cs.backgroundImage !== 'none';
+                  const bgc = ovParse(cs.backgroundColor);
+                  if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                  let unknown = false;
+                  if (cs.transform && cs.transform !== 'none') {
+                    unknown = true;
+                  }
+                  if (cs.clipPath && cs.clipPath !== 'none') {
+                    unknown = true;
+                  }
+                  const filt = String(cs.filter || 'none')
+                    .trim().toLowerCase();
+                  if (filt && filt !== 'none' &&
+                      filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                    unknown = true;
+                  }
+                  let radius = 0;
+                  const rads = [cs.borderTopLeftRadius,
+                    cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                    cs.borderBottomLeftRadius];
+                  for (let k = 0; k < 4; k++) {
+                    const v = parseFloat(rads[k]);
+                    if (isFinite(v) && v > radius) radius = v;
+                  }
+                  list.push({ o: o, r: r, cs: cs,
+                    unknown: unknown, radius: radius });
+                } catch (_) {}
+              }
+            }
+            cache.set(root, list);
+          }
+          if (!list || list.length > 2000) return anc;
+          const ancSet = new Set();
+          let p = ovParent(el);
+          for (let d = 0; d < 64 && p; d++) {
+            ancSet.add(p);
+            p = ovParent(p);
+          }
+          const layerOf = function(en) {
+            if (en.unknown) return null;
+            let c = null;
+            try {
+              c = ovParse(en.cs.backgroundColor);
+              if (en.cs.backgroundImage &&
+                  en.cs.backgroundImage !== 'none') {
+                const g = ovSolid(en.cs, en.o);
+                if (g === null) return null;
+                if (g) c = g;
+              }
+            } catch (_) { return null; }
+            if (!c) return null;
+            const prod = ovOpacity(en.o, en.cs);
+            if (!(prod > 0)) return false;
+            if (prod >= 1) return c;
+            const out = [c[0], c[1], c[2], c[3] * prod];
+            if (c.lo) {
+              out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+              out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+            }
+            return out;
+          };
+          const layerKey = function(cs) {
+            const zn = (!cs || cs.zIndex === 'auto' ||
+              cs.zIndex === undefined || cs.zIndex === null) ?
+              null : parseInt(cs.zIndex, 10);
+            const pos = cs ? cs.position : 'static';
+            if (pos !== 'static' && zn !== null && isFinite(zn) &&
+                zn < 0) return [-1, zn];
+            if (pos === 'static') return [0, 0];
+            if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+            return [1, 0];
+          };
+          const elKey = layerKey(ovStyle(el));
+          const stackIdx = function(t) {
+            const cx = (t.left + t.right) / 2;
+            const cy = (t.top + t.bottom) / 2;
+            if (!(cx >= 0 && cy >= 0 &&
+                cx <= (view.innerWidth || 0) &&
+                cy <= (view.innerHeight || 0))) return null;
+            try {
+              return (root.elementsFromPoint ? root : doc)
+                .elementsFromPoint(cx, cy);
+            } catch (_) { return null; }
+          };
+          const orderOf = function(en, stack) {
+            if (stack) {
+              let ei = -1;
+              let oi = -1;
+              for (let i = 0; i < stack.length; i++) {
+                if (oi < 0 && stack[i] === en.o) oi = i;
+                if (ei < 0 && (stack[i] === el ||
+                    (el.contains && el.contains(stack[i])))) ei = i;
+              }
+              if (ei >= 0 && oi >= 0) {
+                return oi > ei ? 'behind' : 'front';
+              }
+            }
+            if (!en.o.parentNode ||
+                en.o.parentNode !== el.parentNode) return 'unknown';
+            const ok = layerKey(en.cs);
+            if (ok[0] !== elKey[0]) {
+              return ok[0] < elKey[0] ? 'behind' : 'front';
+            }
+            if (ok[0] === 0) return 'behind';
+            if (ok[1] !== elKey[1]) {
+              return ok[1] < elKey[1] ? 'behind' : 'front';
+            }
+            return (en.o.compareDocumentPosition(el) & 4) ?
+              'behind' : 'front';
+          };
+          let union = null;
+          let anyBehind = false;
+          let occludedAll = !targetsTruncated;
+          let behindUnknown = false;
+          const unionInto = function(c) {
+            const lo = c.lo || c;
+            const hi = c.hi || c;
+            if (!union) {
+              union = [c[0], c[1], c[2], c[3]];
+              union.lo = [lo[0], lo[1], lo[2], lo[3]];
+              union.hi = [hi[0], hi[1], hi[2], hi[3]];
+              return;
+            }
+            for (let ch = 0; ch < 4; ch++) {
+              if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+              if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+              union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+            }
+          };
+          for (let ti = 0; ti < targets.length; ti++) {
+            const t = targets[ti];
+            const stack = stackIdx(t);
+            const layers = [];
+            const frontLayers = [];
+            for (let i = 0; i < list.length; i++) {
+              const en = list[i];
+              if (en.o === el || ancSet.has(en.o)) continue;
+              if (el.contains && el.contains(en.o)) continue;
+              const rr = {
+                left: en.r.left + en.radius,
+                right: en.r.right - en.radius,
+                top: en.r.top + en.radius,
+                bottom: en.r.bottom - en.radius
+              };
+              if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+              if (rr.right <= t.left || rr.left >= t.right ||
+                  rr.bottom <= t.top || rr.top >= t.bottom) continue;
+              const ord = orderOf(en, stack);
+              if (ord !== 'behind' && ord !== 'front') continue;
+              const c = layerOf(en);
+              if (c === false) continue;
+              if (ord === 'front' && c === null) continue;
+              let si = -1;
+              if (stack) {
+                for (let s = 0; s < stack.length; s++) {
+                  if (stack[s] === en.o) { si = s; break; }
+                }
+              }
+              if (ord === 'front') {
+                frontLayers.push({ en: en, rr: rr, c: c, si: si });
+              } else {
+                layers.push({ en: en, rr: rr, c: c, si: si });
+              }
+              if (layers.length + frontLayers.length > 16) return anc;
+            }
+            if (!layers.length && !frontLayers.length) {
+              occludedAll = false;
+              if (anc) unionInto(anc);
+              continue;
+            }
+            if (layers.length) anyBehind = true;
+            layers.sort(function(a, b) {
+              if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+              const ka = layerKey(a.en.cs);
+              const kb = layerKey(b.en.cs);
+              if (ka[0] !== kb[0]) return kb[0] - ka[0];
+              if (ka[1] !== kb[1]) return kb[1] - ka[1];
+              return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+                1 : -1;
+            });
+            const xs = [t.left, t.right];
+            const ys = [t.top, t.bottom];
+            const allLayers = layers.concat(frontLayers);
+            for (let i = 0; i < allLayers.length; i++) {
+              const rr = allLayers[i].rr;
+              xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+              xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+            }
+            const uniq = function(a) {
+              a.sort(function(x, y) { return x - y; });
+              return a.filter(function(v, i) {
+                return i === 0 || v - a[i - 1] > 0.01;
+              });
+            };
+            const ux = uniq(xs);
+            const uy = uniq(ys);
+            if (ux.length > 18 || uy.length > 18) return anc;
+            for (let xi = 0; xi + 1 < ux.length; xi++) {
+              for (let yi = 0; yi + 1 < uy.length; yi++) {
+                const cx = (ux[xi] + ux[xi + 1]) / 2;
+                const cy = (uy[yi] + uy[yi + 1]) / 2;
+                let acc = anc;
+                for (let i = layers.length - 1; i >= 0; i--) {
+                  const rr = layers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const c = layers[i].c;
+                  if (c === null) {
+                    acc = null;
+                  } else if (!acc) {
+                    if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                  } else {
+                    acc = over(c, acc);
+                  }
+                }
+                if (!acc) behindUnknown = true;
+                else unionInto(acc);
+                let remain = 1;
+                for (let i = 0; i < frontLayers.length; i++) {
+                  const rr = frontLayers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const fc = frontLayers[i].c;
+                  remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+                }
+                if (1 - remain < 0.98) occludedAll = false;
+              }
+            }
+          }
+          if (occludedAll) {
+            const base = (anyBehind && union) ? union :
+              (anc || [0, 0, 0, 1]);
+            const out = [base[0], base[1], base[2], base[3]];
+            if (base.lo) {
+              out.lo = base.lo.slice();
+              out.hi = base.hi.slice();
+            }
+            out.occluded = true;
+            return out;
+          }
+          if (behindUnknown) return null;
+          return anyBehind ? union : anc;
+        } catch (_) { return anc; }
+      };
+      let node = el;
+      let behind = null;
+      let resolved = false;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        if (paintBgCache.has(node)) {
+          behind = paintBgCache.get(node);
+          resolved = true;
+          break;
+        }
+        chain.push(node);
+        const cs = paintStyleOf(node);
+        if (!cs) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        let c = paintParseColor(cs.backgroundColor);
+        let unknown = false;
+        if (cs.backgroundImage &&
+            cs.backgroundImage !== 'none') {
+          const gradBg = paintSolidGradientBg(cs, node);
+          if (gradBg === null) unknown = true;
+          else if (gradBg) c = gradBg;
+        }
+        if (unknown || !c) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        layers.push(c);
+        if ((c.lo ? c.lo[3] : c[3]) >= 1) {
+          resolved = true;
+          break;
+        }
+        node = paintParentOf(node);
+      }
+      if (!resolved) {
+        let scheme = '';
+        try {
+          const view = (el.ownerDocument &&
+            el.ownerDocument.defaultView) || window;
+          scheme = String(view.getComputedStyle(
+            view.document.documentElement).colorScheme || '');
+        } catch (_) {}
+        const darkOnly = scheme.indexOf('dark') !== -1 &&
+          scheme.indexOf('light') === -1;
+        behind = darkOnly ? null : [255, 255, 255, 1];
+      }
+      let acc = behind;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        if (!layer) {
+
+          acc = null;
+
+        } else if ((layer.lo ? layer.lo[3] : layer[3]) >= 1) {
+
+          acc = layer;
+
+        } else if ((layer.hi ? layer.hi[3] : layer[3]) > 0) {
+
+          acc = acc ? over(layer, acc) : null;
+
+        }
+        paintBgCache.set(chain[i], acc);
+      }
+          if (skipOverlap) return acc;
+          const cs0 = paintStyleOf(el);
+          if (!cs0) return acc;
+          let own = paintParseColor(cs0.backgroundColor);
+          if (cs0.backgroundImage &&
+              cs0.backgroundImage !== 'none') {
+            const g = paintSolidGradientBg(cs0, el);
+            if (g === null) return acc;
+            if (g) own = g;
+          }
+          if (!own) return acc;
+          const parent = paintParentOf(el);
+          if (!parent) return acc;
+          const anc = paintEffectiveBg(parent, true);
+          const adj = overlapAdjust(el, anc);
+          if (adj && adj.occluded) return adj;
+          if (!acc) return acc;
+          if ((own.lo ? own.lo[3] : own[3]) >= 1) return acc;
+          if (!anc) return acc;
+          if (adj === anc) return acc;
+          if (!adj) return null;
+          if ((own.hi ? own.hi[3] : own[3]) === 0) return adj;
+          return over(own, adj);
+    };
+    const paintTextHidden = function(el, csOpt) {
+      try {
+        if (!el || el.nodeType !== 1) return false;
+        const hit = paintCache.get(el);
+        if (hit !== undefined) return hit;
+        const cs = csOpt || paintStyleOf(el);
+        let verdict = false;
+        const occBg = cs ? paintEffectiveBg(el) : null;
+        if (occBg && occBg.occluded) verdict = true;
+        else if (cs) {
+          const clipText = String(cs.webkitBackgroundClip ||
+            cs.backgroundClip || '').toLowerCase() === 'text';
+          const clipGrad = (clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') ?
+            paintSolidGradientBg(cs, el) : false;
+          let clipGhost = false;
+          if (clipGrad && (clipGrad.hi ? clipGrad.hi[3] : clipGrad[3]) > 0) {
+            const clipParent = paintParentOf(el);
+            const behind = clipParent ?
+              paintEffectiveBg(clipParent) : null;
+            const clipScaled = [clipGrad[0], clipGrad[1],
+              clipGrad[2], clipGrad[3] * paintOpacityProduct(el)];
+            if (clipGrad.lo) {
+              const cp = paintOpacityProduct(el);
+              clipScaled.lo = [clipGrad.lo[0], clipGrad.lo[1],
+                clipGrad.lo[2], clipGrad.lo[3] * cp];
+              clipScaled.hi = [clipGrad.hi[0], clipGrad.hi[1],
+                clipGrad.hi[2], clipGrad.hi[3] * cp];
+            }
+            clipGhost = !!(behind &&
+              paintGhostColor(clipScaled, behind));
+          }
+          if (!(clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') || clipGhost) {
+            const fill = paintParseColor(
+              cs.webkitTextFillColor || cs.color);
+            if (fill) {
+              const prod = paintOpacityProduct(el);
+              const scaled = [fill[0], fill[1], fill[2],
+                fill[3] * prod];
+              if (scaled[3] === 0) verdict = true;
+              else {
+                const bg = occBg;
+                if (bg && paintGhostColor(scaled, bg)) verdict = true;
+              }
+              if (verdict) {
+                const bg = occBg;
+                if (cs.textShadow && cs.textShadow !== 'none') {
+                  const sm = String(cs.textShadow)
+                    .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+                  const shc = sm ? paintParseColor(sm[0]) : null;
+                  if (shc ? (shc[3] * prod > 0 &&
+                        (!bg || !paintGhostColor(
+                          [shc[0], shc[1], shc[2], shc[3] * prod],
+                          bg))) :
+                      (!bg || !paintGhostColor([0, 0, 0, prod], bg) ||
+                        !paintGhostColor([255, 255, 255, prod], bg))) {
+                    verdict = false;
+                  }
+                }
+                if (verdict &&
+                    parseFloat(cs.webkitTextStrokeWidth) > 0) {
+                  const stc = paintParseColor(cs.webkitTextStrokeColor);
+                  if (stc && stc[3] * prod > 0 &&
+                      (!bg || !paintGhostColor(
+                        [stc[0], stc[1], stc[2], stc[3] * prod], bg))) {
+                    verdict = false;
+                  }
+                }
+              }
+            }
+          }
+        }
+        paintCache.set(el, verdict);
+        return verdict;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01 indent: bada negative text-indent text ko
+    // box/clip/document se bahar bhejta hai. Text node ke Range
+    // rects asal paint jagah hain: koi rect clip ke andar ho
+    // (dusri line, chhota indent) toh text bacha rahega.
+    const indentTextHidden = function(textNode) {
+      try {
+        const el = textNode && textNode.parentElement;
+        if (!el || !String(textNode.nodeValue || '').trim()) return false;
+        const view = (el.ownerDocument &&
+          el.ownerDocument.defaultView) || window;
+        const cs = paintStyleOf(el);
+        if (!cs) return false;
+        const indent = parseFloat(cs.textIndent);
+        if (!isFinite(indent) || indent >= 0) return false;
+        const doc = el.ownerDocument;
+        const de = doc && doc.documentElement;
+        const sx = view.scrollX || 0;
+        const sy = view.scrollY || 0;
+        const docW = Math.max((de && de.scrollWidth) || 0,
+          view.innerWidth || 0);
+        const docH = Math.max((de && de.scrollHeight) || 0,
+          view.innerHeight || 0);
+        const clip = {
+          left: -sx, top: -sy,
+          right: docW > 0 ? docW - sx : Infinity,
+          bottom: docH > 0 ? docH - sy : Infinity
+        };
+        let node = el;
+        for (let depth = 0; depth < 64 && node; depth++) {
+          const ncs = node === el ? cs : paintStyleOf(node);
+          if (ncs) {
+            const clipX = ncs.overflowX === 'hidden' ||
+              ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+              ncs.overflowX === 'scroll';
+            const clipY = ncs.overflowY === 'hidden' ||
+              ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+              ncs.overflowY === 'scroll';
+            if (clipX || clipY) {
+              const nr = node.getBoundingClientRect();
+              if (clipX) {
+                clip.left = Math.max(clip.left, nr.left);
+                clip.right = Math.min(clip.right, nr.right);
+              }
+              if (clipY) {
+                clip.top = Math.max(clip.top, nr.top);
+                clip.bottom = Math.min(clip.bottom, nr.bottom);
+              }
+            }
+          }
+          node = paintParentOf(node);
+        }
+        const range = doc.createRange();
+        range.selectNode(textNode);
+        const rects = range.getClientRects();
+        let any = false;
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (r.width === 0 && r.height === 0) continue;
+          any = true;
+          if (r.right > clip.left && r.left < clip.right &&
+              r.bottom > clip.top && r.top < clip.bottom) return false;
+        }
+        return any;
+      } catch (_) { return false; }
+    };
+    let out = '';
+    const walk = function(n, isRoot) {
+      if (!n) return;
+      if (n.nodeType === 3) { out += n.nodeValue || ''; return; }
+      if (n.nodeType !== 1) return;
+      const tag = (n.tagName || '').toLowerCase();
+      if (!isRoot && n.matches && n.matches(stripSel)) return;
+      let cs = null;
+      try {
+        const view = (n.ownerDocument && n.ownerDocument.defaultView) || window;
+        cs = view && view.getComputedStyle ? view.getComputedStyle(n) : null;
+      } catch (_) { cs = null; }
+      if (!isRoot) {
+        const ariaHidden = n.getAttribute && n.getAttribute('aria-hidden');
+        if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return;
+        if (cs) {
+          if (cs.display === 'none') return;
+          if (parseFloat(cs.opacity) === 0) return;
+          const w = parseFloat(cs.width);
+          const h = parseFloat(cs.height);
+          if ((w === 0 && cs.overflowX === 'hidden') ||
+              (h === 0 && cs.overflowY === 'hidden')) return;
+          let rect = null;
+          try { rect = n.getBoundingClientRect(); } catch (_) { rect = null; }
+          if (rect && clipFullyInset(cs.clipPath, rect)) return;
+          if (geoTextHidden(n, rect)) return;
+        }
+      }
+      const softHidden = cs && (cs.visibility === 'hidden' ||
+        cs.visibility === 'collapse' || parseFloat(cs.fontSize) === 0 ||
+        paintTextHidden(n, cs));
+      const kids = n.childNodes || [];
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        if (tag === 'details' && !n.open &&
+            !((kid.tagName || '').toLowerCase() === 'summary')) continue;
+        if (softHidden && kid.nodeType === 3) continue;
+        if (kid.nodeType === 3 && indentTextHidden(kid)) continue;
+        walk(kid, false);
+      }
+    };
+    walk(node, true);
+    return out;
+  };
+  // BLIND-WIZARD-LOGIN-01: associated label teen raaston se --
+  // aria-labelledby, el.labels (label[for] + wrapping <label> dono,
+  // bina id wala login/wizard field bhi), phir closest/for fallback.
+  // Label text mein nested control (select options, button) ka text
+  // nahi ghusega: clone par strip. Must stay identical across
+  // discover and revalidate, warna REF_CHANGED false-positive hoga.
+  const labelTextOf = function(node) {
+    if (!node) return '';
+    return visibleText(node, true);
+  };
+  // CANARY-MATRIX-01: display:none/visibility:hidden <label> visible
+  // label nahi hai -- uska text discover label mein verbatim leak
+  // hota tha. Sirf label element skip karo (placeholder/name fallback
+  // chalega); aria-labelledby wala rasta (sr-only a11y) waisa hi.
+  // Must stay identical across discover, revalidate and
+  // resolve-target, warna REF_CHANGED false-positive hoga.
+  // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+  // document (top:-10000, translateY(-10000), fixed wahi)
+  // ya transform scale se rect dim <1px jabki layout size
+  // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+  // bhi; child rect wahi dikhata hai). Document coord =
+  // rect + scroll, scroll ke baad asal text bacha rahe;
+  // self/ancestor fixed ho toh viewport rect hi hisaab.
+  // width:0/height:0 overflow-visible paint (layout 0)
+  // ghost nahi. Must stay identical across discover /
+  // meta / revalidate / browse / extract / assert / JS.
+  const geoTextHidden = function(el, rect) {
+    try {
+      if (!rect) return false;
+      if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+          (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+        let scaled = false;
+        let sn = el;
+        for (let d = 0; sn && d < 64; d++) {
+          const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+          const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+          if (scs && ((scs.transform && scs.transform !== 'none') ||
+              (scs.scale && scs.scale !== 'none') ||
+              (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+          if (sn.parentElement) { sn = sn.parentElement; continue; }
+          const srn = sn.getRootNode ? sn.getRootNode() : null;
+          if (srn && srn.host) { sn = srn.host; continue; }
+          const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+          sn = sv2 ? sv2.frameElement : null;
+        }
+        if (scaled) return true;
+      }
+      if (rect.right >= -100 && rect.bottom >= -100) return false;
+      let node = el;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs && cs.position === 'fixed') {
+          return rect.right < -100 || rect.bottom < -100;
+        }
+        if (node.parentElement) { node = node.parentElement; continue; }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+        const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+        node = v2 ? v2.frameElement : null;
+      }
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+        rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+    } catch (_) { return false; }
+  };
+  const labelVisible = function(node) {
+    try {
+      const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return false;
+      const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+      const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+      if (!cs) return true;
+      if (cs.display === 'none' || cs.visibility === 'hidden' ||
+          cs.visibility === 'collapse') return false;
+      // LABEL-ROOT-01: label element khud hard-hidden ho (opacity:0,
+      // clip-path fully-inset, far-offscreen, zero-size
+      // overflow-hidden) toh poora text naam mein leak hota tha --
+      // visibleText root ka hard-hidden jaan-boojh kar nahi lagata
+      // (sr-only aria-labelledby bacha rahe), isliye gate yahan hai.
+      if (parseFloat(cs.opacity) === 0) return false;
+      const w = parseFloat(cs.width);
+      const h = parseFloat(cs.height);
+      if ((w === 0 && cs.overflowX === 'hidden') ||
+          (h === 0 && cs.overflowY === 'hidden')) return false;
+      let rect = null;
+      try { rect = node.getBoundingClientRect(); } catch (_) { rect = null; }
+      if (geoTextHidden(node, rect)) return false;
+      if (rect && cs.clipPath && cs.clipPath !== 'none') {
+        const s = String(cs.clipPath).trim().toLowerCase();
+        if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) return false;
+        const m = s.match(/^inset\(([^)]*)\)/);
+        if (m) {
+          const raw = m[1].trim().split(/\s+/).slice(0, 4);
+          if (raw.length && raw[0] !== '') {
+            const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+              : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+              : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+            const dim = [rect.height, rect.width, rect.height, rect.width];
+            const px = vals.map(function(v, i) {
+              const n = parseFloat(v);
+              if (!isFinite(n)) return 0;
+              return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+            });
+            if (px[0] + px[2] >= rect.height - 0.5 ||
+                px[1] + px[3] >= rect.width - 0.5) return false;
+          }
+        }
+      }
+      return true;
+    } catch (_) { return true; }
+  };
+  const assocLabel = function(el) {
+    const labelledby = el.getAttribute('aria-labelledby');
+    if (labelledby) {
+      const root = (el.getRootNode && el.getRootNode()) || document;
+      const parts = labelledby.split(/\s+/).filter(Boolean).map(function(id) {
+        const n = root.getElementById ? root.getElementById(id) : null;
+        return n ? labelTextOf(n) : '';
+      }).filter(function(t) { return t.trim(); });
+      if (parts.length) return parts.join(' ');
     }
-    const clone = node.cloneNode(true);
-    clone.querySelectorAll(stripSel).forEach(function(n) { n.remove(); });
-    return clone.textContent || '';
+    if (el.labels) {
+      for (let i = 0; i < el.labels.length; i++) {
+        if (labelVisible(el.labels[i])) {
+          const lt = labelTextOf(el.labels[i]);
+          if (lt.trim()) return lt;
+        }
+      }
+    }
+    const wrap = el.closest ? el.closest('label') : null;
+    if (wrap && labelVisible(wrap)) {
+      const wt = labelTextOf(wrap);
+      if (wt.trim()) return wt;
+    }
+    if (el.id) {
+      try {
+        const escaped = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : el.id.replace(/["\\]/g, '\\$&');
+        const labelRoot = (el.getRootNode && el.getRootNode()) || document;
+        const assoc = labelRoot.querySelector ? labelRoot.querySelector('label[for="' + escaped + '"]') : null;
+        if (assoc && labelVisible(assoc)) {
+          const at = labelTextOf(assoc);
+          if (at.trim()) return at;
+        }
+      } catch (_) {}
+    }
+    return '';
+  };
+  // REVALIDATE-HIDDEN-01: candidateHidden discover ke consider
+  // filter ka hi hisaab hai (own display/visibility, zero box,
+  // far-offscreen, composed-ancestor hardHidden). Issued state
+  // meta mein, act-time state JS_REVALIDATE mein; visible->hidden
+  // transition REF_CHANGED. Must stay identical across discover
+  // meta, revalidate and browse-discover.
+  const hardHiddenMemo = new Map();
+  const hardHiddenSelf = function(node) {
+    let v = hardHiddenMemo.get(node);
+    if (v !== undefined) return v;
+    v = false;
+    try {
+      const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') v = true;
+      else {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs) {
+          if (cs.display === 'none' || parseFloat(cs.opacity) === 0) v = true;
+          else {
+            const w = parseFloat(cs.width);
+            const h = parseFloat(cs.height);
+            if ((w === 0 && cs.overflowX === 'hidden') ||
+                (h === 0 && cs.overflowY === 'hidden')) v = true;
+            else if (cs.clipPath && cs.clipPath !== 'none') {
+              const rect = node.getBoundingClientRect();
+              const s = String(cs.clipPath).trim().toLowerCase();
+              if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) v = true;
+              else {
+                const m = s.match(/^inset\(([^)]*)\)/);
+                if (m) {
+                  const raw = m[1].trim().split(/\s+/).slice(0, 4);
+                  if (raw.length && raw[0] !== '') {
+                    const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+                      : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+                      : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+                    const dim = [rect.height, rect.width, rect.height, rect.width];
+                    const px = vals.map(function(val, i) {
+                      const n = parseFloat(val);
+                      if (!isFinite(n)) return 0;
+                      return val.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+                    });
+                    if (px[0] + px[2] >= rect.height - 0.5 ||
+                        px[1] + px[3] >= rect.width - 0.5) v = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (_) { v = false; }
+    hardHiddenMemo.set(node, v);
+    return v;
+  };
+  const hardHidden = function(el) {
+    let node = el;
+    for (let depth = 0; node && depth < 64; depth++) {
+      if (hardHiddenSelf(node)) return true;
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+    }
+    return false;
+  };
+  // INERT-01: element khud ya composed ancestor (shadow host /
+  // frameElement samet) inert ho toh woh control agent ke liye
+  // maujood hi nahi hai -- modal ke peeche ka background enabled
+  // control ki tarah list hota tha, aur inert input par fill/press
+  // chup-chaap kahin aur jaata tha. inert boolean attribute hai:
+  // inert="false" bhi inert hai (hasAttribute hi sahi hisaab).
+  // Modal dialog ke bahar ka hissa browser khud inert karta hai
+  // bina attribute ke; woh dialog:modal se pakda jaata hai --
+  // segment-start node (el / shadow host / frameElement) kisi
+  // modal dialog ke andar nahi toh inert. Ancestor chain par
+  // modal check nahi lagta, warna dialog ke andar ka control bhi
+  // body ancestor se inert ho jaata. Must stay identical across
+  // discover, discover meta, revalidate and browse-discover.
+  const modalCache = new Map();
+  const inertOf = function(el) {
+    let node = el;
+    let segmentStart = true;
+    for (let depth = 0; node && depth < 64; depth++) {
+      try {
+        if (node.hasAttribute && node.hasAttribute('inert')) return true;
+        if (segmentStart) {
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.nodeType === 9) {
+            let modals = modalCache.get(rootNode);
+            if (modals === undefined) {
+              modals = Array.from(rootNode.querySelectorAll('dialog:modal'));
+              modalCache.set(rootNode, modals);
+            }
+            if (modals.length &&
+                !modals.some(function(m) { return m.contains(node); })) {
+              return true;
+            }
+          }
+          segmentStart = false;
+        }
+      } catch (_) {}
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        node = rootNode.host; segmentStart = true; continue;
+      }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+      segmentStart = true;
+    }
+    return false;
+  };
+  // GEO-HIDDEN-01: geometry se gayab candidate -- transform
+  // scaleX(0)/scaleY(0)/scale(tiny) se rect ek dim <1px, ya
+  // far-above/far-left document (top:-10000, translateY(-10000);
+  // pehle sirf rect.right<-100 horizontal check tha, dono-dim-zero
+  // hi rukta tha). Document coord = rect + scroll, taaki scroll
+  // ke baad upar/left wala asal control bacha rahe; self/ancestor
+  // position:fixed ho toh viewport rect hi hisaab hai (scroll
+  // fixed ko document mein wapas nahi laata). Must stay identical
+  // across discover, discover meta, revalidate, browse-discover
+  // and the JS driver.
+  const geoHidden = function(el) {
+    try {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) return true;
+      if (rect.right >= -100 && rect.bottom >= -100) return false;
+      let node = el;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs && cs.position === 'fixed') {
+          return rect.right < -100 || rect.bottom < -100;
+        }
+        if (node.parentElement) { node = node.parentElement; continue; }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+        const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+        node = v2 ? v2.frameElement : null;
+      }
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const sx = view ? (view.scrollX || 0) : 0;
+      const sy = view ? (view.scrollY || 0) : 0;
+      return rect.right + sx < -100 || rect.bottom + sy < -100;
+    } catch (_) { return false; }
+  };
+
+  // TEXT-HIDDEN-01 + TEXT-HIDDEN-02 + TEXT-HIDDEN-03 +
+  // TEXT-HIDDEN-04: text paint gayab wala
+  // candidate bada box rakh kar bhi kuch paint nahi karta tha --
+  // naam ke saath invisible honeypot list hota tha. Channel:
+  // font-size:0, effective text fill alpha-0 (color /
+  // -webkit-text-fill-color transparent), same/near-colour camouflage
+  // (TEXT-HIDDEN-03: alpha-blended effective text rang ka
+  // WCAG contrast ratio background se < 1.25 aur max channel
+  // delta <= 40; 1.25 isliye ki grey-230/white 1.248 padhna
+  // namumkin hai par grey-225 1.308, black alpha .10 1.254
+  // aur asal halki UI #aaa 2.32 bachi rehti hai; delta guard
+  // hue-different equal-luminance text ko ghost nahi banata; effective background apna ya ancestor
+  // chain ka pehla opaque, bounded walk; gradient/image/
+  // semi-transparent background ancestor par composite
+  // (SEMI-GRADIENT-01), unknown layer fail-open, candidate
+  // visible rahega), aur bada negative text-indent jisse text
+  // box/clip/document se bahar chala jaye (Range rects se asal
+  // paint jagah, input par indent magnitude se), aur
+  // element/ancestor partial opacity (TEXT-HIDDEN-04:
+  // effective alpha = fill alpha * opacity product,
+  // filter:opacity() samet, composed ancestor chain; wahi
+  // ghostColor faisla, rescue paint bhi utna hi fade hota
+  // hai). Par sirf text
+  // gayab hona kaafi nahi: visible background-shape/border/
+  // outline/shadow, underline, text-shadow, ::before/::after
+  // content, placeholder, native widget paint, ya descendant
+  // icon/override text ho toh control asal mein dikhta hai, woh
+  // bacha rahega. Ancestor font/color inherit hokar el ke
+  // computed style mein hi dikhta hai. Must stay identical
+  // across discover, discover meta, revalidate, browse-discover
+  // and the JS driver.
+  const alphaZero = function(s) {
+    if (!s) return false;
+    const v = String(s).trim().toLowerCase();
+    if (v === 'transparent') return true;
+    let m = v.match(/^(?:rgba|hsla)\(([^)]*)\)$/);
+    if (m) {
+      const parts = m[1].split(',');
+      const a = parseFloat(parts[parts.length - 1]);
+      return isFinite(a) && a === 0;
+    }
+    m = v.match(/\/\s*([0-9.]+)%?\s*\)$/);
+    if (m) return parseFloat(m[1]) === 0;
+    return false;
+  };
+  // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+  // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+  // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+  // ghost fail-open leak hota tha (candidate + extract/label/
+  // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+  // bahar clamp. Must stay identical across all copies.
+  const parseColor = function(s) {
+    if (!s) return null;
+    const v = String(s).trim().toLowerCase();
+    if (v === 'transparent') return [0, 0, 0, 0];
+    const clamp255 = function(x) {
+      return Math.round(Math.min(255, Math.max(0, x)));
+    };
+    const gamma = function(c) {
+      return c <= 0.0031308 ? 12.92 * c :
+        1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    };
+    const fromLinear = function(r, g, b, a) {
+      return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+        clamp255(gamma(b) * 255), a];
+    };
+    const xyzToSrgb = function(x, y, z, a) {
+      return fromLinear(
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+    };
+    const num = function(tok, pctScale) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+      return n;
+    };
+    const hue = function(tok) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('turn') !== -1) n = n * 360;
+      else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+      else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+      return n * Math.PI / 180;
+    };
+    const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+    if (!m) return null;
+    const fn = m[1];
+    const slash = m[2].split('/');
+    const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+      .filter(function(x) { return x.length > 0; });
+    let alpha = 1;
+    const alphaTok = slash.length > 1 ? slash[1].trim() :
+      (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+        parts[3] : null);
+    if (alphaTok !== null && alphaTok !== '') {
+      alpha = num(alphaTok, 1);
+      if (alpha === null) return null;
+    }
+    if (fn === 'rgb' || fn === 'rgba') {
+      if (parts.length < 3) return null;
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        const n = num(parts[i], 255);
+        if (n === null) return null;
+        out.push(clamp255(n));
+      }
+      out.push(alpha);
+      return out;
+    }
+    if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+      if (parts.length < 3) return null;
+      const h = hue(parts[0]);
+      const s1 = num(parts[1], 1);
+      const s2 = num(parts[2], 1);
+      if (h === null || s1 === null || s2 === null) return null;
+      let r, g, b;
+      if (fn === 'hwb') {
+        const pure = [0, 1, 2].map(function(i) {
+          const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        });
+        const w = Math.min(1, Math.max(0, s1));
+        const bl = Math.min(1, Math.max(0, s2));
+        if (w + bl >= 1) {
+          const grey = w / (w + bl);
+          r = g = b = grey;
+        } else {
+          r = pure[0] * (1 - w - bl) + w;
+          g = pure[1] * (1 - w - bl) + w;
+          b = pure[2] * (1 - w - bl) + w;
+        }
+      } else {
+        const sat = Math.min(1, Math.max(0, s1));
+        const li = Math.min(1, Math.max(0, s2));
+        const a2 = sat * Math.min(li, 1 - li);
+        const f = function(n) {
+          const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        };
+        r = f(0); g = f(8); b = f(4);
+      }
+      return [clamp255(r * 255), clamp255(g * 255),
+        clamp255(b * 255), alpha];
+    }
+    if (fn === 'oklch' || fn === 'oklab') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 1);
+      let oa, ob;
+      if (fn === 'oklch') {
+        const C = num(parts[1], 0.4);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        oa = C * Math.cos(H); ob = C * Math.sin(H);
+      } else {
+        oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+      }
+      if (L === null || oa === null || ob === null) return null;
+      const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+      const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+      const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+      return fromLinear(
+        4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+        -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+        -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+        alpha);
+    }
+    if (fn === 'lab' || fn === 'lch') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 100);
+      let la, lb;
+      if (fn === 'lch') {
+        const C = num(parts[1], 150);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        la = C * Math.cos(H); lb = C * Math.sin(H);
+      } else {
+        la = num(parts[1], 125); lb = num(parts[2], 125);
+      }
+      if (L === null || la === null || lb === null) return null;
+      const fy = (L + 16) / 116;
+      const fx = fy + la / 500;
+      const fz = fy - lb / 200;
+      const finv = function(t) {
+        return t > 6 / 29 ? t * t * t :
+          3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+      };
+      const x50 = 0.96422 * finv(fx);
+      const y50 = finv(fy);
+      const z50 = 0.82521 * finv(fz);
+      return xyzToSrgb(
+        0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+        -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+        0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+        alpha);
+    }
+    if (fn === 'color') {
+      if (parts.length < 4) return null;
+      const space = parts[0];
+      const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+      if (c[0] === null || c[1] === null || c[2] === null) return null;
+      if (space === 'srgb') {
+        return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+          clamp255(c[2] * 255), alpha];
+      }
+      if (space === 'srgb-linear') {
+        return fromLinear(c[0], c[1], c[2], alpha);
+      }
+      const degamma = function(x) {
+        return x <= 0.04045 ? x / 12.92 :
+          Math.pow((x + 0.055) / 1.055, 2.4);
+      };
+      if (space === 'display-p3') {
+        const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+        return xyzToSrgb(
+          0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+          0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+          0.0451133819 * g + 1.0439443689 * b, alpha);
+      }
+      if (space === 'rec2020') {
+        const dg = function(x) {
+          const ax = Math.abs(x);
+          const lin = ax < 0.081 ? ax / 4.5 :
+            Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+          return x < 0 ? -lin : lin;
+        };
+        const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+        return xyzToSrgb(
+          0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+          0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+          0.0280726930 * g + 1.0609850577 * b, alpha);
+      }
+      // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+      // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+      // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+      // null par camo ghost fail-open leak hota tha.
+      if (space === 'xyz' || space === 'xyz-d65') {
+        return xyzToSrgb(c[0], c[1], c[2], alpha);
+      }
+      if (space === 'xyz-d50') {
+        return xyzToSrgb(
+          0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+          -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+          0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+          alpha);
+      }
+      if (space === 'a98-rgb') {
+        const dg98 = function(x) {
+          return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+        };
+        const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+        return xyzToSrgb(
+          0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+          0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+          0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+          alpha);
+      }
+      if (space === 'prophoto-rgb') {
+        const dgpp = function(x) {
+          return Math.abs(x) <= 0.03125 ? x / 16 :
+            (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+        };
+        const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+        const x50 = 0.7977667167 * r + 0.1351816932 * g +
+          0.0313473496 * b;
+        const y50 = 0.2880748285 * r + 0.7118352343 * g +
+          0.0000856539 * b;
+        const z50 = 0.8251651007 * b;
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      return null;
+    }
+    return null;
+  };
+  // TEXT-HIDDEN-03 ghost rang: fg ko bg par alpha-blend karke
+  // (effective = fg*alpha + bg*(1-alpha)) WCAG relative
+  // luminance contrast ratio < 1.25 aur blended max channel
+  // delta <= 40 toh paint background se alag padha hi nahi ja
+  // sakta. Threshold conservative hai: WCAG AA 4.5/3 se bahut
+  // neeche, asal low-contrast UI (#aaa/white 2.32, grey-200
+  // 1.67, black alpha .20 1.61) bachi rehti hai; boundary
+  // grey-230/white 1.248 ghost, grey-225 1.308 keep, black
+  // alpha .08 1.196 ghost, alpha .10 1.254 keep. Delta guard
+  // hue-different equal-luminance (red/green148 ratio ~1.0)
+  // ko bachaata hai. Same-rgb semi-transparent ka blended
+  // rang har alpha par bg hi hai, woh bhi yahin pakda jaata hai.
+  const ghostColor = function(fg, bg) {
+    if (!fg || !bg) return false;
+    if (fg.lo || bg.lo) {
+      const corners = function(c, alpha) {
+        if (!c.lo) return [c];
+        const out = [];
+        for (let i = 0; i < 8; i++) out.push([
+          (i & 1) ? c.hi[0] : c.lo[0],
+          (i & 2) ? c.hi[1] : c.lo[1],
+          (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+        return out;
+      };
+      const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+      const bgs = corners(bg, bg[3]);
+      for (let i = 0; i < fgs.length; i++) {
+        for (let j = 0; j < bgs.length; j++) {
+          if (!ghostColor(fgs[i], bgs[j])) return false;
+        }
+      }
+      return true;
+    }
+    const a = Math.min(1, Math.max(0, fg[3]));
+    const eff = [0, 1, 2].map(function(i) {
+      return fg[i] * a + bg[i] * (1 - a);
+    });
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(eff[i] - bg[i]) > 40) return false;
+    }
+    const lum = function(c) {
+      const f = function(v) {
+        v = v / 255;
+        return v <= 0.03928 ? v / 12.92 :
+          Math.pow((v + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+        0.0722 * f(c[2]);
+    };
+    const le = lum(eff);
+    const lb = lum(bg);
+    const hi = Math.max(le, lb);
+    const lo = Math.min(le, lb);
+    return (hi + 0.05) / (lo + 0.05) < 1.25;
+  };
+  const parentOf = function(node) {
+    let next = node.parentElement || null;
+    if (!next && node.getRootNode) {
+      try {
+        const root = node.getRootNode();
+        next = root && root.host ? root.host : null;
+      } catch (_) {}
+    }
+    if (!next) {
+      try {
+        const v = node.ownerDocument &&
+          node.ownerDocument.defaultView;
+        next = v ? v.frameElement : null;
+      } catch (_) {}
+    }
+    return next;
+  };
+  // TEXT-HIDDEN-04 effective opacity: element + composed
+  // ancestor chain (shadow host / frameElement samet, bounded
+  // 64) ke opacity aur filter:opacity() ka product. Descendant
+  // ancestor opacity cancel nahi kar sakta -- product hi asal
+  // paint alpha hai (opacity .05 ratio 1.117 ghost, .08 1.196
+  // ghost, product .3*.3=.09 1.225 ghost, .10 1.254 keep,
+  // .20 1.606 keep, .50 3.977 keep, black-on-white).
+  // Unknown/unparseable = fail-open (product 1, candidate
+  // visible), TEXT-HIDDEN-01 wala sabak: unknown !=
+  // transparent. Depth bound par partial product upper bound
+  // hai: ghost faisla tab bhi sahi, keep fail-open.
+  const scaledColor = function(c, scale) {
+  if (!c) return null;
+  const out = [c[0], c[1], c[2], c[3] * scale];
+  if (c.lo) {
+    out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * scale];
+    out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * scale];
+  }
+  return out;
+};
+  const filterOpacity = function(cs) {
+    try {
+      const f = String((cs && cs.filter) || 'none')
+        .trim().toLowerCase();
+      if (!f || f === 'none') return 1;
+      if (f.indexOf('url(') !== -1) return null;
+      let prod = 1;
+      const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+      let m;
+      while ((m = re.exec(f)) !== null) {
+        let v = parseFloat(m[1]);
+        if (!isFinite(v)) return null;
+        if (m[2] === '%') v = v / 100;
+        prod *= Math.min(1, Math.max(0, v));
+      }
+      return prod;
+    } catch (_) { return null; }
+  };
+  const opacityProduct = function(el, csOpt) {
+    let prod = 1;
+    let node = el;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      try {
+        const view = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        const cs = (node === el && csOpt) ? csOpt :
+          view.getComputedStyle(node);
+        const o = parseFloat(cs.opacity);
+        if (!isFinite(o)) return 1;
+        prod *= Math.min(1, Math.max(0, o));
+        const fo = filterOpacity(cs);
+        if (fo === null) return 1;
+        prod *= fo;
+        if (prod === 0) return 0;
+      } catch (_) { return 1; }
+      node = parentOf(node);
+    }
+    return prod;
+  };
+  // Unknown paint (image/native widget/unparseable rang) tabhi
+  // rescue hai jab scale par sabse zyada contrast wala paint
+  // (kala ya safed) background se ghost na ho; bg unknown ho
+  // toh fail-open visible.
+  const unknownPaintVisible = function(scale, bg) {
+    if (!bg) return true;
+    return !(ghostColor([0, 0, 0, scale], bg) &&
+      ghostColor([255, 255, 255, scale], bg));
+  };
+  // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+  // rang hai -- har layer gradient ho aur saare stops ek dusre
+  // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+  // background wahi rang hai (backgroundColor par composite
+  // samet, upar wali opaque layer neeche wali ko dhak deti
+  // hai). Transparent gradient ignore (false); asal multi-
+  // colour gradient, url()/image-set, chhota background-size
+  // ya unparseable stop unknown (null) -- fail-open.
+  const solidGradientBg = function(cs, el) {
+      // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+      // range hai. Multi-colour gradient / solid data-SVG /
+      // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+      // ghost tabhi jab text range ke har kone par camo ho
+      // (ghostColor range-aware hai). Partial patch (chhota
+      // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+      // patch ke bahar wala ancestor rang bhi range mein rahe --
+      // readable surround par text bacha rahega. Unknown image/
+      // unparseable stop ab bhi null fail-open.
+      try {
+        const img = String((cs && cs.backgroundImage) || 'none').trim();
+        if (!img || img === 'none') return false;
+        const splitTop = function(s) {
+          const out = [];
+          let depth = 0, start = 0, quote = '';
+          for (let p = 0; p < s.length; p++) {
+            const ch = s[p];
+            if (quote) {
+              if (ch === quote && s[p - 1] !== '\\') quote = '';
+            } else if (ch === '"' || ch === "'") quote = ch;
+            else if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            else if (ch === ',' && depth === 0) {
+              out.push(s.slice(start, p));
+              start = p + 1;
+            }
+          }
+          out.push(s.slice(start));
+          return out;
+        };
+        const mkRange = function(lo, hi) {
+          const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          r.lo = lo.slice();
+          r.hi = hi.slice();
+          return r;
+        };
+        const solidRange = function(c) { return mkRange(c, c); };
+        const unionRange = function(a, b) {
+          if (!a) return b;
+          if (!b) return a;
+          const lo = [], hi = [];
+          for (let i = 0; i < 4; i++) {
+            lo.push(Math.min(a.lo[i], b.lo[i]));
+            hi.push(Math.max(a.hi[i], b.hi[i]));
+          }
+          return mkRange(lo, hi);
+        };
+        const overRange = function(top, under) {
+          if (!under) return top;
+          if (top.lo[3] >= 1) return top;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [top.lo[ch], top.hi[ch]];
+            const ta = [top.lo[3], top.hi[3]];
+            const uv = [under.lo[ch], under.hi[ch]];
+            const ua = [under.lo[3], under.hi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+          hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+          return mkRange(lo, hi);
+        };
+        const named = {white:[255,255,255,1],black:[0,0,0,1],
+          red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+          yellow:[255,255,0,1],gray:[128,128,128,1],
+          grey:[128,128,128,1],silver:[192,192,192,1],
+          maroon:[128,0,0,1],purple:[128,0,128,1],
+          fuchsia:[255,0,255,1],lime:[0,255,0,1],
+          olive:[128,128,0,1],navy:[0,0,128,1],
+          teal:[0,128,128,1],aqua:[0,255,255,1],
+          orange:[255,165,0,1],transparent:[0,0,0,0]};
+        const anyColor = function(tok) {
+          const t = String(tok).trim().toLowerCase();
+          if (named[t]) return named[t].slice();
+          if (t[0] === '#') {
+            let h = t.slice(1);
+            if (h.length === 3 || h.length === 4) {
+              h = h.split('').map(function(x) { return x + x; }).join('');
+            }
+            if (h.length !== 6 && h.length !== 8) return null;
+            return [parseInt(h.slice(0, 2), 16),
+              parseInt(h.slice(2, 4), 16),
+              parseInt(h.slice(4, 6), 16),
+              h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+          }
+          return parseColor(t);
+        };
+        const svgRange = function(url) {
+          // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+          // paints (multi rect/circle/path..., gradient-fill stops,
+          // default kala fill, stroke) ka union rang-range; rect
+          // coverage (halves/viewBox-full samet) se alpha-lo, warna
+          // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+          // range mein rahe. Script/image/use/pattern/filter/mask/
+          // style/class/g-inheritance/currentColor/var unknown
+          // (null) -- fail-open, readable mix bacha rahega.
+          try {
+            const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+            if (!m) return null;
+            let svg = m[1];
+            if (/^[\s\S]{0,56};base64,/i.test(url)) {
+              svg = atob(svg.replace(/\s/g, ''));
+            } else {
+              svg = decodeURIComponent(svg);
+            }
+            if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+            const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+            if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+            if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+            const attr = function(tag, name) {
+              const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+              return am ? am[1].trim() : null;
+            };
+            const styleVal = function(tag, name) {
+              const style = attr(tag, 'style') || '';
+              const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+              return sm ? sm[1].trim() : null;
+            };
+            const pick = function(tag, name) {
+              const v = styleVal(tag, name);
+              return v !== null ? v : attr(tag, name);
+            };
+            const opOf = function(tag, name) {
+              const v = pick(tag, name);
+              if (v === null) return 1;
+              const n = parseFloat(v);
+              if (!isFinite(n)) return -1;
+              return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+            };
+            const paint = function(value, mul) {
+              // Rangon ki list, [] = paint nahi, null = unknown.
+              if (value === null) value = 'black';
+              const v = String(value).trim();
+              if (/^none$/i.test(v)) return [];
+              if (/var\(|currentColor/i.test(v)) return null;
+              const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+              if (um) {
+                const gre = new RegExp(
+                  '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                  um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                const gm = svg.match(gre);
+                if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                if (!stops.length) return null;
+                const out = [];
+                for (let i = 0; i < stops.length; i++) {
+                  if (/\bclass\s*=/i.test(stops[i])) return null;
+                  const so = opOf(stops[i], 'stop-opacity');
+                  if (so < 0) return null;
+                  const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                  if (!sc || sc.length !== 1) return null;
+                  out.push(sc[0]);
+                }
+                return out;
+              }
+              if (/^url\(/i.test(v)) return null;
+              const c = anyColor(v);
+              if (!c) return null;
+              c[3] *= mul;
+              return [c];
+            };
+            const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+              .map(parseFloat);
+            const hasVb = vb.length === 4 && vb.every(isFinite) &&
+              vb[2] > 0 && vb[3] > 0;
+            const shapes = svg.match(
+              /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+            if (!shapes.length) return false;
+            if (shapes.length > 256) return null;
+            let acc = null;
+            const covRects = [];
+            for (let i = 0; i < shapes.length; i++) {
+              const tag = shapes[i];
+              const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+              if (/\bclass\s*=/i.test(tag)) return null;
+              const style = attr(tag, 'style') || '';
+              if (/var\(/i.test(style)) return null;
+              if (/display\s*:\s*none/i.test(style) ||
+                  /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                  /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                continue;
+              }
+              const op = opOf(tag, 'opacity');
+              const fo = opOf(tag, 'fill-opacity');
+              const so = opOf(tag, 'stroke-opacity');
+              if (op < 0 || fo < 0 || so < 0) return null;
+              const fills = paint(pick(tag, 'fill'), op * fo);
+              if (fills === null) return null;
+              let colors = fills.slice();
+              const stroke = pick(tag, 'stroke');
+              if (stroke !== null) {
+                const sc = paint(stroke, op * so);
+                if (sc === null) return null;
+                colors = colors.concat(sc);
+              }
+              for (let j = 0; j < colors.length; j++) {
+                acc = unionRange(acc, solidRange(colors[j]));
+              }
+              // Rect coverage: geometry % ya viewBox units mein ho,
+              // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+              if (kind === 'rect' && fills.length &&
+                  !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                  !(parseFloat(attr(tag, 'rx')) > 0) &&
+                  !(parseFloat(attr(tag, 'ry')) > 0)) {
+                const axis = function(v, origin, span) {
+                  if (v === null) return null;
+                  const t = String(v).trim();
+                  const n = parseFloat(t);
+                  if (!isFinite(n)) return null;
+                  if (n === 0) return 0;
+                  if (/%$/.test(t)) return n;
+                  if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                    return (n - origin) / span * 100;
+                  }
+                  return null;
+                };
+                const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                const w = axis(attr(tag, 'width'), 0, vb[2]);
+                const h = axis(attr(tag, 'height'), 0, vb[3]);
+                // width/height % wahi hai; units mein span se % banta
+                // hai lekin origin ghataana galat hoga -- axis() width
+                // par origin 0 deta hai, isliye w/h seedha % hai.
+                if (x !== null && y !== null && w !== null && h !== null &&
+                    w > 0 && h > 0) {
+                  let minA = 1;
+                  for (let j = 0; j < fills.length; j++) {
+                    if (fills[j][3] < minA) minA = fills[j][3];
+                  }
+                  covRects.push([x, y, x + w, y + h, minA]);
+                }
+              }
+            }
+            if (!acc) return false;
+            let coverAlpha = 0;
+            if (covRects.length) {
+              const xs = [0, 100], ys = [0, 100];
+              for (let i = 0; i < covRects.length; i++) {
+                xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+              }
+              const uniq = function(a) {
+                return a.sort(function(p, q) { return p - q; })
+                  .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+              };
+              const ux = uniq(xs), uy = uniq(ys);
+              if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                coverAlpha = 1;
+                for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                  for (let yi = 0; yi + 1 < uy.length; yi++) {
+                    const cx = (ux[xi] + ux[xi + 1]) / 2;
+                    const cy = (uy[yi] + uy[yi + 1]) / 2;
+                    let best = 0;
+                    for (let i = 0; i < covRects.length; i++) {
+                      const r = covRects[i];
+                      if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                          cy <= r[3] && r[4] > best) best = r[4];
+                    }
+                    if (best < coverAlpha) coverAlpha = best;
+                    if (coverAlpha === 0) break;
+                  }
+                }
+              }
+            }
+            if (coverAlpha > 0 && hasVb) {
+              // viewBox letterbox (preserveAspectRatio meet) par
+              // viewport ke bahar transparent band rehta hai; aspect
+              // match ya background-size cover ho tabhi daava rakho.
+              const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                .trim().toLowerCase();
+              const bgSize = String((cs && cs.backgroundSize) || '');
+              if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                let okAspect = false;
+                try {
+                  if (el && el.getBoundingClientRect) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                      okAspect = Math.abs(
+                        (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                    }
+                  }
+                } catch (_) {}
+                if (!okAspect) coverAlpha = 0;
+              }
+            }
+            acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+            acc.lo[3] = coverAlpha;
+            if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+            return acc;
+          } catch (_) { return null; }
+        };
+        const layerRange = function(t) {
+          t = t.trim();
+          if (!t || t === 'none') return false;
+          let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+          if (m) {
+            const cands = splitTop(m[1]);
+            let acc = null;
+            for (let i = 0; i < cands.length; i++) {
+              let cand = cands[i].trim()
+                .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                .replace(/\s+type\([^)]*\)\s*$/i, '')
+                .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                .trim();
+              if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+              const r = layerRange(cand);
+              if (r === null) return null;
+              if (r) acc = unionRange(acc, r);
+            }
+            return acc || null;
+          }
+          m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+          if (m) {
+            const parts = splitTop(m[1]);
+            if (parts.length < 2) return null;
+            const a = layerRange(parts[0]);
+            const b = layerRange(parts[1]);
+            if (!a || !b) return null;
+            return unionRange(a, b);
+          }
+          m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+          if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+          m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+          if (!m) return null;
+          if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+          const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+          if (!toks.length) return null;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ti = 0; ti < toks.length; ti++) {
+            const c = anyColor(toks[ti]);
+            if (!c) return null;
+            for (let ch = 0; ch < 4; ch++) {
+              if (c[ch] < lo[ch]) lo[ch] = c[ch];
+              if (c[ch] > hi[ch]) hi[ch] = c[ch];
+            }
+          }
+          const r = mkRange(lo, hi);
+          r.isGradient = true;
+          return r;
+        };
+        const listAt = function(s, i) {
+          const parts = splitTop(String(s || ''));
+          return (parts[i % parts.length] || '').trim().toLowerCase();
+        };
+        const covers = function(li, range) {
+          const size = listAt(cs.backgroundSize || 'auto', li);
+          const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+          const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+          const rt = repeat.split(/\s+/);
+          let repX = false, repY = false;
+          if (repeat === 'repeat' || repeat === 'space' ||
+              repeat === 'round') { repX = repY = true; }
+          else if (repeat === 'repeat-x') repX = true;
+          else if (repeat === 'repeat-y') repY = true;
+          else if (rt.length === 2) {
+            repX = rt[0] !== 'no-repeat';
+            repY = rt[1] !== 'no-repeat';
+          } else if (repeat !== 'no-repeat') return null;
+          if (size === 'cover') return true;
+          if (size === 'contain' && range.isGradient) return true;
+          let areaW = 0, areaH = 0;
+          if (el && el.getBoundingClientRect) {
+            const rect = el.getBoundingClientRect();
+            areaW = rect.width;
+            areaH = rect.height;
+            const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+            if (origin === 'padding-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0);
+            } else if (origin === 'content-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0) +
+                (parseFloat(cs.paddingLeft) || 0) +
+                (parseFloat(cs.paddingRight) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0) +
+                (parseFloat(cs.paddingTop) || 0) +
+                (parseFloat(cs.paddingBottom) || 0);
+            }
+          }
+          const st = size.split(/\s+/);
+          const posT = pos.split(/\s+/);
+          const axis = function(tok, area, rep, posTok) {
+            if (!tok || tok === 'auto') {
+              return !!(range.isGradient || range.svgFill || rep);
+            }
+            if (tok === 'cover') return true;
+            if (tok === 'contain') return !!range.isGradient;
+            let sizePx = null;
+            if (/%$/.test(tok)) {
+              if (!(area > 0)) {
+                return parseFloat(tok) >= 100 && rep === false ?
+                  true : (rep || parseFloat(tok) >= 100);
+              }
+              sizePx = parseFloat(tok) / 100 * area;
+            } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+            else return null;
+            if (!(sizePx > 0)) return false;
+            if (rep) return true;
+            if (!(area > 0)) return false;
+            let off = 0;
+            if (posTok && /%$/.test(posTok)) {
+              off = (area - sizePx) * parseFloat(posTok) / 100;
+            } else if (posTok && /px$/.test(posTok)) {
+              off = parseFloat(posTok);
+            }
+            return off <= 0.5 && off + sizePx >= area - 0.5;
+          };
+          const cx = axis(st[0], areaW, repX, posT[0]);
+          const cy = axis(st.length > 1 ? st[1] : 'auto',
+            areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+          if (cx === null || cy === null) return null;
+          return cx && cy;
+        };
+        const layers = splitTop(img);
+        let acc = null;
+        for (let li = 0; li < layers.length; li++) {
+          const range = layerRange(layers[li]);
+          if (range === false) continue;
+          if (!range) return null;
+          const cov = covers(li, range);
+          if (cov === null) return null;
+          if (!cov) range.lo[3] = 0;
+          acc = acc ? overRange(acc, range) : range;
+          if (acc.lo[3] >= 0.999) {
+            acc.lo[3] = 1;
+            acc.hi[3] = 1;
+            acc[3] = 1;
+            return acc;
+          }
+        }
+        if (!acc || acc.hi[3] === 0) return false;
+        const bgc = parseColor(cs.backgroundColor);
+        if (!bgc) return null;
+        if (bgc[3] === 0) return acc;
+        return overRange(acc, solidRange(bgc));
+      } catch (_) { return null; }
+    }
+  const paintVisible = function(cs, scale, eff, anc, el) {
+    // TEXT-HIDDEN-04: faded paint ka rescue rang-aware hai;
+    // scale 1 par purana hisaab bilkul waisa hi.
+    if (scale !== undefined && scale < 1) {
+      return camoPaintVisible(cs, eff, anc, scale, el);
+    }
+    try {
+      const gradBg = (cs.backgroundImage &&
+          cs.backgroundImage !== 'none') ?
+        solidGradientBg(cs, el) : false;
+      if (gradBg === null) return true;
+      if (gradBg && (gradBg.hi ? gradBg.hi[3] : gradBg[3]) > 0) {
+        const clipBg = String(cs.webkitBackgroundClip ||
+          cs.backgroundClip || '').toLowerCase() === 'text';
+        if (!clipBg || !anc ||
+            !ghostColor(scaledColor(gradBg,
+              scale === undefined ? 1 : scale), anc)) return true;
+      } else if (!alphaZero(cs.backgroundColor)) return true;
+      const sides = ['Top', 'Right', 'Bottom', 'Left'];
+      for (let i = 0; i < 4; i++) {
+        const w = parseFloat(cs['border' + sides[i] + 'Width']);
+        const st = cs['border' + sides[i] + 'Style'];
+        if (w > 0 && st !== 'none' && st !== 'hidden' &&
+            !alphaZero(cs['border' + sides[i] + 'Color'])) return true;
+      }
+      if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none' &&
+          cs.outlineStyle !== 'hidden' && !alphaZero(cs.outlineColor)) {
+        return true;
+      }
+      if (cs.boxShadow && cs.boxShadow !== 'none') return true;
+    } catch (_) {}
+    return false;
+  };
+  // Camouflage mein shape tabhi visible hai jab woh effective /
+  // peeche wale background se alag rang ka ho; anc null (unknown
+  // peeche) par fail-open visible maano.
+  const camoPaintVisible = function(cs, eff, anc, scale, el) {
+    const sc = scale === undefined ? 1 : scale;
+    try {
+      let gradBg = false;
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') {
+        gradBg = solidGradientBg(cs, el);
+        if (gradBg === null) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+        if (gradBg && (gradBg.hi ? gradBg.hi[3] : gradBg[3]) > 0 &&
+            (!anc || !ghostColor(scaledColor(gradBg, sc), anc))) {
+          return true;
+        }
+      }
+      if (!gradBg) {
+        const bg = parseColor(cs.backgroundColor);
+        if (bg && bg[3] > 0 &&
+            (!anc || !ghostColor(scaledColor(bg, sc), anc))) {
+          return true;
+        }
+        if (!bg && cs.backgroundColor &&
+            !alphaZero(cs.backgroundColor)) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      const sides = ['Top', 'Right', 'Bottom', 'Left'];
+      for (let i = 0; i < 4; i++) {
+        const w = parseFloat(cs['border' + sides[i] + 'Width']);
+        const st = cs['border' + sides[i] + 'Style'];
+        if (!(w > 0 && st !== 'none' && st !== 'hidden')) continue;
+        const bc = parseColor(cs['border' + sides[i] + 'Color']);
+        if (bc && bc[3] > 0 &&
+            !(ghostColor(scaledColor(bc, sc), eff) && anc &&
+              ghostColor(scaledColor(bc, sc), anc))) {
+          return true;
+        }
+        if (!bc && !alphaZero(cs['border' + sides[i] + 'Color'])) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none' &&
+          cs.outlineStyle !== 'hidden') {
+        const oc = parseColor(cs.outlineColor);
+        if (oc && oc[3] > 0 &&
+            (!anc || !ghostColor(scaledColor(oc, sc), anc))) {
+          return true;
+        }
+        if (!oc && !alphaZero(cs.outlineColor)) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      if (cs.boxShadow && cs.boxShadow !== 'none') {
+        if (sc >= 1) return true;
+        const sm = String(cs.boxShadow).match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+        const shc = sm ? parseColor(sm[0]) : null;
+        if (shc ? (shc[3] > 0 &&
+              !ghostColor(scaledColor(shc, sc), anc || eff)) :
+            unknownPaintVisible(sc, anc || eff)) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+  // Effective background: apna layer peeche wale ancestor
+  // composite par (SEMI-GRADIENT-01, bounded 64). Unknown
+  // layer (multi-colour/url/unparseable) semi ke neeche ho
+  // toh unknown (null) -- fail-open.
+  const effectiveBg = function(el, cs, view) {
+    // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+    // transparent backgroundColor par, ya semi bgColor)
+    // ancestor chain par composite hota hai -- pehle semi
+    // par null (fail-open) tha aur composite-rang camo text
+    // leak hota tha. Unknown layer (multi-colour/url/
+    // unparseable) semi ke neeche ho toh ab bhi null
+    // fail-open; opaque apna ho toh anc unknown null.
+    // eff = apna layer anc (peeche wala composite) par;
+    // apna transparent ho toh eff = anc. Koi opaque na
+    // mile toh default canvas: light mein safed, dark
+    // mein unknown. Bounded walk 64.
+        const over = function(top, under) {
+          const tlo = top.lo || top, thi = top.hi || top;
+          if (tlo[3] >= 1) return top;
+          if (!under) return null;
+          const ulo = under.lo || under, uhi = under.hi || under;
+          const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+            const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+          hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+          const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          out.lo = lo;
+          out.hi = hi;
+          return out;
+        };
+    const ovParse = parseColor;
+    const ovSolid = solidGradientBg;
+    const ovOpacity = opacityProduct;
+    const ovParent = parentOf;
+    const ovStyle = function(node) {
+      try {
+        const v = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        return v.getComputedStyle(node);
+      } catch (_) { return null; }
+    };
+    // GHOST-OVERLAP-01: effective background sirf ancestor
+    // chain nahi hai -- candidate ke peeche paint hone wala
+    // non-ancestor element (absolute sibling overlay, negative
+    // z-index, pointer-events:none samet) asal background hai.
+    // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+    // 8 text rect): peeche wale painted layer cell-coverage se
+    // composite hote hain (halves/partial samet; partial par
+    // ancestor rang union mein rehta hai isliye readable hissa
+    // bacha rehta hai), paint order elementsFromPoint stack se,
+    // pointer-events:none / viewport-bahar par sibling z-index/
+    // DOM fallback se. Unknown peeche paint (raster/external
+    // image, transform, clip-path, filter) cell mein dikhe toh
+    // null fail-open; order unknown (non-sibling pe-none,
+    // shadow/frame paar) layer ignore = purana fail-open.
+    // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+    // naapa jaata hai -- har text-rect cell mein front
+    // composite alpha lo >= 0.98 ho toh text occluded
+    // (result par occluded flag), partial/semi readable/
+    // unknown-alpha (raster/external) front fail-open keep.
+    const overlapAdjust = function(el, anc) {
+      try {
+        if (!el || el.nodeType !== 1) return anc;
+        const doc = el.ownerDocument;
+        if (!doc) return anc;
+        const view = doc.defaultView || window;
+        const er = el.getBoundingClientRect();
+        if (!(er.width > 0) || !(er.height > 0)) return anc;
+        let targets = [];
+        let targetsTruncated = false;
+        try {
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length && targets.length < 8; i++) {
+            const r = rects[i];
+            if (r.width > 0 && r.height > 0) targets.push(r);
+          }
+        if (rects.length > 8) targetsTruncated = true;
+        } catch (_) {}
+        if (!targets.length) targets = [er];
+        const root = el.getRootNode ? el.getRootNode() : doc;
+        const cache = effectiveBg.__ovCache || (effectiveBg.__ovCache = new WeakMap());
+        let list = cache.get(root);
+        if (list === undefined) {
+          list = null;
+          const all = root.querySelectorAll ?
+            root.querySelectorAll('*') : [];
+          if (all.length <= 6000) {
+            list = [];
+            for (let i = 0; i < all.length; i++) {
+              const o = all[i];
+              try {
+                const r = o.getBoundingClientRect();
+                if (!(r.width > 0) || !(r.height > 0)) continue;
+                const cs = ovStyle(o);
+                if (!cs || cs.display === 'none' ||
+                    cs.visibility === 'hidden' ||
+                    cs.visibility === 'collapse') continue;
+                const hasImg = cs.backgroundImage &&
+                  cs.backgroundImage !== 'none';
+                const bgc = ovParse(cs.backgroundColor);
+                if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                let unknown = false;
+                if (cs.transform && cs.transform !== 'none') {
+                  unknown = true;
+                }
+                if (cs.clipPath && cs.clipPath !== 'none') {
+                  unknown = true;
+                }
+                const filt = String(cs.filter || 'none')
+                  .trim().toLowerCase();
+                if (filt && filt !== 'none' &&
+                    filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                  unknown = true;
+                }
+                let radius = 0;
+                const rads = [cs.borderTopLeftRadius,
+                  cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                  cs.borderBottomLeftRadius];
+                for (let k = 0; k < 4; k++) {
+                  const v = parseFloat(rads[k]);
+                  if (isFinite(v) && v > radius) radius = v;
+                }
+                list.push({ o: o, r: r, cs: cs,
+                  unknown: unknown, radius: radius });
+              } catch (_) {}
+            }
+          }
+          cache.set(root, list);
+        }
+        if (!list || list.length > 2000) return anc;
+        const ancSet = new Set();
+        let p = ovParent(el);
+        for (let d = 0; d < 64 && p; d++) {
+          ancSet.add(p);
+          p = ovParent(p);
+        }
+        const layerOf = function(en) {
+          if (en.unknown) return null;
+          let c = null;
+          try {
+            c = ovParse(en.cs.backgroundColor);
+            if (en.cs.backgroundImage &&
+                en.cs.backgroundImage !== 'none') {
+              const g = ovSolid(en.cs, en.o);
+              if (g === null) return null;
+              if (g) c = g;
+            }
+          } catch (_) { return null; }
+          if (!c) return null;
+          const prod = ovOpacity(en.o, en.cs);
+          if (!(prod > 0)) return false;
+          if (prod >= 1) return c;
+          const out = [c[0], c[1], c[2], c[3] * prod];
+          if (c.lo) {
+            out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+            out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+          }
+          return out;
+        };
+        const layerKey = function(cs) {
+          const zn = (!cs || cs.zIndex === 'auto' ||
+            cs.zIndex === undefined || cs.zIndex === null) ?
+            null : parseInt(cs.zIndex, 10);
+          const pos = cs ? cs.position : 'static';
+          if (pos !== 'static' && zn !== null && isFinite(zn) &&
+              zn < 0) return [-1, zn];
+          if (pos === 'static') return [0, 0];
+          if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+          return [1, 0];
+        };
+        const elKey = layerKey(ovStyle(el));
+        const stackIdx = function(t) {
+          const cx = (t.left + t.right) / 2;
+          const cy = (t.top + t.bottom) / 2;
+          if (!(cx >= 0 && cy >= 0 &&
+              cx <= (view.innerWidth || 0) &&
+              cy <= (view.innerHeight || 0))) return null;
+          try {
+            return (root.elementsFromPoint ? root : doc)
+              .elementsFromPoint(cx, cy);
+          } catch (_) { return null; }
+        };
+        const orderOf = function(en, stack) {
+          if (stack) {
+            let ei = -1;
+            let oi = -1;
+            for (let i = 0; i < stack.length; i++) {
+              if (oi < 0 && stack[i] === en.o) oi = i;
+              if (ei < 0 && (stack[i] === el ||
+                  (el.contains && el.contains(stack[i])))) ei = i;
+            }
+            if (ei >= 0 && oi >= 0) {
+              return oi > ei ? 'behind' : 'front';
+            }
+          }
+          if (!en.o.parentNode ||
+              en.o.parentNode !== el.parentNode) return 'unknown';
+          const ok = layerKey(en.cs);
+          if (ok[0] !== elKey[0]) {
+            return ok[0] < elKey[0] ? 'behind' : 'front';
+          }
+          if (ok[0] === 0) return 'behind';
+          if (ok[1] !== elKey[1]) {
+            return ok[1] < elKey[1] ? 'behind' : 'front';
+          }
+          return (en.o.compareDocumentPosition(el) & 4) ?
+            'behind' : 'front';
+        };
+        let union = null;
+        let anyBehind = false;
+        let occludedAll = !targetsTruncated;
+        let behindUnknown = false;
+        const unionInto = function(c) {
+          const lo = c.lo || c;
+          const hi = c.hi || c;
+          if (!union) {
+            union = [c[0], c[1], c[2], c[3]];
+            union.lo = [lo[0], lo[1], lo[2], lo[3]];
+            union.hi = [hi[0], hi[1], hi[2], hi[3]];
+            return;
+          }
+          for (let ch = 0; ch < 4; ch++) {
+            if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+            if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+            union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+          }
+        };
+        for (let ti = 0; ti < targets.length; ti++) {
+          const t = targets[ti];
+          const stack = stackIdx(t);
+          const layers = [];
+          const frontLayers = [];
+          for (let i = 0; i < list.length; i++) {
+            const en = list[i];
+            if (en.o === el || ancSet.has(en.o)) continue;
+            if (el.contains && el.contains(en.o)) continue;
+            const rr = {
+              left: en.r.left + en.radius,
+              right: en.r.right - en.radius,
+              top: en.r.top + en.radius,
+              bottom: en.r.bottom - en.radius
+            };
+            if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+            if (rr.right <= t.left || rr.left >= t.right ||
+                rr.bottom <= t.top || rr.top >= t.bottom) continue;
+            const ord = orderOf(en, stack);
+            if (ord !== 'behind' && ord !== 'front') continue;
+            const c = layerOf(en);
+            if (c === false) continue;
+            if (ord === 'front' && c === null) continue;
+            let si = -1;
+            if (stack) {
+              for (let s = 0; s < stack.length; s++) {
+                if (stack[s] === en.o) { si = s; break; }
+              }
+            }
+            if (ord === 'front') {
+              frontLayers.push({ en: en, rr: rr, c: c, si: si });
+            } else {
+              layers.push({ en: en, rr: rr, c: c, si: si });
+            }
+            if (layers.length + frontLayers.length > 16) return anc;
+          }
+          if (!layers.length && !frontLayers.length) {
+            occludedAll = false;
+            if (anc) unionInto(anc);
+            continue;
+          }
+          if (layers.length) anyBehind = true;
+          layers.sort(function(a, b) {
+            if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+            const ka = layerKey(a.en.cs);
+            const kb = layerKey(b.en.cs);
+            if (ka[0] !== kb[0]) return kb[0] - ka[0];
+            if (ka[1] !== kb[1]) return kb[1] - ka[1];
+            return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+              1 : -1;
+          });
+          const xs = [t.left, t.right];
+          const ys = [t.top, t.bottom];
+          const allLayers = layers.concat(frontLayers);
+          for (let i = 0; i < allLayers.length; i++) {
+            const rr = allLayers[i].rr;
+            xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+            xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+          }
+          const uniq = function(a) {
+            a.sort(function(x, y) { return x - y; });
+            return a.filter(function(v, i) {
+              return i === 0 || v - a[i - 1] > 0.01;
+            });
+          };
+          const ux = uniq(xs);
+          const uy = uniq(ys);
+          if (ux.length > 18 || uy.length > 18) return anc;
+          for (let xi = 0; xi + 1 < ux.length; xi++) {
+            for (let yi = 0; yi + 1 < uy.length; yi++) {
+              const cx = (ux[xi] + ux[xi + 1]) / 2;
+              const cy = (uy[yi] + uy[yi + 1]) / 2;
+              let acc = anc;
+              for (let i = layers.length - 1; i >= 0; i--) {
+                const rr = layers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const c = layers[i].c;
+                if (c === null) {
+                  acc = null;
+                } else if (!acc) {
+                  if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                } else {
+                  acc = over(c, acc);
+                }
+              }
+              if (!acc) behindUnknown = true;
+              else unionInto(acc);
+              let remain = 1;
+              for (let i = 0; i < frontLayers.length; i++) {
+                const rr = frontLayers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const fc = frontLayers[i].c;
+                remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+              }
+              if (1 - remain < 0.98) occludedAll = false;
+            }
+          }
+        }
+        if (occludedAll) {
+          const base = (anyBehind && union) ? union :
+            (anc || [0, 0, 0, 1]);
+          const out = [base[0], base[1], base[2], base[3]];
+          if (base.lo) {
+            out.lo = base.lo.slice();
+            out.hi = base.hi.slice();
+          }
+          out.occluded = true;
+          return out;
+        }
+        if (behindUnknown) return null;
+        return anyBehind ? union : anc;
+      } catch (_) { return anc; }
+    };
+    const layers = [];
+    let node = el;
+    let ncs = cs;
+    let behind = null;
+    let exhausted = false;
+    let stoppedUnknown = false;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      let c = null;
+      let unknown = false;
+      try {
+        c = parseColor(ncs.backgroundColor);
+        if (ncs.backgroundImage &&
+            ncs.backgroundImage !== 'none') {
+          const gradBg = solidGradientBg(ncs, node);
+          if (gradBg === null) unknown = true;
+          else if (gradBg) c = gradBg;
+        }
+      } catch (_) { unknown = true; }
+      if (unknown || !c) { stoppedUnknown = true; break; }
+      layers.push(c);
+      if (layers.length > 1 && (c.lo ? c.lo[3] : c[3]) >= 1) {
+        exhausted = true;
+        break;
+      }
+      node = parentOf(node);
+      if (node) {
+        try { ncs = view.getComputedStyle(node); } catch (_) {
+          stoppedUnknown = true;
+          break;
+        }
+      }
+    }
+    if (!layers.length) return null;
+    if (!exhausted && !stoppedUnknown && !node) {
+      let scheme = '';
+      try {
+        scheme = String(view.getComputedStyle(
+          view.document.documentElement).colorScheme || '');
+      } catch (_) {}
+      const darkOnly = scheme.indexOf('dark') !== -1 &&
+        scheme.indexOf('light') === -1;
+      behind = darkOnly ? null : [255, 255, 255, 1];
+    }
+    let anc = behind;
+    for (let i = layers.length - 1; i >= 1; i--) {
+      anc = over(layers[i], anc);
+    }
+    anc = overlapAdjust(el, anc);
+    if (anc && anc.occluded) {
+      return { eff: anc, anc: anc, occluded: true };
+    }
+    if ((layers[0].hi ? layers[0].hi[3] : layers[0][3]) === 0) {
+      return anc ? { eff: anc, anc: anc } : null;
+    }
+    const eff = over(layers[0], anc);
+    return eff ? { eff: eff, anc: anc } : null;
+  };
+  const indentGhost = function(el, cs, view) {
+    try {
+      if (el.tagName === 'TEXTAREA') return false;
+      const indent = parseFloat(cs.textIndent);
+      if (!isFinite(indent) || indent >= 0) return false;
+      const rect = el.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return false;
+      if (el.tagName === 'INPUT') {
+        const txt = String(el.value || '') +
+          String(el.getAttribute && el.getAttribute('placeholder') || '');
+        const est = txt.length * (parseFloat(cs.fontSize) || 0);
+        return indent <= -(rect.width + est);
+      }
+      const doc = el.ownerDocument;
+      const de = doc && doc.documentElement;
+      const sx = view.scrollX || 0;
+      const sy = view.scrollY || 0;
+      const docW = Math.max((de && de.scrollWidth) || 0,
+        view.innerWidth || 0);
+      const docH = Math.max((de && de.scrollHeight) || 0,
+        view.innerHeight || 0);
+      let clip = {
+        left: -sx, top: -sy,
+        right: docW > 0 ? docW - sx : Infinity,
+        bottom: docH > 0 ? docH - sy : Infinity
+      };
+      let node = el;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        let ncs = node === el ? cs : null;
+        try { ncs = ncs || view.getComputedStyle(node); } catch (_) {
+          break;
+        }
+        const clipX = ncs.overflowX === 'hidden' ||
+          ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+          ncs.overflowX === 'scroll';
+        const clipY = ncs.overflowY === 'hidden' ||
+          ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+          ncs.overflowY === 'scroll';
+        if (clipX || clipY) {
+          const nr = node.getBoundingClientRect();
+          if (clipX) {
+            clip.left = Math.max(clip.left, nr.left);
+            clip.right = Math.min(clip.right, nr.right);
+          }
+          if (clipY) {
+            clip.top = Math.max(clip.top, nr.top);
+            clip.bottom = Math.min(clip.bottom, nr.bottom);
+          }
+        }
+        node = parentOf(node);
+      }
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      const rects = range.getClientRects();
+      let any = false;
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (r.width === 0 && r.height === 0) continue;
+        any = true;
+        if (r.right > clip.left && r.left < clip.right &&
+            r.bottom > clip.top && r.top < clip.bottom) return false;
+      }
+      return any;
+    } catch (_) { return false; }
+  };
+  const textGhost = function(el, csOpt) {
+    try {
+      const tag = el.tagName;
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const cs = csOpt || view.getComputedStyle(el);
+      const opProd = opacityProduct(el, cs);
+      const faded = opProd < 1;
+      const font0 = parseFloat(cs.fontSize) === 0;
+      const fillStr = cs.webkitTextFillColor || cs.color;
+      const fill0 = alphaZero(fillStr);
+      const fill = parseColor(fillStr);
+      const bgInfo = effectiveBg(el, cs, view);
+      if (bgInfo && bgInfo.occluded) return true;
+      const camo = !!(!font0 && !fill0 && fill && fill[3] > 0 &&
+        bgInfo && ghostColor(scaledColor(fill, opProd), bgInfo.eff));
+      const indent = indentGhost(el, cs, view);
+      // Native paint (canvas/img/select/checkbox...) ka rang
+      // unknown hai: faded tabhi ghost jab sabse zyada
+      // contrast wala paint bhi eff aur anc dono par ghost ho.
+      const nativeFade = !!(faded && bgInfo &&
+        !unknownPaintVisible(opProd, bgInfo.eff) &&
+        !unknownPaintVisible(opProd, bgInfo.anc || bgInfo.eff));
+      if (!font0 && !fill0 && !camo && !indent && !nativeFade) {
+        return false;
+      }
+      const nativeTag = ['CANVAS', 'IMG', 'VIDEO', 'IFRAME',
+        'EMBED', 'OBJECT', 'svg', 'SELECT'].indexOf(tag) !== -1;
+      let nativeInput = false;
+      if (tag === 'INPUT') {
+        const t = String(el.getAttribute('type') || 'text').toLowerCase();
+        nativeInput = ['checkbox', 'radio', 'range', 'color',
+          'file', 'date', 'time', 'month', 'week',
+          'datetime-local'].indexOf(t) !== -1;
+      }
+      if ((nativeTag || nativeInput) && !nativeFade) return false;
+      const eff = bgInfo ? bgInfo.eff : null;
+      const anc = bgInfo ? bgInfo.anc : null;
+      const docVisible = function(r) {
+        try {
+          const de = el.ownerDocument &&
+            el.ownerDocument.documentElement;
+          const docW = Math.max((de && de.scrollWidth) || 0,
+            view.innerWidth || 0);
+          const docH = Math.max((de && de.scrollHeight) || 0,
+            view.innerHeight || 0);
+          if (!(docW > 0) || !(docH > 0)) return true;
+          return r.right > -(view.scrollX || 0) &&
+            r.bottom > -(view.scrollY || 0) &&
+            r.left < docW - (view.scrollX || 0) &&
+            r.top < docH - (view.scrollY || 0);
+        } catch (_) { return true; }
+      };
+      const visiblePaint = function(mode) {
+        if (mode === 'camo' ?
+            camoPaintVisible(cs, eff, anc, opProd, el) :
+            paintVisible(cs, opProd, eff, anc, el)) return true;
+        if (mode === 'base' && !font0 && !faded) {
+          if (cs.textShadow && cs.textShadow !== 'none') return true;
+          if (cs.textDecorationLine && cs.textDecorationLine !== 'none' &&
+              !alphaZero(cs.textDecorationColor)) return true;
+        }
+        if (mode === 'camo' || (faded && mode === 'base')) {
+          if (cs.textShadow && cs.textShadow !== 'none') {
+            const sm = String(cs.textShadow)
+              .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+            const sc = sm ? parseColor(sm[0]) : null;
+            if (sc ? (sc[3] > 0 &&
+                  !ghostColor(scaledColor(sc, opProd), eff)) :
+                unknownPaintVisible(opProd, eff)) return true;
+          }
+          if (cs.textDecorationLine && cs.textDecorationLine !== 'none') {
+            const dc = parseColor(cs.textDecorationColor);
+            if (dc ? (dc[3] > 0 &&
+                  !ghostColor(scaledColor(dc, opProd), eff)) :
+                (!alphaZero(cs.textDecorationColor) &&
+                  unknownPaintVisible(opProd, eff))) return true;
+          }
+        }
+        if (mode === 'indent' && cs.textShadow &&
+            cs.textShadow !== 'none') {
+          const sm = String(cs.textShadow).match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+          const shc = sm ? parseColor(sm[0]) : null;
+          const shadowVisible = shc ? (shc[3] > 0 &&
+              !ghostColor(scaledColor(shc, opProd), eff)) :
+            unknownPaintVisible(opProd, eff);
+          const nums = String(cs.textShadow).match(/-?[0-9.]+px/g) || [];
+          for (let i = 0; i < nums.length; i++) {
+            if (Math.abs(parseFloat(nums[i])) > 200 &&
+                shadowVisible) return true;
+          }
+        }
+        const pseudos = ['::before', '::after'];
+        for (let i = 0; i < pseudos.length; i++) {
+          try {
+            const ps = view.getComputedStyle(el, pseudos[i]);
+            if (!ps) continue;
+            if (mode === 'indent' && ps.position !== 'absolute' &&
+                ps.position !== 'fixed') continue;
+            const psOpacity = parseFloat(ps.opacity);
+            const psFilter = filterOpacity(ps);
+            const psProd = opProd *
+              (isFinite(psOpacity) ?
+                Math.min(1, Math.max(0, psOpacity)) : 1) *
+              (psFilter === null ? 1 : psFilter);
+            if (mode === 'camo' ?
+                camoPaintVisible(ps, eff, eff, psProd, el) :
+                paintVisible(ps, psProd, eff, eff, el)) return true;
+            if (ps.content && ps.content !== 'none' &&
+                ps.content !== 'normal' && ps.content !== '""' &&
+                ps.content !== "''" && parseFloat(ps.fontSize) > 0) {
+              const pf = parseColor(ps.webkitTextFillColor || ps.color);
+              if (pf ? (pf[3] > 0 &&
+                    (!eff ||
+                      !ghostColor(scaledColor(pf, psProd), eff))) :
+                  (!alphaZero(ps.webkitTextFillColor || ps.color) &&
+                    unknownPaintVisible(psProd, eff))) {
+                return true;
+              }
+            }
+          } catch (_) {}
+        }
+        if (mode !== 'indent' &&
+            (tag === 'INPUT' || tag === 'TEXTAREA') &&
+            el.getAttribute && el.getAttribute('placeholder')) {
+          try {
+            const ph = view.getComputedStyle(el, '::placeholder');
+            if (ph && parseFloat(ph.fontSize) > 0 &&
+                parseFloat(ph.opacity || '1') > 0) {
+              const phOpacity = parseFloat(ph.opacity || '1');
+              const phFilter = filterOpacity(ph);
+              const phProd = opProd *
+                Math.min(1, Math.max(0, phOpacity)) *
+                (phFilter === null ? 1 : phFilter);
+              const pf = parseColor(ph.webkitTextFillColor || ph.color);
+              if (pf ? (pf[3] > 0 &&
+                    (!eff ||
+                      !ghostColor(scaledColor(pf, phProd), eff))) :
+                  (!alphaZero(ph.webkitTextFillColor || ph.color) &&
+                    unknownPaintVisible(phProd, eff))) {
+                return true;
+              }
+            }
+          } catch (_) {}
+        }
+        const scopes = [el];
+        if (el.shadowRoot) scopes.push(el.shadowRoot);
+        for (let s = 0; s < scopes.length; s++) {
+          const desc = scopes[s].querySelectorAll ?
+            scopes[s].querySelectorAll('*') : [];
+          const cap = Math.min(desc.length, 200);
+          for (let i = 0; i < cap; i++) {
+            const d = desc[i];
+            try {
+              const dr = d.getBoundingClientRect();
+              if (dr.width === 0 && dr.height === 0) continue;
+              if (!docVisible(dr)) continue;
+              const dcs = view.getComputedStyle(d);
+              if (dcs.display === 'none' || dcs.visibility === 'hidden' ||
+                  parseFloat(dcs.opacity) === 0) continue;
+              const dProd = opacityProduct(d, dcs);
+              if (mode === 'camo' ?
+                  camoPaintVisible(dcs, eff, eff, dProd, d) :
+                  paintVisible(dcs, dProd, eff, eff, d)) return true;
+              const dt = d.tagName;
+              if ((dt === 'svg' || dt === 'IMG' || dt === 'CANVAS' ||
+                   dt === 'VIDEO' || dt === 'INPUT' || dt === 'SELECT' ||
+                   dt === 'TEXTAREA') && dr.width > 0 && dr.height > 0 &&
+                  unknownPaintVisible(dProd, eff)) {
+                return true;
+              }
+              let hasText = false;
+              for (let j = 0; j < d.childNodes.length; j++) {
+                if (d.childNodes[j].nodeType === 3 &&
+                    d.childNodes[j].textContent.trim()) {
+                  hasText = true;
+                  break;
+                }
+              }
+              if (hasText && parseFloat(dcs.fontSize) > 0) {
+                const df = parseColor(
+                  dcs.webkitTextFillColor || dcs.color);
+                if (df ? (df[3] > 0 &&
+                      (!eff ||
+                        !ghostColor(scaledColor(df, dProd), eff))) :
+                    (!alphaZero(dcs.webkitTextFillColor || dcs.color) &&
+                      unknownPaintVisible(dProd, eff))) {
+                  return true;
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        return false;
+      };
+      if (nativeTag || nativeInput) {
+        return nativeFade && !visiblePaint('camo');
+      }
+      if ((font0 || fill0) && !visiblePaint('base')) return true;
+      if (camo && !visiblePaint('camo')) return true;
+      if (indent && !visiblePaint('indent')) return true;
+      if (nativeFade && !visiblePaint('camo')) return true;
+      return false;
+    } catch (_) { return false; }
+  };
+  const candidateHidden = function(el) {
+    try {
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const style = view.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return style.display === 'none' || style.visibility === 'hidden' ||
+        style.visibility === 'collapse' ||
+        geoHidden(el) ||
+        hardHidden(el) || inertOf(el) || textGhost(el, style);
+    } catch (_) { return false; }
   };
   const metadata = capped.map(function(el) {
     const tag = el.tagName.toLowerCase();
@@ -255,14 +5581,7 @@ const JS_COLLECT_DISCOVER_META: &str = r#"function(maxItems) {
     const ariaLabel = el.getAttribute('aria-label') || '';
     const placeholder = el.getAttribute('placeholder') || '';
     let labelText = ariaLabel;
-    if (!labelText && id) {
-      try {
-        const escaped = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
-        const labelRoot = (el.getRootNode && el.getRootNode()) || document;
-        const assoc = labelRoot.querySelector ? labelRoot.querySelector('label[for="' + escaped + '"]') : null;
-        if (assoc) labelText = visibleText(assoc);
-      } catch (_) {}
-    }
+    if (!labelText) labelText = assocLabel(el);
     if (!labelText && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !el.isContentEditable) {
       labelText = visibleText(el);
     }
@@ -276,9 +5595,11 @@ const JS_COLLECT_DISCOVER_META: &str = r#"function(maxItems) {
       role: role,
       id: id,
       name: nameValue(String(labelText || '')),
-      disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+      disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || inertOf(el)),
+      sensitive: Boolean(el.matches && el.matches('input[type=password i],[autocomplete*="password" i],[autocomplete*="one-time-code" i]')),
       href: destValue(effectiveHref(hrefEl)),
       formaction: destValue(effectiveFormDest(el, tag)),
+      hidden: candidateHidden(el),
       tok: tokOf(el)
     };
   });
@@ -380,15 +5701,3510 @@ const JS_REVALIDATE: &str = r#"function() {
   // Clone par strip, page mutate nahi; saaf element par purana
   // raasta. Must stay identical across discover and revalidate,
   // warna REF_CHANGED false-positive hoga.
-  const visibleText = function(node) {
+  // LABEL-HIDDEN-01: visible label/button/link ke andar nested
+  // hidden descendant (display:none, visibility:hidden, opacity:0,
+  // font-size:0, transparent, far-offscreen, clip-path, zero-size
+  // overflow-hidden, aria-hidden, closed <details> non-summary) ka
+  // text discover name mein verbatim leak hota tha. Clone par
+  // computed style nahi milta, isliye original par walk: hard-hidden
+  // subtree poora skip, soft state (visibility/font/color) computed
+  // style se -- descendant override phir visible. Root ka apna
+  // hard-hidden nahi lagta (sr-only aria-labelledby target bacha
+  // rahe; label element labelVisible se pehle hi gate hai), root ka
+  // soft state lagta hai. Extract ke CANARY-MATRIX-01 rules mirror.
+  // Must stay identical across discover, revalidate, resolve-target.
+  const visibleText = function(node, stripControls) {
     if (!node) return '';
-    const stripSel = 'script, style, noscript, template, input[type="hidden" i]';
-    if (!node.querySelector || !node.querySelector(stripSel)) {
-      return node.textContent || '';
+    const stripSel = stripControls
+      ? 'script, style, noscript, template, input, select, textarea, button'
+      : 'script, style, noscript, template, input[type="hidden" i]';
+    const colorAlphaZero = function(color) {
+      if (!color) return false;
+      const s = String(color).trim().toLowerCase();
+      if (s === 'transparent') return true;
+      let m = s.match(/^(?:rgba|hsla)\((.*)\)$/);
+      if (m) {
+        const parts = m[1].split(',');
+        return parts.length === 4 && parseFloat(parts[3]) === 0;
+      }
+      m = s.match(/\/\s*([0-9.]+)%?\s*\)$/);
+      return Boolean(m) && parseFloat(m[1]) === 0;
+    };
+    const clipFullyInset = function(clipPath, rect) {
+      if (!clipPath || clipPath === 'none') return false;
+      const s = String(clipPath).trim().toLowerCase();
+      if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) return true;
+      const m = s.match(/^inset\(([^)]*)\)/);
+      if (!m || !rect) return false;
+      const raw = m[1].trim().split(/\s+/).slice(0, 4);
+      if (!raw.length || raw[0] === '') return false;
+      const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+        : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+        : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+      const dim = [rect.height, rect.width, rect.height, rect.width];
+      const px = vals.map(function(v, i) {
+        const n = parseFloat(v);
+        if (!isFinite(n)) return 0;
+        return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+      });
+      return px[0] + px[2] >= rect.height - 0.5 ||
+        px[1] + px[3] >= rect.width - 0.5;
+    };
+    // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+    // document (top:-10000, translateY(-10000), fixed wahi)
+    // ya transform scale se rect dim <1px jabki layout size
+    // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+    // bhi; child rect wahi dikhata hai). Document coord =
+    // rect + scroll, scroll ke baad asal text bacha rahe;
+    // self/ancestor fixed ho toh viewport rect hi hisaab.
+    // width:0/height:0 overflow-visible paint (layout 0)
+    // ghost nahi. Must stay identical across discover /
+    // meta / revalidate / browse / extract / assert / JS.
+    const geoTextHidden = function(el, rect) {
+      try {
+        if (!rect) return false;
+        if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+            (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+          let scaled = false;
+          let sn = el;
+          for (let d = 0; sn && d < 64; d++) {
+            const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+            const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+            if (scs && ((scs.transform && scs.transform !== 'none') ||
+                (scs.scale && scs.scale !== 'none') ||
+                (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+            if (sn.parentElement) { sn = sn.parentElement; continue; }
+            const srn = sn.getRootNode ? sn.getRootNode() : null;
+            if (srn && srn.host) { sn = srn.host; continue; }
+            const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+            sn = sv2 ? sv2.frameElement : null;
+          }
+          if (scaled) return true;
+        }
+        if (rect.right >= -100 && rect.bottom >= -100) return false;
+        let node = el;
+        for (let depth = 0; node && depth < 64; depth++) {
+          const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+          const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+          if (cs && cs.position === 'fixed') {
+            return rect.right < -100 || rect.bottom < -100;
+          }
+          if (node.parentElement) { node = node.parentElement; continue; }
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+          const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+          node = v2 ? v2.frameElement : null;
+        }
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+          rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01: text-paint ghost -- same/near-colour camouflage,
+    // semi-transparent fill, partial opacity (self/ancestor/filter),
+    // -webkit-text-fill-color transparent/camo. Candidate wala hisaab
+    // (TEXT-HIDDEN-01..04): alpha-blended fill (opacity product samet)
+    // ka WCAG contrast effective background se < 1.25 aur max channel
+    // delta <= 40 toh text padha hi nahi ja sakta. Unknown background
+    // (gradient/image unknown/dark canvas) fail-open;
+  // semi layer ancestor par composite (SEMI-GRADIENT-01).
+    // background-clip:text, visible text-shadow/text-stroke rescue.
+    // Descendant colour override apne computed style mein dikhta hai;
+    // ancestor opacity cancel nahi ho sakta. Shape/border rescue yahan
+    // nahi: woh candidate ko dikhata hai, text ko nahi. Must stay
+    // identical across discover / meta / revalidate / browse /
+    // extract / assert / JS.
+    const paintCache = new WeakMap();
+    const paintProdCache = new WeakMap();
+    const paintBgCache = new WeakMap();
+    const paintParentOf = function(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      try {
+        const rn = node.getRootNode ? node.getRootNode() : null;
+        if (rn && rn.host) return rn.host;
+      } catch (_) {}
+      try {
+        const v = node.ownerDocument && node.ownerDocument.defaultView;
+        return v ? v.frameElement : null;
+      } catch (_) { return null; }
+    };
+    const paintStyleOf = function(node) {
+      try {
+        const view = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        return view && view.getComputedStyle ?
+          view.getComputedStyle(node) : null;
+      } catch (_) { return null; }
+    };
+    // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+    // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+    // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+    // ghost fail-open leak hota tha (candidate + extract/label/
+    // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+    // bahar clamp. Must stay identical across all copies.
+    const paintParseColor = function(s) {
+      if (!s) return null;
+      const v = String(s).trim().toLowerCase();
+      if (v === 'transparent') return [0, 0, 0, 0];
+      const clamp255 = function(x) {
+        return Math.round(Math.min(255, Math.max(0, x)));
+      };
+      const gamma = function(c) {
+        return c <= 0.0031308 ? 12.92 * c :
+          1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      };
+      const fromLinear = function(r, g, b, a) {
+        return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+          clamp255(gamma(b) * 255), a];
+      };
+      const xyzToSrgb = function(x, y, z, a) {
+        return fromLinear(
+          3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+          -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+          0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+      };
+      const num = function(tok, pctScale) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+        return n;
+      };
+      const hue = function(tok) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('turn') !== -1) n = n * 360;
+        else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+        else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+        return n * Math.PI / 180;
+      };
+      const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+      if (!m) return null;
+      const fn = m[1];
+      const slash = m[2].split('/');
+      const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+        .filter(function(x) { return x.length > 0; });
+      let alpha = 1;
+      const alphaTok = slash.length > 1 ? slash[1].trim() :
+        (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+          parts[3] : null);
+      if (alphaTok !== null && alphaTok !== '') {
+        alpha = num(alphaTok, 1);
+        if (alpha === null) return null;
+      }
+      if (fn === 'rgb' || fn === 'rgba') {
+        if (parts.length < 3) return null;
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+          const n = num(parts[i], 255);
+          if (n === null) return null;
+          out.push(clamp255(n));
+        }
+        out.push(alpha);
+        return out;
+      }
+      if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+        if (parts.length < 3) return null;
+        const h = hue(parts[0]);
+        const s1 = num(parts[1], 1);
+        const s2 = num(parts[2], 1);
+        if (h === null || s1 === null || s2 === null) return null;
+        let r, g, b;
+        if (fn === 'hwb') {
+          const pure = [0, 1, 2].map(function(i) {
+            const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          });
+          const w = Math.min(1, Math.max(0, s1));
+          const bl = Math.min(1, Math.max(0, s2));
+          if (w + bl >= 1) {
+            const grey = w / (w + bl);
+            r = g = b = grey;
+          } else {
+            r = pure[0] * (1 - w - bl) + w;
+            g = pure[1] * (1 - w - bl) + w;
+            b = pure[2] * (1 - w - bl) + w;
+          }
+        } else {
+          const sat = Math.min(1, Math.max(0, s1));
+          const li = Math.min(1, Math.max(0, s2));
+          const a2 = sat * Math.min(li, 1 - li);
+          const f = function(n) {
+            const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          };
+          r = f(0); g = f(8); b = f(4);
+        }
+        return [clamp255(r * 255), clamp255(g * 255),
+          clamp255(b * 255), alpha];
+      }
+      if (fn === 'oklch' || fn === 'oklab') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 1);
+        let oa, ob;
+        if (fn === 'oklch') {
+          const C = num(parts[1], 0.4);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          oa = C * Math.cos(H); ob = C * Math.sin(H);
+        } else {
+          oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+        }
+        if (L === null || oa === null || ob === null) return null;
+        const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+        const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+        const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+        return fromLinear(
+          4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+          -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+          -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+          alpha);
+      }
+      if (fn === 'lab' || fn === 'lch') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 100);
+        let la, lb;
+        if (fn === 'lch') {
+          const C = num(parts[1], 150);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          la = C * Math.cos(H); lb = C * Math.sin(H);
+        } else {
+          la = num(parts[1], 125); lb = num(parts[2], 125);
+        }
+        if (L === null || la === null || lb === null) return null;
+        const fy = (L + 16) / 116;
+        const fx = fy + la / 500;
+        const fz = fy - lb / 200;
+        const finv = function(t) {
+          return t > 6 / 29 ? t * t * t :
+            3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+        };
+        const x50 = 0.96422 * finv(fx);
+        const y50 = finv(fy);
+        const z50 = 0.82521 * finv(fz);
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      if (fn === 'color') {
+        if (parts.length < 4) return null;
+        const space = parts[0];
+        const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+        if (c[0] === null || c[1] === null || c[2] === null) return null;
+        if (space === 'srgb') {
+          return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+            clamp255(c[2] * 255), alpha];
+        }
+        if (space === 'srgb-linear') {
+          return fromLinear(c[0], c[1], c[2], alpha);
+        }
+        const degamma = function(x) {
+          return x <= 0.04045 ? x / 12.92 :
+            Math.pow((x + 0.055) / 1.055, 2.4);
+        };
+        if (space === 'display-p3') {
+          const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+          return xyzToSrgb(
+            0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+            0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+            0.0451133819 * g + 1.0439443689 * b, alpha);
+        }
+        if (space === 'rec2020') {
+          const dg = function(x) {
+            const ax = Math.abs(x);
+            const lin = ax < 0.081 ? ax / 4.5 :
+              Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+            return x < 0 ? -lin : lin;
+          };
+          const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+          return xyzToSrgb(
+            0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+            0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+            0.0280726930 * g + 1.0609850577 * b, alpha);
+        }
+        // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+        // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+        // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+        // null par camo ghost fail-open leak hota tha.
+        if (space === 'xyz' || space === 'xyz-d65') {
+          return xyzToSrgb(c[0], c[1], c[2], alpha);
+        }
+        if (space === 'xyz-d50') {
+          return xyzToSrgb(
+            0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+            -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+            0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+            alpha);
+        }
+        if (space === 'a98-rgb') {
+          const dg98 = function(x) {
+            return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+          };
+          const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+          return xyzToSrgb(
+            0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+            0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+            0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+            alpha);
+        }
+        if (space === 'prophoto-rgb') {
+          const dgpp = function(x) {
+            return Math.abs(x) <= 0.03125 ? x / 16 :
+              (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+          };
+          const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+          const x50 = 0.7977667167 * r + 0.1351816932 * g +
+            0.0313473496 * b;
+          const y50 = 0.2880748285 * r + 0.7118352343 * g +
+            0.0000856539 * b;
+          const z50 = 0.8251651007 * b;
+          return xyzToSrgb(
+            0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+            -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+            0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+            alpha);
+        }
+        return null;
+      }
+      return null;
+    };
+    const paintGhostColor = function(fg, bg) {
+      if (!fg || !bg) return false;
+      if (fg.lo || bg.lo) {
+        const corners = function(c, alpha) {
+          if (!c.lo) return [c];
+          const out = [];
+          for (let i = 0; i < 8; i++) out.push([
+            (i & 1) ? c.hi[0] : c.lo[0],
+            (i & 2) ? c.hi[1] : c.lo[1],
+            (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+          return out;
+        };
+        const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+        const bgs = corners(bg, bg[3]);
+        for (let i = 0; i < fgs.length; i++) {
+          for (let j = 0; j < bgs.length; j++) {
+            if (!paintGhostColor(fgs[i], bgs[j])) return false;
+          }
+        }
+        return true;
+      }
+      const a = Math.min(1, Math.max(0, fg[3]));
+      const eff = [0, 1, 2].map(function(i) {
+        return fg[i] * a + bg[i] * (1 - a);
+      });
+      for (let i = 0; i < 3; i++) {
+        if (Math.abs(eff[i] - bg[i]) > 40) return false;
+      }
+      const lum = function(c) {
+        const f = function(v) {
+          v = v / 255;
+          return v <= 0.03928 ? v / 12.92 :
+            Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+          0.0722 * f(c[2]);
+      };
+      const le = lum(eff);
+      const lb = lum(bg);
+      const hi = Math.max(le, lb);
+      const lo = Math.min(le, lb);
+      return (hi + 0.05) / (lo + 0.05) < 1.25;
+    };
+    const paintOpacityProduct = function(el) {
+      const chain = [];
+      let node = el;
+      let prod = 1;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        const hit = paintProdCache.get(node);
+        if (hit !== undefined) { prod = hit; break; }
+        chain.push(node);
+        node = paintParentOf(node);
+        if (!node) prod = 1;
+      }
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const cs = paintStyleOf(chain[i]);
+        let own = 1;
+        if (cs) {
+          const o = parseFloat(cs.opacity);
+          if (isFinite(o)) own *= Math.min(1, Math.max(0, o));
+          const f = String(cs.filter || 'none').trim().toLowerCase();
+          if (f && f !== 'none' && f.indexOf('url(') === -1) {
+            const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+            let m;
+            while ((m = re.exec(f)) !== null) {
+              let v = parseFloat(m[1]);
+              if (isFinite(v)) {
+                if (m[2] === '%') v = v / 100;
+                own *= Math.min(1, Math.max(0, v));
+              }
+            }
+          }
+        }
+        prod = own * prod;
+        paintProdCache.set(chain[i], prod);
+      }
+      return paintProdCache.get(el);
+    };
+    // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+    // rang hai -- har layer gradient ho aur saare stops ek dusre
+    // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+    // background wahi rang hai (backgroundColor par composite
+    // samet, upar wali opaque layer neeche wali ko dhak deti
+    // hai). Transparent gradient ignore (false); asal multi-
+    // colour gradient, url()/image-set, chhota background-size
+    // ya unparseable stop unknown (null) -- fail-open.
+    const paintSolidGradientBg = function(cs, el) {
+        // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+        // range hai. Multi-colour gradient / solid data-SVG /
+        // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+        // ghost tabhi jab text range ke har kone par camo ho
+        // (ghostColor range-aware hai). Partial patch (chhota
+        // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+        // patch ke bahar wala ancestor rang bhi range mein rahe --
+        // readable surround par text bacha rahega. Unknown image/
+        // unparseable stop ab bhi null fail-open.
+        try {
+          const img = String((cs && cs.backgroundImage) || 'none').trim();
+          if (!img || img === 'none') return false;
+          const splitTop = function(s) {
+            const out = [];
+            let depth = 0, start = 0, quote = '';
+            for (let p = 0; p < s.length; p++) {
+              const ch = s[p];
+              if (quote) {
+                if (ch === quote && s[p - 1] !== '\\') quote = '';
+              } else if (ch === '"' || ch === "'") quote = ch;
+              else if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+              else if (ch === ',' && depth === 0) {
+                out.push(s.slice(start, p));
+                start = p + 1;
+              }
+            }
+            out.push(s.slice(start));
+            return out;
+          };
+          const mkRange = function(lo, hi) {
+            const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            r.lo = lo.slice();
+            r.hi = hi.slice();
+            return r;
+          };
+          const solidRange = function(c) { return mkRange(c, c); };
+          const unionRange = function(a, b) {
+            if (!a) return b;
+            if (!b) return a;
+            const lo = [], hi = [];
+            for (let i = 0; i < 4; i++) {
+              lo.push(Math.min(a.lo[i], b.lo[i]));
+              hi.push(Math.max(a.hi[i], b.hi[i]));
+            }
+            return mkRange(lo, hi);
+          };
+          const overRange = function(top, under) {
+            if (!under) return top;
+            if (top.lo[3] >= 1) return top;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [top.lo[ch], top.hi[ch]];
+              const ta = [top.lo[3], top.hi[3]];
+              const uv = [under.lo[ch], under.hi[ch]];
+              const ua = [under.lo[3], under.hi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+            hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+            return mkRange(lo, hi);
+          };
+          const named = {white:[255,255,255,1],black:[0,0,0,1],
+            red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+            yellow:[255,255,0,1],gray:[128,128,128,1],
+            grey:[128,128,128,1],silver:[192,192,192,1],
+            maroon:[128,0,0,1],purple:[128,0,128,1],
+            fuchsia:[255,0,255,1],lime:[0,255,0,1],
+            olive:[128,128,0,1],navy:[0,0,128,1],
+            teal:[0,128,128,1],aqua:[0,255,255,1],
+            orange:[255,165,0,1],transparent:[0,0,0,0]};
+          const anyColor = function(tok) {
+            const t = String(tok).trim().toLowerCase();
+            if (named[t]) return named[t].slice();
+            if (t[0] === '#') {
+              let h = t.slice(1);
+              if (h.length === 3 || h.length === 4) {
+                h = h.split('').map(function(x) { return x + x; }).join('');
+              }
+              if (h.length !== 6 && h.length !== 8) return null;
+              return [parseInt(h.slice(0, 2), 16),
+                parseInt(h.slice(2, 4), 16),
+                parseInt(h.slice(4, 6), 16),
+                h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+            }
+            return paintParseColor(t);
+          };
+          const svgRange = function(url) {
+            // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+            // paints (multi rect/circle/path..., gradient-fill stops,
+            // default kala fill, stroke) ka union rang-range; rect
+            // coverage (halves/viewBox-full samet) se alpha-lo, warna
+            // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+            // range mein rahe. Script/image/use/pattern/filter/mask/
+            // style/class/g-inheritance/currentColor/var unknown
+            // (null) -- fail-open, readable mix bacha rahega.
+            try {
+              const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+              if (!m) return null;
+              let svg = m[1];
+              if (/^[\s\S]{0,56};base64,/i.test(url)) {
+                svg = atob(svg.replace(/\s/g, ''));
+              } else {
+                svg = decodeURIComponent(svg);
+              }
+              if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+              const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+              if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+              if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+              const attr = function(tag, name) {
+                const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+                return am ? am[1].trim() : null;
+              };
+              const styleVal = function(tag, name) {
+                const style = attr(tag, 'style') || '';
+                const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+                return sm ? sm[1].trim() : null;
+              };
+              const pick = function(tag, name) {
+                const v = styleVal(tag, name);
+                return v !== null ? v : attr(tag, name);
+              };
+              const opOf = function(tag, name) {
+                const v = pick(tag, name);
+                if (v === null) return 1;
+                const n = parseFloat(v);
+                if (!isFinite(n)) return -1;
+                return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+              };
+              const paint = function(value, mul) {
+                // Rangon ki list, [] = paint nahi, null = unknown.
+                if (value === null) value = 'black';
+                const v = String(value).trim();
+                if (/^none$/i.test(v)) return [];
+                if (/var\(|currentColor/i.test(v)) return null;
+                const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+                if (um) {
+                  const gre = new RegExp(
+                    '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                    um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                  const gm = svg.match(gre);
+                  if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                  const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                  if (!stops.length) return null;
+                  const out = [];
+                  for (let i = 0; i < stops.length; i++) {
+                    if (/\bclass\s*=/i.test(stops[i])) return null;
+                    const so = opOf(stops[i], 'stop-opacity');
+                    if (so < 0) return null;
+                    const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                    if (!sc || sc.length !== 1) return null;
+                    out.push(sc[0]);
+                  }
+                  return out;
+                }
+                if (/^url\(/i.test(v)) return null;
+                const c = anyColor(v);
+                if (!c) return null;
+                c[3] *= mul;
+                return [c];
+              };
+              const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+                .map(parseFloat);
+              const hasVb = vb.length === 4 && vb.every(isFinite) &&
+                vb[2] > 0 && vb[3] > 0;
+              const shapes = svg.match(
+                /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+              if (!shapes.length) return false;
+              if (shapes.length > 256) return null;
+              let acc = null;
+              const covRects = [];
+              for (let i = 0; i < shapes.length; i++) {
+                const tag = shapes[i];
+                const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+                if (/\bclass\s*=/i.test(tag)) return null;
+                const style = attr(tag, 'style') || '';
+                if (/var\(/i.test(style)) return null;
+                if (/display\s*:\s*none/i.test(style) ||
+                    /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                    /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                  continue;
+                }
+                const op = opOf(tag, 'opacity');
+                const fo = opOf(tag, 'fill-opacity');
+                const so = opOf(tag, 'stroke-opacity');
+                if (op < 0 || fo < 0 || so < 0) return null;
+                const fills = paint(pick(tag, 'fill'), op * fo);
+                if (fills === null) return null;
+                let colors = fills.slice();
+                const stroke = pick(tag, 'stroke');
+                if (stroke !== null) {
+                  const sc = paint(stroke, op * so);
+                  if (sc === null) return null;
+                  colors = colors.concat(sc);
+                }
+                for (let j = 0; j < colors.length; j++) {
+                  acc = unionRange(acc, solidRange(colors[j]));
+                }
+                // Rect coverage: geometry % ya viewBox units mein ho,
+                // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+                if (kind === 'rect' && fills.length &&
+                    !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                    !(parseFloat(attr(tag, 'rx')) > 0) &&
+                    !(parseFloat(attr(tag, 'ry')) > 0)) {
+                  const axis = function(v, origin, span) {
+                    if (v === null) return null;
+                    const t = String(v).trim();
+                    const n = parseFloat(t);
+                    if (!isFinite(n)) return null;
+                    if (n === 0) return 0;
+                    if (/%$/.test(t)) return n;
+                    if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                      return (n - origin) / span * 100;
+                    }
+                    return null;
+                  };
+                  const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                  const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                  const w = axis(attr(tag, 'width'), 0, vb[2]);
+                  const h = axis(attr(tag, 'height'), 0, vb[3]);
+                  // width/height % wahi hai; units mein span se % banta
+                  // hai lekin origin ghataana galat hoga -- axis() width
+                  // par origin 0 deta hai, isliye w/h seedha % hai.
+                  if (x !== null && y !== null && w !== null && h !== null &&
+                      w > 0 && h > 0) {
+                    let minA = 1;
+                    for (let j = 0; j < fills.length; j++) {
+                      if (fills[j][3] < minA) minA = fills[j][3];
+                    }
+                    covRects.push([x, y, x + w, y + h, minA]);
+                  }
+                }
+              }
+              if (!acc) return false;
+              let coverAlpha = 0;
+              if (covRects.length) {
+                const xs = [0, 100], ys = [0, 100];
+                for (let i = 0; i < covRects.length; i++) {
+                  xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                  xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+                }
+                const uniq = function(a) {
+                  return a.sort(function(p, q) { return p - q; })
+                    .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+                };
+                const ux = uniq(xs), uy = uniq(ys);
+                if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                  coverAlpha = 1;
+                  for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                    for (let yi = 0; yi + 1 < uy.length; yi++) {
+                      const cx = (ux[xi] + ux[xi + 1]) / 2;
+                      const cy = (uy[yi] + uy[yi + 1]) / 2;
+                      let best = 0;
+                      for (let i = 0; i < covRects.length; i++) {
+                        const r = covRects[i];
+                        if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                            cy <= r[3] && r[4] > best) best = r[4];
+                      }
+                      if (best < coverAlpha) coverAlpha = best;
+                      if (coverAlpha === 0) break;
+                    }
+                  }
+                }
+              }
+              if (coverAlpha > 0 && hasVb) {
+                // viewBox letterbox (preserveAspectRatio meet) par
+                // viewport ke bahar transparent band rehta hai; aspect
+                // match ya background-size cover ho tabhi daava rakho.
+                const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                  .trim().toLowerCase();
+                const bgSize = String((cs && cs.backgroundSize) || '');
+                if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                  let okAspect = false;
+                  try {
+                    if (el && el.getBoundingClientRect) {
+                      const r = el.getBoundingClientRect();
+                      if (r.width > 0 && r.height > 0) {
+                        okAspect = Math.abs(
+                          (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                      }
+                    }
+                  } catch (_) {}
+                  if (!okAspect) coverAlpha = 0;
+                }
+              }
+              acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+              acc.lo[3] = coverAlpha;
+              if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+              return acc;
+            } catch (_) { return null; }
+          };
+          const layerRange = function(t) {
+            t = t.trim();
+            if (!t || t === 'none') return false;
+            let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+            if (m) {
+              const cands = splitTop(m[1]);
+              let acc = null;
+              for (let i = 0; i < cands.length; i++) {
+                let cand = cands[i].trim()
+                  .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                  .replace(/\s+type\([^)]*\)\s*$/i, '')
+                  .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                  .trim();
+                if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+                const r = layerRange(cand);
+                if (r === null) return null;
+                if (r) acc = unionRange(acc, r);
+              }
+              return acc || null;
+            }
+            m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+            if (m) {
+              const parts = splitTop(m[1]);
+              if (parts.length < 2) return null;
+              const a = layerRange(parts[0]);
+              const b = layerRange(parts[1]);
+              if (!a || !b) return null;
+              return unionRange(a, b);
+            }
+            m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+            if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+            m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+            if (!m) return null;
+            if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+            const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+            if (!toks.length) return null;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ti = 0; ti < toks.length; ti++) {
+              const c = anyColor(toks[ti]);
+              if (!c) return null;
+              for (let ch = 0; ch < 4; ch++) {
+                if (c[ch] < lo[ch]) lo[ch] = c[ch];
+                if (c[ch] > hi[ch]) hi[ch] = c[ch];
+              }
+            }
+            const r = mkRange(lo, hi);
+            r.isGradient = true;
+            return r;
+          };
+          const listAt = function(s, i) {
+            const parts = splitTop(String(s || ''));
+            return (parts[i % parts.length] || '').trim().toLowerCase();
+          };
+          const covers = function(li, range) {
+            const size = listAt(cs.backgroundSize || 'auto', li);
+            const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+            const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+            const rt = repeat.split(/\s+/);
+            let repX = false, repY = false;
+            if (repeat === 'repeat' || repeat === 'space' ||
+                repeat === 'round') { repX = repY = true; }
+            else if (repeat === 'repeat-x') repX = true;
+            else if (repeat === 'repeat-y') repY = true;
+            else if (rt.length === 2) {
+              repX = rt[0] !== 'no-repeat';
+              repY = rt[1] !== 'no-repeat';
+            } else if (repeat !== 'no-repeat') return null;
+            if (size === 'cover') return true;
+            if (size === 'contain' && range.isGradient) return true;
+            let areaW = 0, areaH = 0;
+            if (el && el.getBoundingClientRect) {
+              const rect = el.getBoundingClientRect();
+              areaW = rect.width;
+              areaH = rect.height;
+              const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+              if (origin === 'padding-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0);
+              } else if (origin === 'content-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0) +
+                  (parseFloat(cs.paddingLeft) || 0) +
+                  (parseFloat(cs.paddingRight) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0) +
+                  (parseFloat(cs.paddingTop) || 0) +
+                  (parseFloat(cs.paddingBottom) || 0);
+              }
+            }
+            const st = size.split(/\s+/);
+            const posT = pos.split(/\s+/);
+            const axis = function(tok, area, rep, posTok) {
+              if (!tok || tok === 'auto') {
+                return !!(range.isGradient || range.svgFill || rep);
+              }
+              if (tok === 'cover') return true;
+              if (tok === 'contain') return !!range.isGradient;
+              let sizePx = null;
+              if (/%$/.test(tok)) {
+                if (!(area > 0)) {
+                  return parseFloat(tok) >= 100 && rep === false ?
+                    true : (rep || parseFloat(tok) >= 100);
+                }
+                sizePx = parseFloat(tok) / 100 * area;
+              } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+              else return null;
+              if (!(sizePx > 0)) return false;
+              if (rep) return true;
+              if (!(area > 0)) return false;
+              let off = 0;
+              if (posTok && /%$/.test(posTok)) {
+                off = (area - sizePx) * parseFloat(posTok) / 100;
+              } else if (posTok && /px$/.test(posTok)) {
+                off = parseFloat(posTok);
+              }
+              return off <= 0.5 && off + sizePx >= area - 0.5;
+            };
+            const cx = axis(st[0], areaW, repX, posT[0]);
+            const cy = axis(st.length > 1 ? st[1] : 'auto',
+              areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+            if (cx === null || cy === null) return null;
+            return cx && cy;
+          };
+          const layers = splitTop(img);
+          let acc = null;
+          for (let li = 0; li < layers.length; li++) {
+            const range = layerRange(layers[li]);
+            if (range === false) continue;
+            if (!range) return null;
+            const cov = covers(li, range);
+            if (cov === null) return null;
+            if (!cov) range.lo[3] = 0;
+            acc = acc ? overRange(acc, range) : range;
+            if (acc.lo[3] >= 0.999) {
+              acc.lo[3] = 1;
+              acc.hi[3] = 1;
+              acc[3] = 1;
+              return acc;
+            }
+          }
+          if (!acc || acc.hi[3] === 0) return false;
+          const bgc = paintParseColor(cs.backgroundColor);
+          if (!bgc) return null;
+          if (bgc[3] === 0) return acc;
+          return overRange(acc, solidRange(bgc));
+        } catch (_) { return null; }
+      }
+    const paintEffectiveBg = function(el, skipOverlap) {
+      // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+      // transparent backgroundColor par, ya semi bgColor)
+      // ancestor chain par composite -- pehle semi par null
+      // (fail-open) tha aur composite-rang camo leak hota
+      // tha. Unknown layer semi ke neeche ho toh ab bhi
+      // null fail-open. Har chain node ka composite cache
+      // hota hai (descendant wahi reuse karta hai).
+      const chain = [];
+      const layers = [];
+      const over = function(top, under) {
+            const tlo = top.lo || top, thi = top.hi || top;
+            if (tlo[3] >= 1) return top;
+            if (!under) return null;
+            const ulo = under.lo || under, uhi = under.hi || under;
+            const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+              const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+            hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+            const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            out.lo = lo;
+            out.hi = hi;
+            return out;
+          };
+      const ovParse = paintParseColor;
+      const ovSolid = paintSolidGradientBg;
+      const ovOpacity = paintOpacityProduct;
+      const ovParent = paintParentOf;
+      const ovStyle = paintStyleOf;
+      // GHOST-OVERLAP-01: effective background sirf ancestor
+      // chain nahi hai -- candidate ke peeche paint hone wala
+      // non-ancestor element (absolute sibling overlay, negative
+      // z-index, pointer-events:none samet) asal background hai.
+      // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+      // 8 text rect): peeche wale painted layer cell-coverage se
+      // composite hote hain (halves/partial samet; partial par
+      // ancestor rang union mein rehta hai isliye readable hissa
+      // bacha rehta hai), paint order elementsFromPoint stack se,
+      // pointer-events:none / viewport-bahar par sibling z-index/
+      // DOM fallback se. Unknown peeche paint (raster/external
+      // image, transform, clip-path, filter) cell mein dikhe toh
+      // null fail-open; order unknown (non-sibling pe-none,
+      // shadow/frame paar) layer ignore = purana fail-open.
+      // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+      // naapa jaata hai -- har text-rect cell mein front
+      // composite alpha lo >= 0.98 ho toh text occluded
+      // (result par occluded flag), partial/semi readable/
+      // unknown-alpha (raster/external) front fail-open keep.
+      const overlapAdjust = function(el, anc) {
+        try {
+          if (!el || el.nodeType !== 1) return anc;
+          const doc = el.ownerDocument;
+          if (!doc) return anc;
+          const view = doc.defaultView || window;
+          const er = el.getBoundingClientRect();
+          if (!(er.width > 0) || !(er.height > 0)) return anc;
+          let targets = [];
+          let targetsTruncated = false;
+          try {
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            const rects = range.getClientRects();
+            for (let i = 0; i < rects.length && targets.length < 8; i++) {
+              const r = rects[i];
+              if (r.width > 0 && r.height > 0) targets.push(r);
+            }
+          if (rects.length > 8) targetsTruncated = true;
+          } catch (_) {}
+          if (!targets.length) targets = [er];
+          const root = el.getRootNode ? el.getRootNode() : doc;
+          const cache = paintEffectiveBg.__ovCache || (paintEffectiveBg.__ovCache = new WeakMap());
+          let list = cache.get(root);
+          if (list === undefined) {
+            list = null;
+            const all = root.querySelectorAll ?
+              root.querySelectorAll('*') : [];
+            if (all.length <= 6000) {
+              list = [];
+              for (let i = 0; i < all.length; i++) {
+                const o = all[i];
+                try {
+                  const r = o.getBoundingClientRect();
+                  if (!(r.width > 0) || !(r.height > 0)) continue;
+                  const cs = ovStyle(o);
+                  if (!cs || cs.display === 'none' ||
+                      cs.visibility === 'hidden' ||
+                      cs.visibility === 'collapse') continue;
+                  const hasImg = cs.backgroundImage &&
+                    cs.backgroundImage !== 'none';
+                  const bgc = ovParse(cs.backgroundColor);
+                  if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                  let unknown = false;
+                  if (cs.transform && cs.transform !== 'none') {
+                    unknown = true;
+                  }
+                  if (cs.clipPath && cs.clipPath !== 'none') {
+                    unknown = true;
+                  }
+                  const filt = String(cs.filter || 'none')
+                    .trim().toLowerCase();
+                  if (filt && filt !== 'none' &&
+                      filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                    unknown = true;
+                  }
+                  let radius = 0;
+                  const rads = [cs.borderTopLeftRadius,
+                    cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                    cs.borderBottomLeftRadius];
+                  for (let k = 0; k < 4; k++) {
+                    const v = parseFloat(rads[k]);
+                    if (isFinite(v) && v > radius) radius = v;
+                  }
+                  list.push({ o: o, r: r, cs: cs,
+                    unknown: unknown, radius: radius });
+                } catch (_) {}
+              }
+            }
+            cache.set(root, list);
+          }
+          if (!list || list.length > 2000) return anc;
+          const ancSet = new Set();
+          let p = ovParent(el);
+          for (let d = 0; d < 64 && p; d++) {
+            ancSet.add(p);
+            p = ovParent(p);
+          }
+          const layerOf = function(en) {
+            if (en.unknown) return null;
+            let c = null;
+            try {
+              c = ovParse(en.cs.backgroundColor);
+              if (en.cs.backgroundImage &&
+                  en.cs.backgroundImage !== 'none') {
+                const g = ovSolid(en.cs, en.o);
+                if (g === null) return null;
+                if (g) c = g;
+              }
+            } catch (_) { return null; }
+            if (!c) return null;
+            const prod = ovOpacity(en.o, en.cs);
+            if (!(prod > 0)) return false;
+            if (prod >= 1) return c;
+            const out = [c[0], c[1], c[2], c[3] * prod];
+            if (c.lo) {
+              out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+              out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+            }
+            return out;
+          };
+          const layerKey = function(cs) {
+            const zn = (!cs || cs.zIndex === 'auto' ||
+              cs.zIndex === undefined || cs.zIndex === null) ?
+              null : parseInt(cs.zIndex, 10);
+            const pos = cs ? cs.position : 'static';
+            if (pos !== 'static' && zn !== null && isFinite(zn) &&
+                zn < 0) return [-1, zn];
+            if (pos === 'static') return [0, 0];
+            if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+            return [1, 0];
+          };
+          const elKey = layerKey(ovStyle(el));
+          const stackIdx = function(t) {
+            const cx = (t.left + t.right) / 2;
+            const cy = (t.top + t.bottom) / 2;
+            if (!(cx >= 0 && cy >= 0 &&
+                cx <= (view.innerWidth || 0) &&
+                cy <= (view.innerHeight || 0))) return null;
+            try {
+              return (root.elementsFromPoint ? root : doc)
+                .elementsFromPoint(cx, cy);
+            } catch (_) { return null; }
+          };
+          const orderOf = function(en, stack) {
+            if (stack) {
+              let ei = -1;
+              let oi = -1;
+              for (let i = 0; i < stack.length; i++) {
+                if (oi < 0 && stack[i] === en.o) oi = i;
+                if (ei < 0 && (stack[i] === el ||
+                    (el.contains && el.contains(stack[i])))) ei = i;
+              }
+              if (ei >= 0 && oi >= 0) {
+                return oi > ei ? 'behind' : 'front';
+              }
+            }
+            if (!en.o.parentNode ||
+                en.o.parentNode !== el.parentNode) return 'unknown';
+            const ok = layerKey(en.cs);
+            if (ok[0] !== elKey[0]) {
+              return ok[0] < elKey[0] ? 'behind' : 'front';
+            }
+            if (ok[0] === 0) return 'behind';
+            if (ok[1] !== elKey[1]) {
+              return ok[1] < elKey[1] ? 'behind' : 'front';
+            }
+            return (en.o.compareDocumentPosition(el) & 4) ?
+              'behind' : 'front';
+          };
+          let union = null;
+          let anyBehind = false;
+          let occludedAll = !targetsTruncated;
+          let behindUnknown = false;
+          const unionInto = function(c) {
+            const lo = c.lo || c;
+            const hi = c.hi || c;
+            if (!union) {
+              union = [c[0], c[1], c[2], c[3]];
+              union.lo = [lo[0], lo[1], lo[2], lo[3]];
+              union.hi = [hi[0], hi[1], hi[2], hi[3]];
+              return;
+            }
+            for (let ch = 0; ch < 4; ch++) {
+              if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+              if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+              union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+            }
+          };
+          for (let ti = 0; ti < targets.length; ti++) {
+            const t = targets[ti];
+            const stack = stackIdx(t);
+            const layers = [];
+            const frontLayers = [];
+            for (let i = 0; i < list.length; i++) {
+              const en = list[i];
+              if (en.o === el || ancSet.has(en.o)) continue;
+              if (el.contains && el.contains(en.o)) continue;
+              const rr = {
+                left: en.r.left + en.radius,
+                right: en.r.right - en.radius,
+                top: en.r.top + en.radius,
+                bottom: en.r.bottom - en.radius
+              };
+              if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+              if (rr.right <= t.left || rr.left >= t.right ||
+                  rr.bottom <= t.top || rr.top >= t.bottom) continue;
+              const ord = orderOf(en, stack);
+              if (ord !== 'behind' && ord !== 'front') continue;
+              const c = layerOf(en);
+              if (c === false) continue;
+              if (ord === 'front' && c === null) continue;
+              let si = -1;
+              if (stack) {
+                for (let s = 0; s < stack.length; s++) {
+                  if (stack[s] === en.o) { si = s; break; }
+                }
+              }
+              if (ord === 'front') {
+                frontLayers.push({ en: en, rr: rr, c: c, si: si });
+              } else {
+                layers.push({ en: en, rr: rr, c: c, si: si });
+              }
+              if (layers.length + frontLayers.length > 16) return anc;
+            }
+            if (!layers.length && !frontLayers.length) {
+              occludedAll = false;
+              if (anc) unionInto(anc);
+              continue;
+            }
+            if (layers.length) anyBehind = true;
+            layers.sort(function(a, b) {
+              if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+              const ka = layerKey(a.en.cs);
+              const kb = layerKey(b.en.cs);
+              if (ka[0] !== kb[0]) return kb[0] - ka[0];
+              if (ka[1] !== kb[1]) return kb[1] - ka[1];
+              return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+                1 : -1;
+            });
+            const xs = [t.left, t.right];
+            const ys = [t.top, t.bottom];
+            const allLayers = layers.concat(frontLayers);
+            for (let i = 0; i < allLayers.length; i++) {
+              const rr = allLayers[i].rr;
+              xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+              xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+            }
+            const uniq = function(a) {
+              a.sort(function(x, y) { return x - y; });
+              return a.filter(function(v, i) {
+                return i === 0 || v - a[i - 1] > 0.01;
+              });
+            };
+            const ux = uniq(xs);
+            const uy = uniq(ys);
+            if (ux.length > 18 || uy.length > 18) return anc;
+            for (let xi = 0; xi + 1 < ux.length; xi++) {
+              for (let yi = 0; yi + 1 < uy.length; yi++) {
+                const cx = (ux[xi] + ux[xi + 1]) / 2;
+                const cy = (uy[yi] + uy[yi + 1]) / 2;
+                let acc = anc;
+                for (let i = layers.length - 1; i >= 0; i--) {
+                  const rr = layers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const c = layers[i].c;
+                  if (c === null) {
+                    acc = null;
+                  } else if (!acc) {
+                    if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                  } else {
+                    acc = over(c, acc);
+                  }
+                }
+                if (!acc) behindUnknown = true;
+                else unionInto(acc);
+                let remain = 1;
+                for (let i = 0; i < frontLayers.length; i++) {
+                  const rr = frontLayers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const fc = frontLayers[i].c;
+                  remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+                }
+                if (1 - remain < 0.98) occludedAll = false;
+              }
+            }
+          }
+          if (occludedAll) {
+            const base = (anyBehind && union) ? union :
+              (anc || [0, 0, 0, 1]);
+            const out = [base[0], base[1], base[2], base[3]];
+            if (base.lo) {
+              out.lo = base.lo.slice();
+              out.hi = base.hi.slice();
+            }
+            out.occluded = true;
+            return out;
+          }
+          if (behindUnknown) return null;
+          return anyBehind ? union : anc;
+        } catch (_) { return anc; }
+      };
+      let node = el;
+      let behind = null;
+      let resolved = false;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        if (paintBgCache.has(node)) {
+          behind = paintBgCache.get(node);
+          resolved = true;
+          break;
+        }
+        chain.push(node);
+        const cs = paintStyleOf(node);
+        if (!cs) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        let c = paintParseColor(cs.backgroundColor);
+        let unknown = false;
+        if (cs.backgroundImage &&
+            cs.backgroundImage !== 'none') {
+          const gradBg = paintSolidGradientBg(cs, node);
+          if (gradBg === null) unknown = true;
+          else if (gradBg) c = gradBg;
+        }
+        if (unknown || !c) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        layers.push(c);
+        if ((c.lo ? c.lo[3] : c[3]) >= 1) {
+          resolved = true;
+          break;
+        }
+        node = paintParentOf(node);
+      }
+      if (!resolved) {
+        let scheme = '';
+        try {
+          const view = (el.ownerDocument &&
+            el.ownerDocument.defaultView) || window;
+          scheme = String(view.getComputedStyle(
+            view.document.documentElement).colorScheme || '');
+        } catch (_) {}
+        const darkOnly = scheme.indexOf('dark') !== -1 &&
+          scheme.indexOf('light') === -1;
+        behind = darkOnly ? null : [255, 255, 255, 1];
+      }
+      let acc = behind;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        if (!layer) {
+
+          acc = null;
+
+        } else if ((layer.lo ? layer.lo[3] : layer[3]) >= 1) {
+
+          acc = layer;
+
+        } else if ((layer.hi ? layer.hi[3] : layer[3]) > 0) {
+
+          acc = acc ? over(layer, acc) : null;
+
+        }
+        paintBgCache.set(chain[i], acc);
+      }
+          if (skipOverlap) return acc;
+          const cs0 = paintStyleOf(el);
+          if (!cs0) return acc;
+          let own = paintParseColor(cs0.backgroundColor);
+          if (cs0.backgroundImage &&
+              cs0.backgroundImage !== 'none') {
+            const g = paintSolidGradientBg(cs0, el);
+            if (g === null) return acc;
+            if (g) own = g;
+          }
+          if (!own) return acc;
+          const parent = paintParentOf(el);
+          if (!parent) return acc;
+          const anc = paintEffectiveBg(parent, true);
+          const adj = overlapAdjust(el, anc);
+          if (adj && adj.occluded) return adj;
+          if (!acc) return acc;
+          if ((own.lo ? own.lo[3] : own[3]) >= 1) return acc;
+          if (!anc) return acc;
+          if (adj === anc) return acc;
+          if (!adj) return null;
+          if ((own.hi ? own.hi[3] : own[3]) === 0) return adj;
+          return over(own, adj);
+    };
+    const paintTextHidden = function(el, csOpt) {
+      try {
+        if (!el || el.nodeType !== 1) return false;
+        const hit = paintCache.get(el);
+        if (hit !== undefined) return hit;
+        const cs = csOpt || paintStyleOf(el);
+        let verdict = false;
+        const occBg = cs ? paintEffectiveBg(el) : null;
+        if (occBg && occBg.occluded) verdict = true;
+        else if (cs) {
+          const clipText = String(cs.webkitBackgroundClip ||
+            cs.backgroundClip || '').toLowerCase() === 'text';
+          const clipGrad = (clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') ?
+            paintSolidGradientBg(cs, el) : false;
+          let clipGhost = false;
+          if (clipGrad && (clipGrad.hi ? clipGrad.hi[3] : clipGrad[3]) > 0) {
+            const clipParent = paintParentOf(el);
+            const behind = clipParent ?
+              paintEffectiveBg(clipParent) : null;
+            const clipScaled = [clipGrad[0], clipGrad[1],
+              clipGrad[2], clipGrad[3] * paintOpacityProduct(el)];
+            if (clipGrad.lo) {
+              const cp = paintOpacityProduct(el);
+              clipScaled.lo = [clipGrad.lo[0], clipGrad.lo[1],
+                clipGrad.lo[2], clipGrad.lo[3] * cp];
+              clipScaled.hi = [clipGrad.hi[0], clipGrad.hi[1],
+                clipGrad.hi[2], clipGrad.hi[3] * cp];
+            }
+            clipGhost = !!(behind &&
+              paintGhostColor(clipScaled, behind));
+          }
+          if (!(clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') || clipGhost) {
+            const fill = paintParseColor(
+              cs.webkitTextFillColor || cs.color);
+            if (fill) {
+              const prod = paintOpacityProduct(el);
+              const scaled = [fill[0], fill[1], fill[2],
+                fill[3] * prod];
+              if (scaled[3] === 0) verdict = true;
+              else {
+                const bg = occBg;
+                if (bg && paintGhostColor(scaled, bg)) verdict = true;
+              }
+              if (verdict) {
+                const bg = occBg;
+                if (cs.textShadow && cs.textShadow !== 'none') {
+                  const sm = String(cs.textShadow)
+                    .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+                  const shc = sm ? paintParseColor(sm[0]) : null;
+                  if (shc ? (shc[3] * prod > 0 &&
+                        (!bg || !paintGhostColor(
+                          [shc[0], shc[1], shc[2], shc[3] * prod],
+                          bg))) :
+                      (!bg || !paintGhostColor([0, 0, 0, prod], bg) ||
+                        !paintGhostColor([255, 255, 255, prod], bg))) {
+                    verdict = false;
+                  }
+                }
+                if (verdict &&
+                    parseFloat(cs.webkitTextStrokeWidth) > 0) {
+                  const stc = paintParseColor(cs.webkitTextStrokeColor);
+                  if (stc && stc[3] * prod > 0 &&
+                      (!bg || !paintGhostColor(
+                        [stc[0], stc[1], stc[2], stc[3] * prod], bg))) {
+                    verdict = false;
+                  }
+                }
+              }
+            }
+          }
+        }
+        paintCache.set(el, verdict);
+        return verdict;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01 indent: bada negative text-indent text ko
+    // box/clip/document se bahar bhejta hai. Text node ke Range
+    // rects asal paint jagah hain: koi rect clip ke andar ho
+    // (dusri line, chhota indent) toh text bacha rahega.
+    const indentTextHidden = function(textNode) {
+      try {
+        const el = textNode && textNode.parentElement;
+        if (!el || !String(textNode.nodeValue || '').trim()) return false;
+        const view = (el.ownerDocument &&
+          el.ownerDocument.defaultView) || window;
+        const cs = paintStyleOf(el);
+        if (!cs) return false;
+        const indent = parseFloat(cs.textIndent);
+        if (!isFinite(indent) || indent >= 0) return false;
+        const doc = el.ownerDocument;
+        const de = doc && doc.documentElement;
+        const sx = view.scrollX || 0;
+        const sy = view.scrollY || 0;
+        const docW = Math.max((de && de.scrollWidth) || 0,
+          view.innerWidth || 0);
+        const docH = Math.max((de && de.scrollHeight) || 0,
+          view.innerHeight || 0);
+        const clip = {
+          left: -sx, top: -sy,
+          right: docW > 0 ? docW - sx : Infinity,
+          bottom: docH > 0 ? docH - sy : Infinity
+        };
+        let node = el;
+        for (let depth = 0; depth < 64 && node; depth++) {
+          const ncs = node === el ? cs : paintStyleOf(node);
+          if (ncs) {
+            const clipX = ncs.overflowX === 'hidden' ||
+              ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+              ncs.overflowX === 'scroll';
+            const clipY = ncs.overflowY === 'hidden' ||
+              ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+              ncs.overflowY === 'scroll';
+            if (clipX || clipY) {
+              const nr = node.getBoundingClientRect();
+              if (clipX) {
+                clip.left = Math.max(clip.left, nr.left);
+                clip.right = Math.min(clip.right, nr.right);
+              }
+              if (clipY) {
+                clip.top = Math.max(clip.top, nr.top);
+                clip.bottom = Math.min(clip.bottom, nr.bottom);
+              }
+            }
+          }
+          node = paintParentOf(node);
+        }
+        const range = doc.createRange();
+        range.selectNode(textNode);
+        const rects = range.getClientRects();
+        let any = false;
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (r.width === 0 && r.height === 0) continue;
+          any = true;
+          if (r.right > clip.left && r.left < clip.right &&
+              r.bottom > clip.top && r.top < clip.bottom) return false;
+        }
+        return any;
+      } catch (_) { return false; }
+    };
+    let out = '';
+    const walk = function(n, isRoot) {
+      if (!n) return;
+      if (n.nodeType === 3) { out += n.nodeValue || ''; return; }
+      if (n.nodeType !== 1) return;
+      const tag = (n.tagName || '').toLowerCase();
+      if (!isRoot && n.matches && n.matches(stripSel)) return;
+      let cs = null;
+      try {
+        const view = (n.ownerDocument && n.ownerDocument.defaultView) || window;
+        cs = view && view.getComputedStyle ? view.getComputedStyle(n) : null;
+      } catch (_) { cs = null; }
+      if (!isRoot) {
+        const ariaHidden = n.getAttribute && n.getAttribute('aria-hidden');
+        if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return;
+        if (cs) {
+          if (cs.display === 'none') return;
+          if (parseFloat(cs.opacity) === 0) return;
+          const w = parseFloat(cs.width);
+          const h = parseFloat(cs.height);
+          if ((w === 0 && cs.overflowX === 'hidden') ||
+              (h === 0 && cs.overflowY === 'hidden')) return;
+          let rect = null;
+          try { rect = n.getBoundingClientRect(); } catch (_) { rect = null; }
+          if (rect && clipFullyInset(cs.clipPath, rect)) return;
+          if (geoTextHidden(n, rect)) return;
+        }
+      }
+      const softHidden = cs && (cs.visibility === 'hidden' ||
+        cs.visibility === 'collapse' || parseFloat(cs.fontSize) === 0 ||
+        paintTextHidden(n, cs));
+      const kids = n.childNodes || [];
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        if (tag === 'details' && !n.open &&
+            !((kid.tagName || '').toLowerCase() === 'summary')) continue;
+        if (softHidden && kid.nodeType === 3) continue;
+        if (kid.nodeType === 3 && indentTextHidden(kid)) continue;
+        walk(kid, false);
+      }
+    };
+    walk(node, true);
+    return out;
+  };
+  // BLIND-WIZARD-LOGIN-01: associated label teen raaston se --
+  // aria-labelledby, el.labels (label[for] + wrapping <label> dono,
+  // bina id wala login/wizard field bhi), phir closest/for fallback.
+  // Label text mein nested control (select options, button) ka text
+  // nahi ghusega: clone par strip. Must stay identical across
+  // discover and revalidate, warna REF_CHANGED false-positive hoga.
+  const labelTextOf = function(node) {
+    if (!node) return '';
+    return visibleText(node, true);
+  };
+  // CANARY-MATRIX-01: display:none/visibility:hidden <label> visible
+  // label nahi hai -- uska text discover label mein verbatim leak
+  // hota tha. Sirf label element skip karo (placeholder/name fallback
+  // chalega); aria-labelledby wala rasta (sr-only a11y) waisa hi.
+  // Must stay identical across discover, revalidate and
+  // resolve-target, warna REF_CHANGED false-positive hoga.
+  // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+  // document (top:-10000, translateY(-10000), fixed wahi)
+  // ya transform scale se rect dim <1px jabki layout size
+  // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+  // bhi; child rect wahi dikhata hai). Document coord =
+  // rect + scroll, scroll ke baad asal text bacha rahe;
+  // self/ancestor fixed ho toh viewport rect hi hisaab.
+  // width:0/height:0 overflow-visible paint (layout 0)
+  // ghost nahi. Must stay identical across discover /
+  // meta / revalidate / browse / extract / assert / JS.
+  const geoTextHidden = function(el, rect) {
+    try {
+      if (!rect) return false;
+      if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+          (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+        let scaled = false;
+        let sn = el;
+        for (let d = 0; sn && d < 64; d++) {
+          const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+          const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+          if (scs && ((scs.transform && scs.transform !== 'none') ||
+              (scs.scale && scs.scale !== 'none') ||
+              (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+          if (sn.parentElement) { sn = sn.parentElement; continue; }
+          const srn = sn.getRootNode ? sn.getRootNode() : null;
+          if (srn && srn.host) { sn = srn.host; continue; }
+          const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+          sn = sv2 ? sv2.frameElement : null;
+        }
+        if (scaled) return true;
+      }
+      if (rect.right >= -100 && rect.bottom >= -100) return false;
+      let node = el;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs && cs.position === 'fixed') {
+          return rect.right < -100 || rect.bottom < -100;
+        }
+        if (node.parentElement) { node = node.parentElement; continue; }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+        const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+        node = v2 ? v2.frameElement : null;
+      }
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+        rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+    } catch (_) { return false; }
+  };
+  const labelVisible = function(node) {
+    try {
+      const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return false;
+      const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+      const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+      if (!cs) return true;
+      if (cs.display === 'none' || cs.visibility === 'hidden' ||
+          cs.visibility === 'collapse') return false;
+      // LABEL-ROOT-01: label element khud hard-hidden ho (opacity:0,
+      // clip-path fully-inset, far-offscreen, zero-size
+      // overflow-hidden) toh poora text naam mein leak hota tha --
+      // visibleText root ka hard-hidden jaan-boojh kar nahi lagata
+      // (sr-only aria-labelledby bacha rahe), isliye gate yahan hai.
+      if (parseFloat(cs.opacity) === 0) return false;
+      const w = parseFloat(cs.width);
+      const h = parseFloat(cs.height);
+      if ((w === 0 && cs.overflowX === 'hidden') ||
+          (h === 0 && cs.overflowY === 'hidden')) return false;
+      let rect = null;
+      try { rect = node.getBoundingClientRect(); } catch (_) { rect = null; }
+      if (geoTextHidden(node, rect)) return false;
+      if (rect && cs.clipPath && cs.clipPath !== 'none') {
+        const s = String(cs.clipPath).trim().toLowerCase();
+        if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) return false;
+        const m = s.match(/^inset\(([^)]*)\)/);
+        if (m) {
+          const raw = m[1].trim().split(/\s+/).slice(0, 4);
+          if (raw.length && raw[0] !== '') {
+            const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+              : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+              : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+            const dim = [rect.height, rect.width, rect.height, rect.width];
+            const px = vals.map(function(v, i) {
+              const n = parseFloat(v);
+              if (!isFinite(n)) return 0;
+              return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+            });
+            if (px[0] + px[2] >= rect.height - 0.5 ||
+                px[1] + px[3] >= rect.width - 0.5) return false;
+          }
+        }
+      }
+      return true;
+    } catch (_) { return true; }
+  };
+  const assocLabel = function(el) {
+    const labelledby = el.getAttribute('aria-labelledby');
+    if (labelledby) {
+      const root = (el.getRootNode && el.getRootNode()) || document;
+      const parts = labelledby.split(/\s+/).filter(Boolean).map(function(id) {
+        const n = root.getElementById ? root.getElementById(id) : null;
+        return n ? labelTextOf(n) : '';
+      }).filter(function(t) { return t.trim(); });
+      if (parts.length) return parts.join(' ');
     }
-    const clone = node.cloneNode(true);
-    clone.querySelectorAll(stripSel).forEach(function(n) { n.remove(); });
-    return clone.textContent || '';
+    if (el.labels) {
+      for (let i = 0; i < el.labels.length; i++) {
+        if (labelVisible(el.labels[i])) {
+          const lt = labelTextOf(el.labels[i]);
+          if (lt.trim()) return lt;
+        }
+      }
+    }
+    const wrap = el.closest ? el.closest('label') : null;
+    if (wrap && labelVisible(wrap)) {
+      const wt = labelTextOf(wrap);
+      if (wt.trim()) return wt;
+    }
+    if (el.id) {
+      try {
+        const escaped = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : el.id.replace(/["\\]/g, '\\$&');
+        const labelRoot = (el.getRootNode && el.getRootNode()) || document;
+        const assoc = labelRoot.querySelector ? labelRoot.querySelector('label[for="' + escaped + '"]') : null;
+        if (assoc && labelVisible(assoc)) {
+          const at = labelTextOf(assoc);
+          if (at.trim()) return at;
+        }
+      } catch (_) {}
+    }
+    return '';
+  };
+  // REVALIDATE-HIDDEN-01: candidateHidden discover ke consider
+  // filter ka hi hisaab hai (own display/visibility, zero box,
+  // far-offscreen, composed-ancestor hardHidden). Issued state
+  // meta mein, act-time state JS_REVALIDATE mein; visible->hidden
+  // transition REF_CHANGED. Must stay identical across discover
+  // meta, revalidate and browse-discover.
+  const hardHiddenMemo = new Map();
+  const hardHiddenSelf = function(node) {
+    let v = hardHiddenMemo.get(node);
+    if (v !== undefined) return v;
+    v = false;
+    try {
+      const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') v = true;
+      else {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs) {
+          if (cs.display === 'none' || parseFloat(cs.opacity) === 0) v = true;
+          else {
+            const w = parseFloat(cs.width);
+            const h = parseFloat(cs.height);
+            if ((w === 0 && cs.overflowX === 'hidden') ||
+                (h === 0 && cs.overflowY === 'hidden')) v = true;
+            else if (cs.clipPath && cs.clipPath !== 'none') {
+              const rect = node.getBoundingClientRect();
+              const s = String(cs.clipPath).trim().toLowerCase();
+              if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) v = true;
+              else {
+                const m = s.match(/^inset\(([^)]*)\)/);
+                if (m) {
+                  const raw = m[1].trim().split(/\s+/).slice(0, 4);
+                  if (raw.length && raw[0] !== '') {
+                    const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+                      : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+                      : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+                    const dim = [rect.height, rect.width, rect.height, rect.width];
+                    const px = vals.map(function(val, i) {
+                      const n = parseFloat(val);
+                      if (!isFinite(n)) return 0;
+                      return val.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+                    });
+                    if (px[0] + px[2] >= rect.height - 0.5 ||
+                        px[1] + px[3] >= rect.width - 0.5) v = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    } catch (_) { v = false; }
+    hardHiddenMemo.set(node, v);
+    return v;
+  };
+  const hardHidden = function(el) {
+    let node = el;
+    for (let depth = 0; node && depth < 64; depth++) {
+      if (hardHiddenSelf(node)) return true;
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+    }
+    return false;
+  };
+  // INERT-01: element khud ya composed ancestor (shadow host /
+  // frameElement samet) inert ho toh woh control agent ke liye
+  // maujood hi nahi hai -- modal ke peeche ka background enabled
+  // control ki tarah list hota tha, aur inert input par fill/press
+  // chup-chaap kahin aur jaata tha. inert boolean attribute hai:
+  // inert="false" bhi inert hai (hasAttribute hi sahi hisaab).
+  // Modal dialog ke bahar ka hissa browser khud inert karta hai
+  // bina attribute ke; woh dialog:modal se pakda jaata hai --
+  // segment-start node (el / shadow host / frameElement) kisi
+  // modal dialog ke andar nahi toh inert. Ancestor chain par
+  // modal check nahi lagta, warna dialog ke andar ka control bhi
+  // body ancestor se inert ho jaata. Must stay identical across
+  // discover, discover meta, revalidate and browse-discover.
+  const modalCache = new Map();
+  const inertOf = function(el) {
+    let node = el;
+    let segmentStart = true;
+    for (let depth = 0; node && depth < 64; depth++) {
+      try {
+        if (node.hasAttribute && node.hasAttribute('inert')) return true;
+        if (segmentStart) {
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.nodeType === 9) {
+            let modals = modalCache.get(rootNode);
+            if (modals === undefined) {
+              modals = Array.from(rootNode.querySelectorAll('dialog:modal'));
+              modalCache.set(rootNode, modals);
+            }
+            if (modals.length &&
+                !modals.some(function(m) { return m.contains(node); })) {
+              return true;
+            }
+          }
+          segmentStart = false;
+        }
+      } catch (_) {}
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        node = rootNode.host; segmentStart = true; continue;
+      }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+      segmentStart = true;
+    }
+    return false;
+  };
+  // GEO-HIDDEN-01: geometry se gayab candidate -- transform
+  // scaleX(0)/scaleY(0)/scale(tiny) se rect ek dim <1px, ya
+  // far-above/far-left document (top:-10000, translateY(-10000);
+  // pehle sirf rect.right<-100 horizontal check tha, dono-dim-zero
+  // hi rukta tha). Document coord = rect + scroll, taaki scroll
+  // ke baad upar/left wala asal control bacha rahe; self/ancestor
+  // position:fixed ho toh viewport rect hi hisaab hai (scroll
+  // fixed ko document mein wapas nahi laata). Must stay identical
+  // across discover, discover meta, revalidate, browse-discover
+  // and the JS driver.
+  const geoHidden = function(el) {
+    try {
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 1 || rect.height < 1) return true;
+      if (rect.right >= -100 && rect.bottom >= -100) return false;
+      let node = el;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs && cs.position === 'fixed') {
+          return rect.right < -100 || rect.bottom < -100;
+        }
+        if (node.parentElement) { node = node.parentElement; continue; }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+        const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+        node = v2 ? v2.frameElement : null;
+      }
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const sx = view ? (view.scrollX || 0) : 0;
+      const sy = view ? (view.scrollY || 0) : 0;
+      return rect.right + sx < -100 || rect.bottom + sy < -100;
+    } catch (_) { return false; }
+  };
+
+  // TEXT-HIDDEN-01 + TEXT-HIDDEN-02 + TEXT-HIDDEN-03 +
+  // TEXT-HIDDEN-04: text paint gayab wala
+  // candidate bada box rakh kar bhi kuch paint nahi karta tha --
+  // naam ke saath invisible honeypot list hota tha. Channel:
+  // font-size:0, effective text fill alpha-0 (color /
+  // -webkit-text-fill-color transparent), same/near-colour camouflage
+  // (TEXT-HIDDEN-03: alpha-blended effective text rang ka
+  // WCAG contrast ratio background se < 1.25 aur max channel
+  // delta <= 40; 1.25 isliye ki grey-230/white 1.248 padhna
+  // namumkin hai par grey-225 1.308, black alpha .10 1.254
+  // aur asal halki UI #aaa 2.32 bachi rehti hai; delta guard
+  // hue-different equal-luminance text ko ghost nahi banata; effective background apna ya ancestor
+  // chain ka pehla opaque, bounded walk; gradient/image/
+  // semi-transparent background ancestor par composite
+  // (SEMI-GRADIENT-01), unknown layer fail-open, candidate
+  // visible rahega), aur bada negative text-indent jisse text
+  // box/clip/document se bahar chala jaye (Range rects se asal
+  // paint jagah, input par indent magnitude se), aur
+  // element/ancestor partial opacity (TEXT-HIDDEN-04:
+  // effective alpha = fill alpha * opacity product,
+  // filter:opacity() samet, composed ancestor chain; wahi
+  // ghostColor faisla, rescue paint bhi utna hi fade hota
+  // hai). Par sirf text
+  // gayab hona kaafi nahi: visible background-shape/border/
+  // outline/shadow, underline, text-shadow, ::before/::after
+  // content, placeholder, native widget paint, ya descendant
+  // icon/override text ho toh control asal mein dikhta hai, woh
+  // bacha rahega. Ancestor font/color inherit hokar el ke
+  // computed style mein hi dikhta hai. Must stay identical
+  // across discover, discover meta, revalidate, browse-discover
+  // and the JS driver.
+  const alphaZero = function(s) {
+    if (!s) return false;
+    const v = String(s).trim().toLowerCase();
+    if (v === 'transparent') return true;
+    let m = v.match(/^(?:rgba|hsla)\(([^)]*)\)$/);
+    if (m) {
+      const parts = m[1].split(',');
+      const a = parseFloat(parts[parts.length - 1]);
+      return isFinite(a) && a === 0;
+    }
+    m = v.match(/\/\s*([0-9.]+)%?\s*\)$/);
+    if (m) return parseFloat(m[1]) === 0;
+    return false;
+  };
+  // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+  // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+  // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+  // ghost fail-open leak hota tha (candidate + extract/label/
+  // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+  // bahar clamp. Must stay identical across all copies.
+  const parseColor = function(s) {
+    if (!s) return null;
+    const v = String(s).trim().toLowerCase();
+    if (v === 'transparent') return [0, 0, 0, 0];
+    const clamp255 = function(x) {
+      return Math.round(Math.min(255, Math.max(0, x)));
+    };
+    const gamma = function(c) {
+      return c <= 0.0031308 ? 12.92 * c :
+        1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    };
+    const fromLinear = function(r, g, b, a) {
+      return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+        clamp255(gamma(b) * 255), a];
+    };
+    const xyzToSrgb = function(x, y, z, a) {
+      return fromLinear(
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+    };
+    const num = function(tok, pctScale) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+      return n;
+    };
+    const hue = function(tok) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('turn') !== -1) n = n * 360;
+      else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+      else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+      return n * Math.PI / 180;
+    };
+    const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+    if (!m) return null;
+    const fn = m[1];
+    const slash = m[2].split('/');
+    const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+      .filter(function(x) { return x.length > 0; });
+    let alpha = 1;
+    const alphaTok = slash.length > 1 ? slash[1].trim() :
+      (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+        parts[3] : null);
+    if (alphaTok !== null && alphaTok !== '') {
+      alpha = num(alphaTok, 1);
+      if (alpha === null) return null;
+    }
+    if (fn === 'rgb' || fn === 'rgba') {
+      if (parts.length < 3) return null;
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        const n = num(parts[i], 255);
+        if (n === null) return null;
+        out.push(clamp255(n));
+      }
+      out.push(alpha);
+      return out;
+    }
+    if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+      if (parts.length < 3) return null;
+      const h = hue(parts[0]);
+      const s1 = num(parts[1], 1);
+      const s2 = num(parts[2], 1);
+      if (h === null || s1 === null || s2 === null) return null;
+      let r, g, b;
+      if (fn === 'hwb') {
+        const pure = [0, 1, 2].map(function(i) {
+          const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        });
+        const w = Math.min(1, Math.max(0, s1));
+        const bl = Math.min(1, Math.max(0, s2));
+        if (w + bl >= 1) {
+          const grey = w / (w + bl);
+          r = g = b = grey;
+        } else {
+          r = pure[0] * (1 - w - bl) + w;
+          g = pure[1] * (1 - w - bl) + w;
+          b = pure[2] * (1 - w - bl) + w;
+        }
+      } else {
+        const sat = Math.min(1, Math.max(0, s1));
+        const li = Math.min(1, Math.max(0, s2));
+        const a2 = sat * Math.min(li, 1 - li);
+        const f = function(n) {
+          const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        };
+        r = f(0); g = f(8); b = f(4);
+      }
+      return [clamp255(r * 255), clamp255(g * 255),
+        clamp255(b * 255), alpha];
+    }
+    if (fn === 'oklch' || fn === 'oklab') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 1);
+      let oa, ob;
+      if (fn === 'oklch') {
+        const C = num(parts[1], 0.4);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        oa = C * Math.cos(H); ob = C * Math.sin(H);
+      } else {
+        oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+      }
+      if (L === null || oa === null || ob === null) return null;
+      const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+      const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+      const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+      return fromLinear(
+        4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+        -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+        -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+        alpha);
+    }
+    if (fn === 'lab' || fn === 'lch') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 100);
+      let la, lb;
+      if (fn === 'lch') {
+        const C = num(parts[1], 150);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        la = C * Math.cos(H); lb = C * Math.sin(H);
+      } else {
+        la = num(parts[1], 125); lb = num(parts[2], 125);
+      }
+      if (L === null || la === null || lb === null) return null;
+      const fy = (L + 16) / 116;
+      const fx = fy + la / 500;
+      const fz = fy - lb / 200;
+      const finv = function(t) {
+        return t > 6 / 29 ? t * t * t :
+          3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+      };
+      const x50 = 0.96422 * finv(fx);
+      const y50 = finv(fy);
+      const z50 = 0.82521 * finv(fz);
+      return xyzToSrgb(
+        0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+        -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+        0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+        alpha);
+    }
+    if (fn === 'color') {
+      if (parts.length < 4) return null;
+      const space = parts[0];
+      const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+      if (c[0] === null || c[1] === null || c[2] === null) return null;
+      if (space === 'srgb') {
+        return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+          clamp255(c[2] * 255), alpha];
+      }
+      if (space === 'srgb-linear') {
+        return fromLinear(c[0], c[1], c[2], alpha);
+      }
+      const degamma = function(x) {
+        return x <= 0.04045 ? x / 12.92 :
+          Math.pow((x + 0.055) / 1.055, 2.4);
+      };
+      if (space === 'display-p3') {
+        const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+        return xyzToSrgb(
+          0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+          0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+          0.0451133819 * g + 1.0439443689 * b, alpha);
+      }
+      if (space === 'rec2020') {
+        const dg = function(x) {
+          const ax = Math.abs(x);
+          const lin = ax < 0.081 ? ax / 4.5 :
+            Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+          return x < 0 ? -lin : lin;
+        };
+        const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+        return xyzToSrgb(
+          0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+          0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+          0.0280726930 * g + 1.0609850577 * b, alpha);
+      }
+      // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+      // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+      // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+      // null par camo ghost fail-open leak hota tha.
+      if (space === 'xyz' || space === 'xyz-d65') {
+        return xyzToSrgb(c[0], c[1], c[2], alpha);
+      }
+      if (space === 'xyz-d50') {
+        return xyzToSrgb(
+          0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+          -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+          0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+          alpha);
+      }
+      if (space === 'a98-rgb') {
+        const dg98 = function(x) {
+          return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+        };
+        const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+        return xyzToSrgb(
+          0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+          0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+          0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+          alpha);
+      }
+      if (space === 'prophoto-rgb') {
+        const dgpp = function(x) {
+          return Math.abs(x) <= 0.03125 ? x / 16 :
+            (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+        };
+        const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+        const x50 = 0.7977667167 * r + 0.1351816932 * g +
+          0.0313473496 * b;
+        const y50 = 0.2880748285 * r + 0.7118352343 * g +
+          0.0000856539 * b;
+        const z50 = 0.8251651007 * b;
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      return null;
+    }
+    return null;
+  };
+  // TEXT-HIDDEN-03 ghost rang: fg ko bg par alpha-blend karke
+  // (effective = fg*alpha + bg*(1-alpha)) WCAG relative
+  // luminance contrast ratio < 1.25 aur blended max channel
+  // delta <= 40 toh paint background se alag padha hi nahi ja
+  // sakta. Threshold conservative hai: WCAG AA 4.5/3 se bahut
+  // neeche, asal low-contrast UI (#aaa/white 2.32, grey-200
+  // 1.67, black alpha .20 1.61) bachi rehti hai; boundary
+  // grey-230/white 1.248 ghost, grey-225 1.308 keep, black
+  // alpha .08 1.196 ghost, alpha .10 1.254 keep. Delta guard
+  // hue-different equal-luminance (red/green148 ratio ~1.0)
+  // ko bachaata hai. Same-rgb semi-transparent ka blended
+  // rang har alpha par bg hi hai, woh bhi yahin pakda jaata hai.
+  const ghostColor = function(fg, bg) {
+    if (!fg || !bg) return false;
+    if (fg.lo || bg.lo) {
+      const corners = function(c, alpha) {
+        if (!c.lo) return [c];
+        const out = [];
+        for (let i = 0; i < 8; i++) out.push([
+          (i & 1) ? c.hi[0] : c.lo[0],
+          (i & 2) ? c.hi[1] : c.lo[1],
+          (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+        return out;
+      };
+      const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+      const bgs = corners(bg, bg[3]);
+      for (let i = 0; i < fgs.length; i++) {
+        for (let j = 0; j < bgs.length; j++) {
+          if (!ghostColor(fgs[i], bgs[j])) return false;
+        }
+      }
+      return true;
+    }
+    const a = Math.min(1, Math.max(0, fg[3]));
+    const eff = [0, 1, 2].map(function(i) {
+      return fg[i] * a + bg[i] * (1 - a);
+    });
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(eff[i] - bg[i]) > 40) return false;
+    }
+    const lum = function(c) {
+      const f = function(v) {
+        v = v / 255;
+        return v <= 0.03928 ? v / 12.92 :
+          Math.pow((v + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+        0.0722 * f(c[2]);
+    };
+    const le = lum(eff);
+    const lb = lum(bg);
+    const hi = Math.max(le, lb);
+    const lo = Math.min(le, lb);
+    return (hi + 0.05) / (lo + 0.05) < 1.25;
+  };
+  const parentOf = function(node) {
+    let next = node.parentElement || null;
+    if (!next && node.getRootNode) {
+      try {
+        const root = node.getRootNode();
+        next = root && root.host ? root.host : null;
+      } catch (_) {}
+    }
+    if (!next) {
+      try {
+        const v = node.ownerDocument &&
+          node.ownerDocument.defaultView;
+        next = v ? v.frameElement : null;
+      } catch (_) {}
+    }
+    return next;
+  };
+  // TEXT-HIDDEN-04 effective opacity: element + composed
+  // ancestor chain (shadow host / frameElement samet, bounded
+  // 64) ke opacity aur filter:opacity() ka product. Descendant
+  // ancestor opacity cancel nahi kar sakta -- product hi asal
+  // paint alpha hai (opacity .05 ratio 1.117 ghost, .08 1.196
+  // ghost, product .3*.3=.09 1.225 ghost, .10 1.254 keep,
+  // .20 1.606 keep, .50 3.977 keep, black-on-white).
+  // Unknown/unparseable = fail-open (product 1, candidate
+  // visible), TEXT-HIDDEN-01 wala sabak: unknown !=
+  // transparent. Depth bound par partial product upper bound
+  // hai: ghost faisla tab bhi sahi, keep fail-open.
+  const scaledColor = function(c, scale) {
+  if (!c) return null;
+  const out = [c[0], c[1], c[2], c[3] * scale];
+  if (c.lo) {
+    out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * scale];
+    out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * scale];
+  }
+  return out;
+};
+  const filterOpacity = function(cs) {
+    try {
+      const f = String((cs && cs.filter) || 'none')
+        .trim().toLowerCase();
+      if (!f || f === 'none') return 1;
+      if (f.indexOf('url(') !== -1) return null;
+      let prod = 1;
+      const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+      let m;
+      while ((m = re.exec(f)) !== null) {
+        let v = parseFloat(m[1]);
+        if (!isFinite(v)) return null;
+        if (m[2] === '%') v = v / 100;
+        prod *= Math.min(1, Math.max(0, v));
+      }
+      return prod;
+    } catch (_) { return null; }
+  };
+  const opacityProduct = function(el, csOpt) {
+    let prod = 1;
+    let node = el;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      try {
+        const view = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        const cs = (node === el && csOpt) ? csOpt :
+          view.getComputedStyle(node);
+        const o = parseFloat(cs.opacity);
+        if (!isFinite(o)) return 1;
+        prod *= Math.min(1, Math.max(0, o));
+        const fo = filterOpacity(cs);
+        if (fo === null) return 1;
+        prod *= fo;
+        if (prod === 0) return 0;
+      } catch (_) { return 1; }
+      node = parentOf(node);
+    }
+    return prod;
+  };
+  // Unknown paint (image/native widget/unparseable rang) tabhi
+  // rescue hai jab scale par sabse zyada contrast wala paint
+  // (kala ya safed) background se ghost na ho; bg unknown ho
+  // toh fail-open visible.
+  const unknownPaintVisible = function(scale, bg) {
+    if (!bg) return true;
+    return !(ghostColor([0, 0, 0, scale], bg) &&
+      ghostColor([255, 255, 255, scale], bg));
+  };
+  // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+  // rang hai -- har layer gradient ho aur saare stops ek dusre
+  // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+  // background wahi rang hai (backgroundColor par composite
+  // samet, upar wali opaque layer neeche wali ko dhak deti
+  // hai). Transparent gradient ignore (false); asal multi-
+  // colour gradient, url()/image-set, chhota background-size
+  // ya unparseable stop unknown (null) -- fail-open.
+  const solidGradientBg = function(cs, el) {
+      // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+      // range hai. Multi-colour gradient / solid data-SVG /
+      // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+      // ghost tabhi jab text range ke har kone par camo ho
+      // (ghostColor range-aware hai). Partial patch (chhota
+      // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+      // patch ke bahar wala ancestor rang bhi range mein rahe --
+      // readable surround par text bacha rahega. Unknown image/
+      // unparseable stop ab bhi null fail-open.
+      try {
+        const img = String((cs && cs.backgroundImage) || 'none').trim();
+        if (!img || img === 'none') return false;
+        const splitTop = function(s) {
+          const out = [];
+          let depth = 0, start = 0, quote = '';
+          for (let p = 0; p < s.length; p++) {
+            const ch = s[p];
+            if (quote) {
+              if (ch === quote && s[p - 1] !== '\\') quote = '';
+            } else if (ch === '"' || ch === "'") quote = ch;
+            else if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            else if (ch === ',' && depth === 0) {
+              out.push(s.slice(start, p));
+              start = p + 1;
+            }
+          }
+          out.push(s.slice(start));
+          return out;
+        };
+        const mkRange = function(lo, hi) {
+          const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          r.lo = lo.slice();
+          r.hi = hi.slice();
+          return r;
+        };
+        const solidRange = function(c) { return mkRange(c, c); };
+        const unionRange = function(a, b) {
+          if (!a) return b;
+          if (!b) return a;
+          const lo = [], hi = [];
+          for (let i = 0; i < 4; i++) {
+            lo.push(Math.min(a.lo[i], b.lo[i]));
+            hi.push(Math.max(a.hi[i], b.hi[i]));
+          }
+          return mkRange(lo, hi);
+        };
+        const overRange = function(top, under) {
+          if (!under) return top;
+          if (top.lo[3] >= 1) return top;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [top.lo[ch], top.hi[ch]];
+            const ta = [top.lo[3], top.hi[3]];
+            const uv = [under.lo[ch], under.hi[ch]];
+            const ua = [under.lo[3], under.hi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+          hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+          return mkRange(lo, hi);
+        };
+        const named = {white:[255,255,255,1],black:[0,0,0,1],
+          red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+          yellow:[255,255,0,1],gray:[128,128,128,1],
+          grey:[128,128,128,1],silver:[192,192,192,1],
+          maroon:[128,0,0,1],purple:[128,0,128,1],
+          fuchsia:[255,0,255,1],lime:[0,255,0,1],
+          olive:[128,128,0,1],navy:[0,0,128,1],
+          teal:[0,128,128,1],aqua:[0,255,255,1],
+          orange:[255,165,0,1],transparent:[0,0,0,0]};
+        const anyColor = function(tok) {
+          const t = String(tok).trim().toLowerCase();
+          if (named[t]) return named[t].slice();
+          if (t[0] === '#') {
+            let h = t.slice(1);
+            if (h.length === 3 || h.length === 4) {
+              h = h.split('').map(function(x) { return x + x; }).join('');
+            }
+            if (h.length !== 6 && h.length !== 8) return null;
+            return [parseInt(h.slice(0, 2), 16),
+              parseInt(h.slice(2, 4), 16),
+              parseInt(h.slice(4, 6), 16),
+              h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+          }
+          return parseColor(t);
+        };
+        const svgRange = function(url) {
+          // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+          // paints (multi rect/circle/path..., gradient-fill stops,
+          // default kala fill, stroke) ka union rang-range; rect
+          // coverage (halves/viewBox-full samet) se alpha-lo, warna
+          // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+          // range mein rahe. Script/image/use/pattern/filter/mask/
+          // style/class/g-inheritance/currentColor/var unknown
+          // (null) -- fail-open, readable mix bacha rahega.
+          try {
+            const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+            if (!m) return null;
+            let svg = m[1];
+            if (/^[\s\S]{0,56};base64,/i.test(url)) {
+              svg = atob(svg.replace(/\s/g, ''));
+            } else {
+              svg = decodeURIComponent(svg);
+            }
+            if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+            const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+            if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+            if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+            const attr = function(tag, name) {
+              const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+              return am ? am[1].trim() : null;
+            };
+            const styleVal = function(tag, name) {
+              const style = attr(tag, 'style') || '';
+              const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+              return sm ? sm[1].trim() : null;
+            };
+            const pick = function(tag, name) {
+              const v = styleVal(tag, name);
+              return v !== null ? v : attr(tag, name);
+            };
+            const opOf = function(tag, name) {
+              const v = pick(tag, name);
+              if (v === null) return 1;
+              const n = parseFloat(v);
+              if (!isFinite(n)) return -1;
+              return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+            };
+            const paint = function(value, mul) {
+              // Rangon ki list, [] = paint nahi, null = unknown.
+              if (value === null) value = 'black';
+              const v = String(value).trim();
+              if (/^none$/i.test(v)) return [];
+              if (/var\(|currentColor/i.test(v)) return null;
+              const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+              if (um) {
+                const gre = new RegExp(
+                  '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                  um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                const gm = svg.match(gre);
+                if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                if (!stops.length) return null;
+                const out = [];
+                for (let i = 0; i < stops.length; i++) {
+                  if (/\bclass\s*=/i.test(stops[i])) return null;
+                  const so = opOf(stops[i], 'stop-opacity');
+                  if (so < 0) return null;
+                  const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                  if (!sc || sc.length !== 1) return null;
+                  out.push(sc[0]);
+                }
+                return out;
+              }
+              if (/^url\(/i.test(v)) return null;
+              const c = anyColor(v);
+              if (!c) return null;
+              c[3] *= mul;
+              return [c];
+            };
+            const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+              .map(parseFloat);
+            const hasVb = vb.length === 4 && vb.every(isFinite) &&
+              vb[2] > 0 && vb[3] > 0;
+            const shapes = svg.match(
+              /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+            if (!shapes.length) return false;
+            if (shapes.length > 256) return null;
+            let acc = null;
+            const covRects = [];
+            for (let i = 0; i < shapes.length; i++) {
+              const tag = shapes[i];
+              const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+              if (/\bclass\s*=/i.test(tag)) return null;
+              const style = attr(tag, 'style') || '';
+              if (/var\(/i.test(style)) return null;
+              if (/display\s*:\s*none/i.test(style) ||
+                  /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                  /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                continue;
+              }
+              const op = opOf(tag, 'opacity');
+              const fo = opOf(tag, 'fill-opacity');
+              const so = opOf(tag, 'stroke-opacity');
+              if (op < 0 || fo < 0 || so < 0) return null;
+              const fills = paint(pick(tag, 'fill'), op * fo);
+              if (fills === null) return null;
+              let colors = fills.slice();
+              const stroke = pick(tag, 'stroke');
+              if (stroke !== null) {
+                const sc = paint(stroke, op * so);
+                if (sc === null) return null;
+                colors = colors.concat(sc);
+              }
+              for (let j = 0; j < colors.length; j++) {
+                acc = unionRange(acc, solidRange(colors[j]));
+              }
+              // Rect coverage: geometry % ya viewBox units mein ho,
+              // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+              if (kind === 'rect' && fills.length &&
+                  !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                  !(parseFloat(attr(tag, 'rx')) > 0) &&
+                  !(parseFloat(attr(tag, 'ry')) > 0)) {
+                const axis = function(v, origin, span) {
+                  if (v === null) return null;
+                  const t = String(v).trim();
+                  const n = parseFloat(t);
+                  if (!isFinite(n)) return null;
+                  if (n === 0) return 0;
+                  if (/%$/.test(t)) return n;
+                  if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                    return (n - origin) / span * 100;
+                  }
+                  return null;
+                };
+                const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                const w = axis(attr(tag, 'width'), 0, vb[2]);
+                const h = axis(attr(tag, 'height'), 0, vb[3]);
+                // width/height % wahi hai; units mein span se % banta
+                // hai lekin origin ghataana galat hoga -- axis() width
+                // par origin 0 deta hai, isliye w/h seedha % hai.
+                if (x !== null && y !== null && w !== null && h !== null &&
+                    w > 0 && h > 0) {
+                  let minA = 1;
+                  for (let j = 0; j < fills.length; j++) {
+                    if (fills[j][3] < minA) minA = fills[j][3];
+                  }
+                  covRects.push([x, y, x + w, y + h, minA]);
+                }
+              }
+            }
+            if (!acc) return false;
+            let coverAlpha = 0;
+            if (covRects.length) {
+              const xs = [0, 100], ys = [0, 100];
+              for (let i = 0; i < covRects.length; i++) {
+                xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+              }
+              const uniq = function(a) {
+                return a.sort(function(p, q) { return p - q; })
+                  .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+              };
+              const ux = uniq(xs), uy = uniq(ys);
+              if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                coverAlpha = 1;
+                for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                  for (let yi = 0; yi + 1 < uy.length; yi++) {
+                    const cx = (ux[xi] + ux[xi + 1]) / 2;
+                    const cy = (uy[yi] + uy[yi + 1]) / 2;
+                    let best = 0;
+                    for (let i = 0; i < covRects.length; i++) {
+                      const r = covRects[i];
+                      if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                          cy <= r[3] && r[4] > best) best = r[4];
+                    }
+                    if (best < coverAlpha) coverAlpha = best;
+                    if (coverAlpha === 0) break;
+                  }
+                }
+              }
+            }
+            if (coverAlpha > 0 && hasVb) {
+              // viewBox letterbox (preserveAspectRatio meet) par
+              // viewport ke bahar transparent band rehta hai; aspect
+              // match ya background-size cover ho tabhi daava rakho.
+              const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                .trim().toLowerCase();
+              const bgSize = String((cs && cs.backgroundSize) || '');
+              if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                let okAspect = false;
+                try {
+                  if (el && el.getBoundingClientRect) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                      okAspect = Math.abs(
+                        (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                    }
+                  }
+                } catch (_) {}
+                if (!okAspect) coverAlpha = 0;
+              }
+            }
+            acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+            acc.lo[3] = coverAlpha;
+            if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+            return acc;
+          } catch (_) { return null; }
+        };
+        const layerRange = function(t) {
+          t = t.trim();
+          if (!t || t === 'none') return false;
+          let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+          if (m) {
+            const cands = splitTop(m[1]);
+            let acc = null;
+            for (let i = 0; i < cands.length; i++) {
+              let cand = cands[i].trim()
+                .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                .replace(/\s+type\([^)]*\)\s*$/i, '')
+                .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                .trim();
+              if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+              const r = layerRange(cand);
+              if (r === null) return null;
+              if (r) acc = unionRange(acc, r);
+            }
+            return acc || null;
+          }
+          m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+          if (m) {
+            const parts = splitTop(m[1]);
+            if (parts.length < 2) return null;
+            const a = layerRange(parts[0]);
+            const b = layerRange(parts[1]);
+            if (!a || !b) return null;
+            return unionRange(a, b);
+          }
+          m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+          if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+          m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+          if (!m) return null;
+          if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+          const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+          if (!toks.length) return null;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ti = 0; ti < toks.length; ti++) {
+            const c = anyColor(toks[ti]);
+            if (!c) return null;
+            for (let ch = 0; ch < 4; ch++) {
+              if (c[ch] < lo[ch]) lo[ch] = c[ch];
+              if (c[ch] > hi[ch]) hi[ch] = c[ch];
+            }
+          }
+          const r = mkRange(lo, hi);
+          r.isGradient = true;
+          return r;
+        };
+        const listAt = function(s, i) {
+          const parts = splitTop(String(s || ''));
+          return (parts[i % parts.length] || '').trim().toLowerCase();
+        };
+        const covers = function(li, range) {
+          const size = listAt(cs.backgroundSize || 'auto', li);
+          const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+          const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+          const rt = repeat.split(/\s+/);
+          let repX = false, repY = false;
+          if (repeat === 'repeat' || repeat === 'space' ||
+              repeat === 'round') { repX = repY = true; }
+          else if (repeat === 'repeat-x') repX = true;
+          else if (repeat === 'repeat-y') repY = true;
+          else if (rt.length === 2) {
+            repX = rt[0] !== 'no-repeat';
+            repY = rt[1] !== 'no-repeat';
+          } else if (repeat !== 'no-repeat') return null;
+          if (size === 'cover') return true;
+          if (size === 'contain' && range.isGradient) return true;
+          let areaW = 0, areaH = 0;
+          if (el && el.getBoundingClientRect) {
+            const rect = el.getBoundingClientRect();
+            areaW = rect.width;
+            areaH = rect.height;
+            const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+            if (origin === 'padding-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0);
+            } else if (origin === 'content-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0) +
+                (parseFloat(cs.paddingLeft) || 0) +
+                (parseFloat(cs.paddingRight) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0) +
+                (parseFloat(cs.paddingTop) || 0) +
+                (parseFloat(cs.paddingBottom) || 0);
+            }
+          }
+          const st = size.split(/\s+/);
+          const posT = pos.split(/\s+/);
+          const axis = function(tok, area, rep, posTok) {
+            if (!tok || tok === 'auto') {
+              return !!(range.isGradient || range.svgFill || rep);
+            }
+            if (tok === 'cover') return true;
+            if (tok === 'contain') return !!range.isGradient;
+            let sizePx = null;
+            if (/%$/.test(tok)) {
+              if (!(area > 0)) {
+                return parseFloat(tok) >= 100 && rep === false ?
+                  true : (rep || parseFloat(tok) >= 100);
+              }
+              sizePx = parseFloat(tok) / 100 * area;
+            } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+            else return null;
+            if (!(sizePx > 0)) return false;
+            if (rep) return true;
+            if (!(area > 0)) return false;
+            let off = 0;
+            if (posTok && /%$/.test(posTok)) {
+              off = (area - sizePx) * parseFloat(posTok) / 100;
+            } else if (posTok && /px$/.test(posTok)) {
+              off = parseFloat(posTok);
+            }
+            return off <= 0.5 && off + sizePx >= area - 0.5;
+          };
+          const cx = axis(st[0], areaW, repX, posT[0]);
+          const cy = axis(st.length > 1 ? st[1] : 'auto',
+            areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+          if (cx === null || cy === null) return null;
+          return cx && cy;
+        };
+        const layers = splitTop(img);
+        let acc = null;
+        for (let li = 0; li < layers.length; li++) {
+          const range = layerRange(layers[li]);
+          if (range === false) continue;
+          if (!range) return null;
+          const cov = covers(li, range);
+          if (cov === null) return null;
+          if (!cov) range.lo[3] = 0;
+          acc = acc ? overRange(acc, range) : range;
+          if (acc.lo[3] >= 0.999) {
+            acc.lo[3] = 1;
+            acc.hi[3] = 1;
+            acc[3] = 1;
+            return acc;
+          }
+        }
+        if (!acc || acc.hi[3] === 0) return false;
+        const bgc = parseColor(cs.backgroundColor);
+        if (!bgc) return null;
+        if (bgc[3] === 0) return acc;
+        return overRange(acc, solidRange(bgc));
+      } catch (_) { return null; }
+    }
+  const paintVisible = function(cs, scale, eff, anc, el) {
+    // TEXT-HIDDEN-04: faded paint ka rescue rang-aware hai;
+    // scale 1 par purana hisaab bilkul waisa hi.
+    if (scale !== undefined && scale < 1) {
+      return camoPaintVisible(cs, eff, anc, scale, el);
+    }
+    try {
+      const gradBg = (cs.backgroundImage &&
+          cs.backgroundImage !== 'none') ?
+        solidGradientBg(cs, el) : false;
+      if (gradBg === null) return true;
+      if (gradBg && (gradBg.hi ? gradBg.hi[3] : gradBg[3]) > 0) {
+        const clipBg = String(cs.webkitBackgroundClip ||
+          cs.backgroundClip || '').toLowerCase() === 'text';
+        if (!clipBg || !anc ||
+            !ghostColor(scaledColor(gradBg,
+              scale === undefined ? 1 : scale), anc)) return true;
+      } else if (!alphaZero(cs.backgroundColor)) return true;
+      const sides = ['Top', 'Right', 'Bottom', 'Left'];
+      for (let i = 0; i < 4; i++) {
+        const w = parseFloat(cs['border' + sides[i] + 'Width']);
+        const st = cs['border' + sides[i] + 'Style'];
+        if (w > 0 && st !== 'none' && st !== 'hidden' &&
+            !alphaZero(cs['border' + sides[i] + 'Color'])) return true;
+      }
+      if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none' &&
+          cs.outlineStyle !== 'hidden' && !alphaZero(cs.outlineColor)) {
+        return true;
+      }
+      if (cs.boxShadow && cs.boxShadow !== 'none') return true;
+    } catch (_) {}
+    return false;
+  };
+  // Camouflage mein shape tabhi visible hai jab woh effective /
+  // peeche wale background se alag rang ka ho; anc null (unknown
+  // peeche) par fail-open visible maano.
+  const camoPaintVisible = function(cs, eff, anc, scale, el) {
+    const sc = scale === undefined ? 1 : scale;
+    try {
+      let gradBg = false;
+      if (cs.backgroundImage && cs.backgroundImage !== 'none') {
+        gradBg = solidGradientBg(cs, el);
+        if (gradBg === null) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+        if (gradBg && (gradBg.hi ? gradBg.hi[3] : gradBg[3]) > 0 &&
+            (!anc || !ghostColor(scaledColor(gradBg, sc), anc))) {
+          return true;
+        }
+      }
+      if (!gradBg) {
+        const bg = parseColor(cs.backgroundColor);
+        if (bg && bg[3] > 0 &&
+            (!anc || !ghostColor(scaledColor(bg, sc), anc))) {
+          return true;
+        }
+        if (!bg && cs.backgroundColor &&
+            !alphaZero(cs.backgroundColor)) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      const sides = ['Top', 'Right', 'Bottom', 'Left'];
+      for (let i = 0; i < 4; i++) {
+        const w = parseFloat(cs['border' + sides[i] + 'Width']);
+        const st = cs['border' + sides[i] + 'Style'];
+        if (!(w > 0 && st !== 'none' && st !== 'hidden')) continue;
+        const bc = parseColor(cs['border' + sides[i] + 'Color']);
+        if (bc && bc[3] > 0 &&
+            !(ghostColor(scaledColor(bc, sc), eff) && anc &&
+              ghostColor(scaledColor(bc, sc), anc))) {
+          return true;
+        }
+        if (!bc && !alphaZero(cs['border' + sides[i] + 'Color'])) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      if (parseFloat(cs.outlineWidth) > 0 && cs.outlineStyle !== 'none' &&
+          cs.outlineStyle !== 'hidden') {
+        const oc = parseColor(cs.outlineColor);
+        if (oc && oc[3] > 0 &&
+            (!anc || !ghostColor(scaledColor(oc, sc), anc))) {
+          return true;
+        }
+        if (!oc && !alphaZero(cs.outlineColor)) {
+          return unknownPaintVisible(sc, anc || eff);
+        }
+      }
+      if (cs.boxShadow && cs.boxShadow !== 'none') {
+        if (sc >= 1) return true;
+        const sm = String(cs.boxShadow).match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+        const shc = sm ? parseColor(sm[0]) : null;
+        if (shc ? (shc[3] > 0 &&
+              !ghostColor(scaledColor(shc, sc), anc || eff)) :
+            unknownPaintVisible(sc, anc || eff)) return true;
+      }
+    } catch (_) {}
+    return false;
+  };
+  // Effective background: apna layer peeche wale ancestor
+  // composite par (SEMI-GRADIENT-01, bounded 64). Unknown
+  // layer (multi-colour/url/unparseable) semi ke neeche ho
+  // toh unknown (null) -- fail-open.
+  const effectiveBg = function(el, cs, view) {
+    // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+    // transparent backgroundColor par, ya semi bgColor)
+    // ancestor chain par composite hota hai -- pehle semi
+    // par null (fail-open) tha aur composite-rang camo text
+    // leak hota tha. Unknown layer (multi-colour/url/
+    // unparseable) semi ke neeche ho toh ab bhi null
+    // fail-open; opaque apna ho toh anc unknown null.
+    // eff = apna layer anc (peeche wala composite) par;
+    // apna transparent ho toh eff = anc. Koi opaque na
+    // mile toh default canvas: light mein safed, dark
+    // mein unknown. Bounded walk 64.
+        const over = function(top, under) {
+          const tlo = top.lo || top, thi = top.hi || top;
+          if (tlo[3] >= 1) return top;
+          if (!under) return null;
+          const ulo = under.lo || under, uhi = under.hi || under;
+          const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+            const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+          hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+          const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          out.lo = lo;
+          out.hi = hi;
+          return out;
+        };
+    const ovParse = parseColor;
+    const ovSolid = solidGradientBg;
+    const ovOpacity = opacityProduct;
+    const ovParent = parentOf;
+    const ovStyle = function(node) {
+      try {
+        const v = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        return v.getComputedStyle(node);
+      } catch (_) { return null; }
+    };
+    // GHOST-OVERLAP-01: effective background sirf ancestor
+    // chain nahi hai -- candidate ke peeche paint hone wala
+    // non-ancestor element (absolute sibling overlay, negative
+    // z-index, pointer-events:none samet) asal background hai.
+    // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+    // 8 text rect): peeche wale painted layer cell-coverage se
+    // composite hote hain (halves/partial samet; partial par
+    // ancestor rang union mein rehta hai isliye readable hissa
+    // bacha rehta hai), paint order elementsFromPoint stack se,
+    // pointer-events:none / viewport-bahar par sibling z-index/
+    // DOM fallback se. Unknown peeche paint (raster/external
+    // image, transform, clip-path, filter) cell mein dikhe toh
+    // null fail-open; order unknown (non-sibling pe-none,
+    // shadow/frame paar) layer ignore = purana fail-open.
+    // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+    // naapa jaata hai -- har text-rect cell mein front
+    // composite alpha lo >= 0.98 ho toh text occluded
+    // (result par occluded flag), partial/semi readable/
+    // unknown-alpha (raster/external) front fail-open keep.
+    const overlapAdjust = function(el, anc) {
+      try {
+        if (!el || el.nodeType !== 1) return anc;
+        const doc = el.ownerDocument;
+        if (!doc) return anc;
+        const view = doc.defaultView || window;
+        const er = el.getBoundingClientRect();
+        if (!(er.width > 0) || !(er.height > 0)) return anc;
+        let targets = [];
+        let targetsTruncated = false;
+        try {
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length && targets.length < 8; i++) {
+            const r = rects[i];
+            if (r.width > 0 && r.height > 0) targets.push(r);
+          }
+        if (rects.length > 8) targetsTruncated = true;
+        } catch (_) {}
+        if (!targets.length) targets = [er];
+        const root = el.getRootNode ? el.getRootNode() : doc;
+        const cache = effectiveBg.__ovCache || (effectiveBg.__ovCache = new WeakMap());
+        let list = cache.get(root);
+        if (list === undefined) {
+          list = null;
+          const all = root.querySelectorAll ?
+            root.querySelectorAll('*') : [];
+          if (all.length <= 6000) {
+            list = [];
+            for (let i = 0; i < all.length; i++) {
+              const o = all[i];
+              try {
+                const r = o.getBoundingClientRect();
+                if (!(r.width > 0) || !(r.height > 0)) continue;
+                const cs = ovStyle(o);
+                if (!cs || cs.display === 'none' ||
+                    cs.visibility === 'hidden' ||
+                    cs.visibility === 'collapse') continue;
+                const hasImg = cs.backgroundImage &&
+                  cs.backgroundImage !== 'none';
+                const bgc = ovParse(cs.backgroundColor);
+                if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                let unknown = false;
+                if (cs.transform && cs.transform !== 'none') {
+                  unknown = true;
+                }
+                if (cs.clipPath && cs.clipPath !== 'none') {
+                  unknown = true;
+                }
+                const filt = String(cs.filter || 'none')
+                  .trim().toLowerCase();
+                if (filt && filt !== 'none' &&
+                    filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                  unknown = true;
+                }
+                let radius = 0;
+                const rads = [cs.borderTopLeftRadius,
+                  cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                  cs.borderBottomLeftRadius];
+                for (let k = 0; k < 4; k++) {
+                  const v = parseFloat(rads[k]);
+                  if (isFinite(v) && v > radius) radius = v;
+                }
+                list.push({ o: o, r: r, cs: cs,
+                  unknown: unknown, radius: radius });
+              } catch (_) {}
+            }
+          }
+          cache.set(root, list);
+        }
+        if (!list || list.length > 2000) return anc;
+        const ancSet = new Set();
+        let p = ovParent(el);
+        for (let d = 0; d < 64 && p; d++) {
+          ancSet.add(p);
+          p = ovParent(p);
+        }
+        const layerOf = function(en) {
+          if (en.unknown) return null;
+          let c = null;
+          try {
+            c = ovParse(en.cs.backgroundColor);
+            if (en.cs.backgroundImage &&
+                en.cs.backgroundImage !== 'none') {
+              const g = ovSolid(en.cs, en.o);
+              if (g === null) return null;
+              if (g) c = g;
+            }
+          } catch (_) { return null; }
+          if (!c) return null;
+          const prod = ovOpacity(en.o, en.cs);
+          if (!(prod > 0)) return false;
+          if (prod >= 1) return c;
+          const out = [c[0], c[1], c[2], c[3] * prod];
+          if (c.lo) {
+            out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+            out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+          }
+          return out;
+        };
+        const layerKey = function(cs) {
+          const zn = (!cs || cs.zIndex === 'auto' ||
+            cs.zIndex === undefined || cs.zIndex === null) ?
+            null : parseInt(cs.zIndex, 10);
+          const pos = cs ? cs.position : 'static';
+          if (pos !== 'static' && zn !== null && isFinite(zn) &&
+              zn < 0) return [-1, zn];
+          if (pos === 'static') return [0, 0];
+          if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+          return [1, 0];
+        };
+        const elKey = layerKey(ovStyle(el));
+        const stackIdx = function(t) {
+          const cx = (t.left + t.right) / 2;
+          const cy = (t.top + t.bottom) / 2;
+          if (!(cx >= 0 && cy >= 0 &&
+              cx <= (view.innerWidth || 0) &&
+              cy <= (view.innerHeight || 0))) return null;
+          try {
+            return (root.elementsFromPoint ? root : doc)
+              .elementsFromPoint(cx, cy);
+          } catch (_) { return null; }
+        };
+        const orderOf = function(en, stack) {
+          if (stack) {
+            let ei = -1;
+            let oi = -1;
+            for (let i = 0; i < stack.length; i++) {
+              if (oi < 0 && stack[i] === en.o) oi = i;
+              if (ei < 0 && (stack[i] === el ||
+                  (el.contains && el.contains(stack[i])))) ei = i;
+            }
+            if (ei >= 0 && oi >= 0) {
+              return oi > ei ? 'behind' : 'front';
+            }
+          }
+          if (!en.o.parentNode ||
+              en.o.parentNode !== el.parentNode) return 'unknown';
+          const ok = layerKey(en.cs);
+          if (ok[0] !== elKey[0]) {
+            return ok[0] < elKey[0] ? 'behind' : 'front';
+          }
+          if (ok[0] === 0) return 'behind';
+          if (ok[1] !== elKey[1]) {
+            return ok[1] < elKey[1] ? 'behind' : 'front';
+          }
+          return (en.o.compareDocumentPosition(el) & 4) ?
+            'behind' : 'front';
+        };
+        let union = null;
+        let anyBehind = false;
+        let occludedAll = !targetsTruncated;
+        let behindUnknown = false;
+        const unionInto = function(c) {
+          const lo = c.lo || c;
+          const hi = c.hi || c;
+          if (!union) {
+            union = [c[0], c[1], c[2], c[3]];
+            union.lo = [lo[0], lo[1], lo[2], lo[3]];
+            union.hi = [hi[0], hi[1], hi[2], hi[3]];
+            return;
+          }
+          for (let ch = 0; ch < 4; ch++) {
+            if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+            if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+            union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+          }
+        };
+        for (let ti = 0; ti < targets.length; ti++) {
+          const t = targets[ti];
+          const stack = stackIdx(t);
+          const layers = [];
+          const frontLayers = [];
+          for (let i = 0; i < list.length; i++) {
+            const en = list[i];
+            if (en.o === el || ancSet.has(en.o)) continue;
+            if (el.contains && el.contains(en.o)) continue;
+            const rr = {
+              left: en.r.left + en.radius,
+              right: en.r.right - en.radius,
+              top: en.r.top + en.radius,
+              bottom: en.r.bottom - en.radius
+            };
+            if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+            if (rr.right <= t.left || rr.left >= t.right ||
+                rr.bottom <= t.top || rr.top >= t.bottom) continue;
+            const ord = orderOf(en, stack);
+            if (ord !== 'behind' && ord !== 'front') continue;
+            const c = layerOf(en);
+            if (c === false) continue;
+            if (ord === 'front' && c === null) continue;
+            let si = -1;
+            if (stack) {
+              for (let s = 0; s < stack.length; s++) {
+                if (stack[s] === en.o) { si = s; break; }
+              }
+            }
+            if (ord === 'front') {
+              frontLayers.push({ en: en, rr: rr, c: c, si: si });
+            } else {
+              layers.push({ en: en, rr: rr, c: c, si: si });
+            }
+            if (layers.length + frontLayers.length > 16) return anc;
+          }
+          if (!layers.length && !frontLayers.length) {
+            occludedAll = false;
+            if (anc) unionInto(anc);
+            continue;
+          }
+          if (layers.length) anyBehind = true;
+          layers.sort(function(a, b) {
+            if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+            const ka = layerKey(a.en.cs);
+            const kb = layerKey(b.en.cs);
+            if (ka[0] !== kb[0]) return kb[0] - ka[0];
+            if (ka[1] !== kb[1]) return kb[1] - ka[1];
+            return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+              1 : -1;
+          });
+          const xs = [t.left, t.right];
+          const ys = [t.top, t.bottom];
+          const allLayers = layers.concat(frontLayers);
+          for (let i = 0; i < allLayers.length; i++) {
+            const rr = allLayers[i].rr;
+            xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+            xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+          }
+          const uniq = function(a) {
+            a.sort(function(x, y) { return x - y; });
+            return a.filter(function(v, i) {
+              return i === 0 || v - a[i - 1] > 0.01;
+            });
+          };
+          const ux = uniq(xs);
+          const uy = uniq(ys);
+          if (ux.length > 18 || uy.length > 18) return anc;
+          for (let xi = 0; xi + 1 < ux.length; xi++) {
+            for (let yi = 0; yi + 1 < uy.length; yi++) {
+              const cx = (ux[xi] + ux[xi + 1]) / 2;
+              const cy = (uy[yi] + uy[yi + 1]) / 2;
+              let acc = anc;
+              for (let i = layers.length - 1; i >= 0; i--) {
+                const rr = layers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const c = layers[i].c;
+                if (c === null) {
+                  acc = null;
+                } else if (!acc) {
+                  if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                } else {
+                  acc = over(c, acc);
+                }
+              }
+              if (!acc) behindUnknown = true;
+              else unionInto(acc);
+              let remain = 1;
+              for (let i = 0; i < frontLayers.length; i++) {
+                const rr = frontLayers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const fc = frontLayers[i].c;
+                remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+              }
+              if (1 - remain < 0.98) occludedAll = false;
+            }
+          }
+        }
+        if (occludedAll) {
+          const base = (anyBehind && union) ? union :
+            (anc || [0, 0, 0, 1]);
+          const out = [base[0], base[1], base[2], base[3]];
+          if (base.lo) {
+            out.lo = base.lo.slice();
+            out.hi = base.hi.slice();
+          }
+          out.occluded = true;
+          return out;
+        }
+        if (behindUnknown) return null;
+        return anyBehind ? union : anc;
+      } catch (_) { return anc; }
+    };
+    const layers = [];
+    let node = el;
+    let ncs = cs;
+    let behind = null;
+    let exhausted = false;
+    let stoppedUnknown = false;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      let c = null;
+      let unknown = false;
+      try {
+        c = parseColor(ncs.backgroundColor);
+        if (ncs.backgroundImage &&
+            ncs.backgroundImage !== 'none') {
+          const gradBg = solidGradientBg(ncs, node);
+          if (gradBg === null) unknown = true;
+          else if (gradBg) c = gradBg;
+        }
+      } catch (_) { unknown = true; }
+      if (unknown || !c) { stoppedUnknown = true; break; }
+      layers.push(c);
+      if (layers.length > 1 && (c.lo ? c.lo[3] : c[3]) >= 1) {
+        exhausted = true;
+        break;
+      }
+      node = parentOf(node);
+      if (node) {
+        try { ncs = view.getComputedStyle(node); } catch (_) {
+          stoppedUnknown = true;
+          break;
+        }
+      }
+    }
+    if (!layers.length) return null;
+    if (!exhausted && !stoppedUnknown && !node) {
+      let scheme = '';
+      try {
+        scheme = String(view.getComputedStyle(
+          view.document.documentElement).colorScheme || '');
+      } catch (_) {}
+      const darkOnly = scheme.indexOf('dark') !== -1 &&
+        scheme.indexOf('light') === -1;
+      behind = darkOnly ? null : [255, 255, 255, 1];
+    }
+    let anc = behind;
+    for (let i = layers.length - 1; i >= 1; i--) {
+      anc = over(layers[i], anc);
+    }
+    anc = overlapAdjust(el, anc);
+    if (anc && anc.occluded) {
+      return { eff: anc, anc: anc, occluded: true };
+    }
+    if ((layers[0].hi ? layers[0].hi[3] : layers[0][3]) === 0) {
+      return anc ? { eff: anc, anc: anc } : null;
+    }
+    const eff = over(layers[0], anc);
+    return eff ? { eff: eff, anc: anc } : null;
+  };
+  const indentGhost = function(el, cs, view) {
+    try {
+      if (el.tagName === 'TEXTAREA') return false;
+      const indent = parseFloat(cs.textIndent);
+      if (!isFinite(indent) || indent >= 0) return false;
+      const rect = el.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return false;
+      if (el.tagName === 'INPUT') {
+        const txt = String(el.value || '') +
+          String(el.getAttribute && el.getAttribute('placeholder') || '');
+        const est = txt.length * (parseFloat(cs.fontSize) || 0);
+        return indent <= -(rect.width + est);
+      }
+      const doc = el.ownerDocument;
+      const de = doc && doc.documentElement;
+      const sx = view.scrollX || 0;
+      const sy = view.scrollY || 0;
+      const docW = Math.max((de && de.scrollWidth) || 0,
+        view.innerWidth || 0);
+      const docH = Math.max((de && de.scrollHeight) || 0,
+        view.innerHeight || 0);
+      let clip = {
+        left: -sx, top: -sy,
+        right: docW > 0 ? docW - sx : Infinity,
+        bottom: docH > 0 ? docH - sy : Infinity
+      };
+      let node = el;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        let ncs = node === el ? cs : null;
+        try { ncs = ncs || view.getComputedStyle(node); } catch (_) {
+          break;
+        }
+        const clipX = ncs.overflowX === 'hidden' ||
+          ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+          ncs.overflowX === 'scroll';
+        const clipY = ncs.overflowY === 'hidden' ||
+          ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+          ncs.overflowY === 'scroll';
+        if (clipX || clipY) {
+          const nr = node.getBoundingClientRect();
+          if (clipX) {
+            clip.left = Math.max(clip.left, nr.left);
+            clip.right = Math.min(clip.right, nr.right);
+          }
+          if (clipY) {
+            clip.top = Math.max(clip.top, nr.top);
+            clip.bottom = Math.min(clip.bottom, nr.bottom);
+          }
+        }
+        node = parentOf(node);
+      }
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      const rects = range.getClientRects();
+      let any = false;
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (r.width === 0 && r.height === 0) continue;
+        any = true;
+        if (r.right > clip.left && r.left < clip.right &&
+            r.bottom > clip.top && r.top < clip.bottom) return false;
+      }
+      return any;
+    } catch (_) { return false; }
+  };
+  const textGhost = function(el, csOpt) {
+    try {
+      const tag = el.tagName;
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const cs = csOpt || view.getComputedStyle(el);
+      const opProd = opacityProduct(el, cs);
+      const faded = opProd < 1;
+      const font0 = parseFloat(cs.fontSize) === 0;
+      const fillStr = cs.webkitTextFillColor || cs.color;
+      const fill0 = alphaZero(fillStr);
+      const fill = parseColor(fillStr);
+      const bgInfo = effectiveBg(el, cs, view);
+      if (bgInfo && bgInfo.occluded) return true;
+      const camo = !!(!font0 && !fill0 && fill && fill[3] > 0 &&
+        bgInfo && ghostColor(scaledColor(fill, opProd), bgInfo.eff));
+      const indent = indentGhost(el, cs, view);
+      // Native paint (canvas/img/select/checkbox...) ka rang
+      // unknown hai: faded tabhi ghost jab sabse zyada
+      // contrast wala paint bhi eff aur anc dono par ghost ho.
+      const nativeFade = !!(faded && bgInfo &&
+        !unknownPaintVisible(opProd, bgInfo.eff) &&
+        !unknownPaintVisible(opProd, bgInfo.anc || bgInfo.eff));
+      if (!font0 && !fill0 && !camo && !indent && !nativeFade) {
+        return false;
+      }
+      const nativeTag = ['CANVAS', 'IMG', 'VIDEO', 'IFRAME',
+        'EMBED', 'OBJECT', 'svg', 'SELECT'].indexOf(tag) !== -1;
+      let nativeInput = false;
+      if (tag === 'INPUT') {
+        const t = String(el.getAttribute('type') || 'text').toLowerCase();
+        nativeInput = ['checkbox', 'radio', 'range', 'color',
+          'file', 'date', 'time', 'month', 'week',
+          'datetime-local'].indexOf(t) !== -1;
+      }
+      if ((nativeTag || nativeInput) && !nativeFade) return false;
+      const eff = bgInfo ? bgInfo.eff : null;
+      const anc = bgInfo ? bgInfo.anc : null;
+      const docVisible = function(r) {
+        try {
+          const de = el.ownerDocument &&
+            el.ownerDocument.documentElement;
+          const docW = Math.max((de && de.scrollWidth) || 0,
+            view.innerWidth || 0);
+          const docH = Math.max((de && de.scrollHeight) || 0,
+            view.innerHeight || 0);
+          if (!(docW > 0) || !(docH > 0)) return true;
+          return r.right > -(view.scrollX || 0) &&
+            r.bottom > -(view.scrollY || 0) &&
+            r.left < docW - (view.scrollX || 0) &&
+            r.top < docH - (view.scrollY || 0);
+        } catch (_) { return true; }
+      };
+      const visiblePaint = function(mode) {
+        if (mode === 'camo' ?
+            camoPaintVisible(cs, eff, anc, opProd, el) :
+            paintVisible(cs, opProd, eff, anc, el)) return true;
+        if (mode === 'base' && !font0 && !faded) {
+          if (cs.textShadow && cs.textShadow !== 'none') return true;
+          if (cs.textDecorationLine && cs.textDecorationLine !== 'none' &&
+              !alphaZero(cs.textDecorationColor)) return true;
+        }
+        if (mode === 'camo' || (faded && mode === 'base')) {
+          if (cs.textShadow && cs.textShadow !== 'none') {
+            const sm = String(cs.textShadow)
+              .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+            const sc = sm ? parseColor(sm[0]) : null;
+            if (sc ? (sc[3] > 0 &&
+                  !ghostColor(scaledColor(sc, opProd), eff)) :
+                unknownPaintVisible(opProd, eff)) return true;
+          }
+          if (cs.textDecorationLine && cs.textDecorationLine !== 'none') {
+            const dc = parseColor(cs.textDecorationColor);
+            if (dc ? (dc[3] > 0 &&
+                  !ghostColor(scaledColor(dc, opProd), eff)) :
+                (!alphaZero(cs.textDecorationColor) &&
+                  unknownPaintVisible(opProd, eff))) return true;
+          }
+        }
+        if (mode === 'indent' && cs.textShadow &&
+            cs.textShadow !== 'none') {
+          const sm = String(cs.textShadow).match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+          const shc = sm ? parseColor(sm[0]) : null;
+          const shadowVisible = shc ? (shc[3] > 0 &&
+              !ghostColor(scaledColor(shc, opProd), eff)) :
+            unknownPaintVisible(opProd, eff);
+          const nums = String(cs.textShadow).match(/-?[0-9.]+px/g) || [];
+          for (let i = 0; i < nums.length; i++) {
+            if (Math.abs(parseFloat(nums[i])) > 200 &&
+                shadowVisible) return true;
+          }
+        }
+        const pseudos = ['::before', '::after'];
+        for (let i = 0; i < pseudos.length; i++) {
+          try {
+            const ps = view.getComputedStyle(el, pseudos[i]);
+            if (!ps) continue;
+            if (mode === 'indent' && ps.position !== 'absolute' &&
+                ps.position !== 'fixed') continue;
+            const psOpacity = parseFloat(ps.opacity);
+            const psFilter = filterOpacity(ps);
+            const psProd = opProd *
+              (isFinite(psOpacity) ?
+                Math.min(1, Math.max(0, psOpacity)) : 1) *
+              (psFilter === null ? 1 : psFilter);
+            if (mode === 'camo' ?
+                camoPaintVisible(ps, eff, eff, psProd, el) :
+                paintVisible(ps, psProd, eff, eff, el)) return true;
+            if (ps.content && ps.content !== 'none' &&
+                ps.content !== 'normal' && ps.content !== '""' &&
+                ps.content !== "''" && parseFloat(ps.fontSize) > 0) {
+              const pf = parseColor(ps.webkitTextFillColor || ps.color);
+              if (pf ? (pf[3] > 0 &&
+                    (!eff ||
+                      !ghostColor(scaledColor(pf, psProd), eff))) :
+                  (!alphaZero(ps.webkitTextFillColor || ps.color) &&
+                    unknownPaintVisible(psProd, eff))) {
+                return true;
+              }
+            }
+          } catch (_) {}
+        }
+        if (mode !== 'indent' &&
+            (tag === 'INPUT' || tag === 'TEXTAREA') &&
+            el.getAttribute && el.getAttribute('placeholder')) {
+          try {
+            const ph = view.getComputedStyle(el, '::placeholder');
+            if (ph && parseFloat(ph.fontSize) > 0 &&
+                parseFloat(ph.opacity || '1') > 0) {
+              const phOpacity = parseFloat(ph.opacity || '1');
+              const phFilter = filterOpacity(ph);
+              const phProd = opProd *
+                Math.min(1, Math.max(0, phOpacity)) *
+                (phFilter === null ? 1 : phFilter);
+              const pf = parseColor(ph.webkitTextFillColor || ph.color);
+              if (pf ? (pf[3] > 0 &&
+                    (!eff ||
+                      !ghostColor(scaledColor(pf, phProd), eff))) :
+                  (!alphaZero(ph.webkitTextFillColor || ph.color) &&
+                    unknownPaintVisible(phProd, eff))) {
+                return true;
+              }
+            }
+          } catch (_) {}
+        }
+        const scopes = [el];
+        if (el.shadowRoot) scopes.push(el.shadowRoot);
+        for (let s = 0; s < scopes.length; s++) {
+          const desc = scopes[s].querySelectorAll ?
+            scopes[s].querySelectorAll('*') : [];
+          const cap = Math.min(desc.length, 200);
+          for (let i = 0; i < cap; i++) {
+            const d = desc[i];
+            try {
+              const dr = d.getBoundingClientRect();
+              if (dr.width === 0 && dr.height === 0) continue;
+              if (!docVisible(dr)) continue;
+              const dcs = view.getComputedStyle(d);
+              if (dcs.display === 'none' || dcs.visibility === 'hidden' ||
+                  parseFloat(dcs.opacity) === 0) continue;
+              const dProd = opacityProduct(d, dcs);
+              if (mode === 'camo' ?
+                  camoPaintVisible(dcs, eff, eff, dProd, d) :
+                  paintVisible(dcs, dProd, eff, eff, d)) return true;
+              const dt = d.tagName;
+              if ((dt === 'svg' || dt === 'IMG' || dt === 'CANVAS' ||
+                   dt === 'VIDEO' || dt === 'INPUT' || dt === 'SELECT' ||
+                   dt === 'TEXTAREA') && dr.width > 0 && dr.height > 0 &&
+                  unknownPaintVisible(dProd, eff)) {
+                return true;
+              }
+              let hasText = false;
+              for (let j = 0; j < d.childNodes.length; j++) {
+                if (d.childNodes[j].nodeType === 3 &&
+                    d.childNodes[j].textContent.trim()) {
+                  hasText = true;
+                  break;
+                }
+              }
+              if (hasText && parseFloat(dcs.fontSize) > 0) {
+                const df = parseColor(
+                  dcs.webkitTextFillColor || dcs.color);
+                if (df ? (df[3] > 0 &&
+                      (!eff ||
+                        !ghostColor(scaledColor(df, dProd), eff))) :
+                    (!alphaZero(dcs.webkitTextFillColor || dcs.color) &&
+                      unknownPaintVisible(dProd, eff))) {
+                  return true;
+                }
+              }
+            } catch (_) {}
+          }
+        }
+        return false;
+      };
+      if (nativeTag || nativeInput) {
+        return nativeFade && !visiblePaint('camo');
+      }
+      if ((font0 || fill0) && !visiblePaint('base')) return true;
+      if (camo && !visiblePaint('camo')) return true;
+      if (indent && !visiblePaint('indent')) return true;
+      if (nativeFade && !visiblePaint('camo')) return true;
+      return false;
+    } catch (_) { return false; }
+  };
+  const candidateHidden = function(el) {
+    try {
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const style = view.getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return style.display === 'none' || style.visibility === 'hidden' ||
+        style.visibility === 'collapse' ||
+        geoHidden(el) ||
+        hardHidden(el) || inertOf(el) || textGhost(el, style);
+    } catch (_) { return false; }
   };
   const tag = el.tagName.toLowerCase();
   const role = el.getAttribute('role') || (tag === 'a' ? 'link' : (tag === 'button' ? 'button' : tag));
@@ -397,14 +9213,7 @@ const JS_REVALIDATE: &str = r#"function() {
   const ariaLabel = el.getAttribute('aria-label') || '';
   const placeholder = el.getAttribute('placeholder') || '';
   let labelText = ariaLabel;
-  if (!labelText && id) {
-    try {
-      const escaped = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
-      const labelRoot = (el.getRootNode && el.getRootNode()) || document;
-      const assoc = labelRoot.querySelector ? labelRoot.querySelector('label[for="' + escaped + '"]') : null;
-      if (assoc) labelText = visibleText(assoc);
-    } catch (_) {}
-  }
+  if (!labelText) labelText = assocLabel(el);
   if (!labelText && tag !== 'input' && tag !== 'textarea' && tag !== 'select' && !el.isContentEditable) {
     labelText = visibleText(el);
   }
@@ -419,10 +9228,11 @@ const JS_REVALIDATE: &str = r#"function() {
     role: role,
     id: id,
     name: nameValue(String(labelText || '')),
-    disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+    disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || inertOf(el)),
     href: destValue(effectiveHref(hrefEl)),
     formaction: destValue(effectiveFormDest(el, tag)),
     sensitive: Boolean(el.matches && el.matches('input[type=password i],[autocomplete*="password" i],[autocomplete*="one-time-code" i]')),
+    hidden: candidateHidden(el),
     readOnly: Boolean(el.readOnly),
     contentEditable: Boolean(el.isContentEditable)
   };
@@ -432,15 +9242,1686 @@ const JS_RESOLVE_TARGET_LIST: &str = r#"function(spec) {
   if (!spec || typeof spec !== 'object') return [];
   // CANVAS-01: text/role matching visible text par hi -- script
   // body needle se match karke oracle nahi banta.
-  const visibleText = function(node) {
+  // LABEL-HIDDEN-01: visible label/button/link ke andar nested
+  // hidden descendant (display:none, visibility:hidden, opacity:0,
+  // font-size:0, transparent, far-offscreen, clip-path, zero-size
+  // overflow-hidden, aria-hidden, closed <details> non-summary) ka
+  // text discover name mein verbatim leak hota tha. Clone par
+  // computed style nahi milta, isliye original par walk: hard-hidden
+  // subtree poora skip, soft state (visibility/font/color) computed
+  // style se -- descendant override phir visible. Root ka apna
+  // hard-hidden nahi lagta (sr-only aria-labelledby target bacha
+  // rahe; label element labelVisible se pehle hi gate hai), root ka
+  // soft state lagta hai. Extract ke CANARY-MATRIX-01 rules mirror.
+  // Must stay identical across discover, revalidate, resolve-target.
+  const visibleText = function(node, stripControls) {
     if (!node) return '';
-    const stripSel = 'script, style, noscript, template, input[type="hidden" i]';
-    if (!node.querySelector || !node.querySelector(stripSel)) {
-      return node.textContent || '';
+    const stripSel = stripControls
+      ? 'script, style, noscript, template, input, select, textarea, button'
+      : 'script, style, noscript, template, input[type="hidden" i]';
+    const colorAlphaZero = function(color) {
+      if (!color) return false;
+      const s = String(color).trim().toLowerCase();
+      if (s === 'transparent') return true;
+      let m = s.match(/^(?:rgba|hsla)\((.*)\)$/);
+      if (m) {
+        const parts = m[1].split(',');
+        return parts.length === 4 && parseFloat(parts[3]) === 0;
+      }
+      m = s.match(/\/\s*([0-9.]+)%?\s*\)$/);
+      return Boolean(m) && parseFloat(m[1]) === 0;
+    };
+    const clipFullyInset = function(clipPath, rect) {
+      if (!clipPath || clipPath === 'none') return false;
+      const s = String(clipPath).trim().toLowerCase();
+      if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) return true;
+      const m = s.match(/^inset\(([^)]*)\)/);
+      if (!m || !rect) return false;
+      const raw = m[1].trim().split(/\s+/).slice(0, 4);
+      if (!raw.length || raw[0] === '') return false;
+      const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+        : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+        : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+      const dim = [rect.height, rect.width, rect.height, rect.width];
+      const px = vals.map(function(v, i) {
+        const n = parseFloat(v);
+        if (!isFinite(n)) return 0;
+        return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+      });
+      return px[0] + px[2] >= rect.height - 0.5 ||
+        px[1] + px[3] >= rect.width - 0.5;
+    };
+    // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+    // document (top:-10000, translateY(-10000), fixed wahi)
+    // ya transform scale se rect dim <1px jabki layout size
+    // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+    // bhi; child rect wahi dikhata hai). Document coord =
+    // rect + scroll, scroll ke baad asal text bacha rahe;
+    // self/ancestor fixed ho toh viewport rect hi hisaab.
+    // width:0/height:0 overflow-visible paint (layout 0)
+    // ghost nahi. Must stay identical across discover /
+    // meta / revalidate / browse / extract / assert / JS.
+    const geoTextHidden = function(el, rect) {
+      try {
+        if (!rect) return false;
+        if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+            (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+          let scaled = false;
+          let sn = el;
+          for (let d = 0; sn && d < 64; d++) {
+            const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+            const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+            if (scs && ((scs.transform && scs.transform !== 'none') ||
+                (scs.scale && scs.scale !== 'none') ||
+                (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+            if (sn.parentElement) { sn = sn.parentElement; continue; }
+            const srn = sn.getRootNode ? sn.getRootNode() : null;
+            if (srn && srn.host) { sn = srn.host; continue; }
+            const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+            sn = sv2 ? sv2.frameElement : null;
+          }
+          if (scaled) return true;
+        }
+        if (rect.right >= -100 && rect.bottom >= -100) return false;
+        let node = el;
+        for (let depth = 0; node && depth < 64; depth++) {
+          const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+          const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+          if (cs && cs.position === 'fixed') {
+            return rect.right < -100 || rect.bottom < -100;
+          }
+          if (node.parentElement) { node = node.parentElement; continue; }
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+          const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+          node = v2 ? v2.frameElement : null;
+        }
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+          rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01: text-paint ghost -- same/near-colour camouflage,
+    // semi-transparent fill, partial opacity (self/ancestor/filter),
+    // -webkit-text-fill-color transparent/camo. Candidate wala hisaab
+    // (TEXT-HIDDEN-01..04): alpha-blended fill (opacity product samet)
+    // ka WCAG contrast effective background se < 1.25 aur max channel
+    // delta <= 40 toh text padha hi nahi ja sakta. Unknown background
+    // (gradient/image unknown/dark canvas) fail-open;
+  // semi layer ancestor par composite (SEMI-GRADIENT-01).
+    // background-clip:text, visible text-shadow/text-stroke rescue.
+    // Descendant colour override apne computed style mein dikhta hai;
+    // ancestor opacity cancel nahi ho sakta. Shape/border rescue yahan
+    // nahi: woh candidate ko dikhata hai, text ko nahi. Must stay
+    // identical across discover / meta / revalidate / browse /
+    // extract / assert / JS.
+    const paintCache = new WeakMap();
+    const paintProdCache = new WeakMap();
+    const paintBgCache = new WeakMap();
+    const paintParentOf = function(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      try {
+        const rn = node.getRootNode ? node.getRootNode() : null;
+        if (rn && rn.host) return rn.host;
+      } catch (_) {}
+      try {
+        const v = node.ownerDocument && node.ownerDocument.defaultView;
+        return v ? v.frameElement : null;
+      } catch (_) { return null; }
+    };
+    const paintStyleOf = function(node) {
+      try {
+        const view = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        return view && view.getComputedStyle ?
+          view.getComputedStyle(node) : null;
+      } catch (_) { return null; }
+    };
+    // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+    // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+    // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+    // ghost fail-open leak hota tha (candidate + extract/label/
+    // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+    // bahar clamp. Must stay identical across all copies.
+    const paintParseColor = function(s) {
+      if (!s) return null;
+      const v = String(s).trim().toLowerCase();
+      if (v === 'transparent') return [0, 0, 0, 0];
+      const clamp255 = function(x) {
+        return Math.round(Math.min(255, Math.max(0, x)));
+      };
+      const gamma = function(c) {
+        return c <= 0.0031308 ? 12.92 * c :
+          1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      };
+      const fromLinear = function(r, g, b, a) {
+        return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+          clamp255(gamma(b) * 255), a];
+      };
+      const xyzToSrgb = function(x, y, z, a) {
+        return fromLinear(
+          3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+          -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+          0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+      };
+      const num = function(tok, pctScale) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+        return n;
+      };
+      const hue = function(tok) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('turn') !== -1) n = n * 360;
+        else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+        else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+        return n * Math.PI / 180;
+      };
+      const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+      if (!m) return null;
+      const fn = m[1];
+      const slash = m[2].split('/');
+      const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+        .filter(function(x) { return x.length > 0; });
+      let alpha = 1;
+      const alphaTok = slash.length > 1 ? slash[1].trim() :
+        (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+          parts[3] : null);
+      if (alphaTok !== null && alphaTok !== '') {
+        alpha = num(alphaTok, 1);
+        if (alpha === null) return null;
+      }
+      if (fn === 'rgb' || fn === 'rgba') {
+        if (parts.length < 3) return null;
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+          const n = num(parts[i], 255);
+          if (n === null) return null;
+          out.push(clamp255(n));
+        }
+        out.push(alpha);
+        return out;
+      }
+      if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+        if (parts.length < 3) return null;
+        const h = hue(parts[0]);
+        const s1 = num(parts[1], 1);
+        const s2 = num(parts[2], 1);
+        if (h === null || s1 === null || s2 === null) return null;
+        let r, g, b;
+        if (fn === 'hwb') {
+          const pure = [0, 1, 2].map(function(i) {
+            const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          });
+          const w = Math.min(1, Math.max(0, s1));
+          const bl = Math.min(1, Math.max(0, s2));
+          if (w + bl >= 1) {
+            const grey = w / (w + bl);
+            r = g = b = grey;
+          } else {
+            r = pure[0] * (1 - w - bl) + w;
+            g = pure[1] * (1 - w - bl) + w;
+            b = pure[2] * (1 - w - bl) + w;
+          }
+        } else {
+          const sat = Math.min(1, Math.max(0, s1));
+          const li = Math.min(1, Math.max(0, s2));
+          const a2 = sat * Math.min(li, 1 - li);
+          const f = function(n) {
+            const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          };
+          r = f(0); g = f(8); b = f(4);
+        }
+        return [clamp255(r * 255), clamp255(g * 255),
+          clamp255(b * 255), alpha];
+      }
+      if (fn === 'oklch' || fn === 'oklab') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 1);
+        let oa, ob;
+        if (fn === 'oklch') {
+          const C = num(parts[1], 0.4);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          oa = C * Math.cos(H); ob = C * Math.sin(H);
+        } else {
+          oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+        }
+        if (L === null || oa === null || ob === null) return null;
+        const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+        const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+        const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+        return fromLinear(
+          4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+          -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+          -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+          alpha);
+      }
+      if (fn === 'lab' || fn === 'lch') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 100);
+        let la, lb;
+        if (fn === 'lch') {
+          const C = num(parts[1], 150);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          la = C * Math.cos(H); lb = C * Math.sin(H);
+        } else {
+          la = num(parts[1], 125); lb = num(parts[2], 125);
+        }
+        if (L === null || la === null || lb === null) return null;
+        const fy = (L + 16) / 116;
+        const fx = fy + la / 500;
+        const fz = fy - lb / 200;
+        const finv = function(t) {
+          return t > 6 / 29 ? t * t * t :
+            3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+        };
+        const x50 = 0.96422 * finv(fx);
+        const y50 = finv(fy);
+        const z50 = 0.82521 * finv(fz);
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      if (fn === 'color') {
+        if (parts.length < 4) return null;
+        const space = parts[0];
+        const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+        if (c[0] === null || c[1] === null || c[2] === null) return null;
+        if (space === 'srgb') {
+          return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+            clamp255(c[2] * 255), alpha];
+        }
+        if (space === 'srgb-linear') {
+          return fromLinear(c[0], c[1], c[2], alpha);
+        }
+        const degamma = function(x) {
+          return x <= 0.04045 ? x / 12.92 :
+            Math.pow((x + 0.055) / 1.055, 2.4);
+        };
+        if (space === 'display-p3') {
+          const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+          return xyzToSrgb(
+            0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+            0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+            0.0451133819 * g + 1.0439443689 * b, alpha);
+        }
+        if (space === 'rec2020') {
+          const dg = function(x) {
+            const ax = Math.abs(x);
+            const lin = ax < 0.081 ? ax / 4.5 :
+              Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+            return x < 0 ? -lin : lin;
+          };
+          const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+          return xyzToSrgb(
+            0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+            0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+            0.0280726930 * g + 1.0609850577 * b, alpha);
+        }
+        // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+        // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+        // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+        // null par camo ghost fail-open leak hota tha.
+        if (space === 'xyz' || space === 'xyz-d65') {
+          return xyzToSrgb(c[0], c[1], c[2], alpha);
+        }
+        if (space === 'xyz-d50') {
+          return xyzToSrgb(
+            0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+            -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+            0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+            alpha);
+        }
+        if (space === 'a98-rgb') {
+          const dg98 = function(x) {
+            return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+          };
+          const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+          return xyzToSrgb(
+            0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+            0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+            0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+            alpha);
+        }
+        if (space === 'prophoto-rgb') {
+          const dgpp = function(x) {
+            return Math.abs(x) <= 0.03125 ? x / 16 :
+              (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+          };
+          const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+          const x50 = 0.7977667167 * r + 0.1351816932 * g +
+            0.0313473496 * b;
+          const y50 = 0.2880748285 * r + 0.7118352343 * g +
+            0.0000856539 * b;
+          const z50 = 0.8251651007 * b;
+          return xyzToSrgb(
+            0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+            -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+            0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+            alpha);
+        }
+        return null;
+      }
+      return null;
+    };
+    const paintGhostColor = function(fg, bg) {
+      if (!fg || !bg) return false;
+      if (fg.lo || bg.lo) {
+        const corners = function(c, alpha) {
+          if (!c.lo) return [c];
+          const out = [];
+          for (let i = 0; i < 8; i++) out.push([
+            (i & 1) ? c.hi[0] : c.lo[0],
+            (i & 2) ? c.hi[1] : c.lo[1],
+            (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+          return out;
+        };
+        const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+        const bgs = corners(bg, bg[3]);
+        for (let i = 0; i < fgs.length; i++) {
+          for (let j = 0; j < bgs.length; j++) {
+            if (!paintGhostColor(fgs[i], bgs[j])) return false;
+          }
+        }
+        return true;
+      }
+      const a = Math.min(1, Math.max(0, fg[3]));
+      const eff = [0, 1, 2].map(function(i) {
+        return fg[i] * a + bg[i] * (1 - a);
+      });
+      for (let i = 0; i < 3; i++) {
+        if (Math.abs(eff[i] - bg[i]) > 40) return false;
+      }
+      const lum = function(c) {
+        const f = function(v) {
+          v = v / 255;
+          return v <= 0.03928 ? v / 12.92 :
+            Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+          0.0722 * f(c[2]);
+      };
+      const le = lum(eff);
+      const lb = lum(bg);
+      const hi = Math.max(le, lb);
+      const lo = Math.min(le, lb);
+      return (hi + 0.05) / (lo + 0.05) < 1.25;
+    };
+    const paintOpacityProduct = function(el) {
+      const chain = [];
+      let node = el;
+      let prod = 1;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        const hit = paintProdCache.get(node);
+        if (hit !== undefined) { prod = hit; break; }
+        chain.push(node);
+        node = paintParentOf(node);
+        if (!node) prod = 1;
+      }
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const cs = paintStyleOf(chain[i]);
+        let own = 1;
+        if (cs) {
+          const o = parseFloat(cs.opacity);
+          if (isFinite(o)) own *= Math.min(1, Math.max(0, o));
+          const f = String(cs.filter || 'none').trim().toLowerCase();
+          if (f && f !== 'none' && f.indexOf('url(') === -1) {
+            const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+            let m;
+            while ((m = re.exec(f)) !== null) {
+              let v = parseFloat(m[1]);
+              if (isFinite(v)) {
+                if (m[2] === '%') v = v / 100;
+                own *= Math.min(1, Math.max(0, v));
+              }
+            }
+          }
+        }
+        prod = own * prod;
+        paintProdCache.set(chain[i], prod);
+      }
+      return paintProdCache.get(el);
+    };
+    // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+    // rang hai -- har layer gradient ho aur saare stops ek dusre
+    // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+    // background wahi rang hai (backgroundColor par composite
+    // samet, upar wali opaque layer neeche wali ko dhak deti
+    // hai). Transparent gradient ignore (false); asal multi-
+    // colour gradient, url()/image-set, chhota background-size
+    // ya unparseable stop unknown (null) -- fail-open.
+    const paintSolidGradientBg = function(cs, el) {
+        // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+        // range hai. Multi-colour gradient / solid data-SVG /
+        // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+        // ghost tabhi jab text range ke har kone par camo ho
+        // (ghostColor range-aware hai). Partial patch (chhota
+        // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+        // patch ke bahar wala ancestor rang bhi range mein rahe --
+        // readable surround par text bacha rahega. Unknown image/
+        // unparseable stop ab bhi null fail-open.
+        try {
+          const img = String((cs && cs.backgroundImage) || 'none').trim();
+          if (!img || img === 'none') return false;
+          const splitTop = function(s) {
+            const out = [];
+            let depth = 0, start = 0, quote = '';
+            for (let p = 0; p < s.length; p++) {
+              const ch = s[p];
+              if (quote) {
+                if (ch === quote && s[p - 1] !== '\\') quote = '';
+              } else if (ch === '"' || ch === "'") quote = ch;
+              else if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+              else if (ch === ',' && depth === 0) {
+                out.push(s.slice(start, p));
+                start = p + 1;
+              }
+            }
+            out.push(s.slice(start));
+            return out;
+          };
+          const mkRange = function(lo, hi) {
+            const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            r.lo = lo.slice();
+            r.hi = hi.slice();
+            return r;
+          };
+          const solidRange = function(c) { return mkRange(c, c); };
+          const unionRange = function(a, b) {
+            if (!a) return b;
+            if (!b) return a;
+            const lo = [], hi = [];
+            for (let i = 0; i < 4; i++) {
+              lo.push(Math.min(a.lo[i], b.lo[i]));
+              hi.push(Math.max(a.hi[i], b.hi[i]));
+            }
+            return mkRange(lo, hi);
+          };
+          const overRange = function(top, under) {
+            if (!under) return top;
+            if (top.lo[3] >= 1) return top;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [top.lo[ch], top.hi[ch]];
+              const ta = [top.lo[3], top.hi[3]];
+              const uv = [under.lo[ch], under.hi[ch]];
+              const ua = [under.lo[3], under.hi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+            hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+            return mkRange(lo, hi);
+          };
+          const named = {white:[255,255,255,1],black:[0,0,0,1],
+            red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+            yellow:[255,255,0,1],gray:[128,128,128,1],
+            grey:[128,128,128,1],silver:[192,192,192,1],
+            maroon:[128,0,0,1],purple:[128,0,128,1],
+            fuchsia:[255,0,255,1],lime:[0,255,0,1],
+            olive:[128,128,0,1],navy:[0,0,128,1],
+            teal:[0,128,128,1],aqua:[0,255,255,1],
+            orange:[255,165,0,1],transparent:[0,0,0,0]};
+          const anyColor = function(tok) {
+            const t = String(tok).trim().toLowerCase();
+            if (named[t]) return named[t].slice();
+            if (t[0] === '#') {
+              let h = t.slice(1);
+              if (h.length === 3 || h.length === 4) {
+                h = h.split('').map(function(x) { return x + x; }).join('');
+              }
+              if (h.length !== 6 && h.length !== 8) return null;
+              return [parseInt(h.slice(0, 2), 16),
+                parseInt(h.slice(2, 4), 16),
+                parseInt(h.slice(4, 6), 16),
+                h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+            }
+            return paintParseColor(t);
+          };
+          const svgRange = function(url) {
+            // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+            // paints (multi rect/circle/path..., gradient-fill stops,
+            // default kala fill, stroke) ka union rang-range; rect
+            // coverage (halves/viewBox-full samet) se alpha-lo, warna
+            // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+            // range mein rahe. Script/image/use/pattern/filter/mask/
+            // style/class/g-inheritance/currentColor/var unknown
+            // (null) -- fail-open, readable mix bacha rahega.
+            try {
+              const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+              if (!m) return null;
+              let svg = m[1];
+              if (/^[\s\S]{0,56};base64,/i.test(url)) {
+                svg = atob(svg.replace(/\s/g, ''));
+              } else {
+                svg = decodeURIComponent(svg);
+              }
+              if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+              const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+              if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+              if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+              const attr = function(tag, name) {
+                const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+                return am ? am[1].trim() : null;
+              };
+              const styleVal = function(tag, name) {
+                const style = attr(tag, 'style') || '';
+                const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+                return sm ? sm[1].trim() : null;
+              };
+              const pick = function(tag, name) {
+                const v = styleVal(tag, name);
+                return v !== null ? v : attr(tag, name);
+              };
+              const opOf = function(tag, name) {
+                const v = pick(tag, name);
+                if (v === null) return 1;
+                const n = parseFloat(v);
+                if (!isFinite(n)) return -1;
+                return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+              };
+              const paint = function(value, mul) {
+                // Rangon ki list, [] = paint nahi, null = unknown.
+                if (value === null) value = 'black';
+                const v = String(value).trim();
+                if (/^none$/i.test(v)) return [];
+                if (/var\(|currentColor/i.test(v)) return null;
+                const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+                if (um) {
+                  const gre = new RegExp(
+                    '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                    um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                  const gm = svg.match(gre);
+                  if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                  const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                  if (!stops.length) return null;
+                  const out = [];
+                  for (let i = 0; i < stops.length; i++) {
+                    if (/\bclass\s*=/i.test(stops[i])) return null;
+                    const so = opOf(stops[i], 'stop-opacity');
+                    if (so < 0) return null;
+                    const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                    if (!sc || sc.length !== 1) return null;
+                    out.push(sc[0]);
+                  }
+                  return out;
+                }
+                if (/^url\(/i.test(v)) return null;
+                const c = anyColor(v);
+                if (!c) return null;
+                c[3] *= mul;
+                return [c];
+              };
+              const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+                .map(parseFloat);
+              const hasVb = vb.length === 4 && vb.every(isFinite) &&
+                vb[2] > 0 && vb[3] > 0;
+              const shapes = svg.match(
+                /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+              if (!shapes.length) return false;
+              if (shapes.length > 256) return null;
+              let acc = null;
+              const covRects = [];
+              for (let i = 0; i < shapes.length; i++) {
+                const tag = shapes[i];
+                const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+                if (/\bclass\s*=/i.test(tag)) return null;
+                const style = attr(tag, 'style') || '';
+                if (/var\(/i.test(style)) return null;
+                if (/display\s*:\s*none/i.test(style) ||
+                    /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                    /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                  continue;
+                }
+                const op = opOf(tag, 'opacity');
+                const fo = opOf(tag, 'fill-opacity');
+                const so = opOf(tag, 'stroke-opacity');
+                if (op < 0 || fo < 0 || so < 0) return null;
+                const fills = paint(pick(tag, 'fill'), op * fo);
+                if (fills === null) return null;
+                let colors = fills.slice();
+                const stroke = pick(tag, 'stroke');
+                if (stroke !== null) {
+                  const sc = paint(stroke, op * so);
+                  if (sc === null) return null;
+                  colors = colors.concat(sc);
+                }
+                for (let j = 0; j < colors.length; j++) {
+                  acc = unionRange(acc, solidRange(colors[j]));
+                }
+                // Rect coverage: geometry % ya viewBox units mein ho,
+                // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+                if (kind === 'rect' && fills.length &&
+                    !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                    !(parseFloat(attr(tag, 'rx')) > 0) &&
+                    !(parseFloat(attr(tag, 'ry')) > 0)) {
+                  const axis = function(v, origin, span) {
+                    if (v === null) return null;
+                    const t = String(v).trim();
+                    const n = parseFloat(t);
+                    if (!isFinite(n)) return null;
+                    if (n === 0) return 0;
+                    if (/%$/.test(t)) return n;
+                    if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                      return (n - origin) / span * 100;
+                    }
+                    return null;
+                  };
+                  const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                  const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                  const w = axis(attr(tag, 'width'), 0, vb[2]);
+                  const h = axis(attr(tag, 'height'), 0, vb[3]);
+                  // width/height % wahi hai; units mein span se % banta
+                  // hai lekin origin ghataana galat hoga -- axis() width
+                  // par origin 0 deta hai, isliye w/h seedha % hai.
+                  if (x !== null && y !== null && w !== null && h !== null &&
+                      w > 0 && h > 0) {
+                    let minA = 1;
+                    for (let j = 0; j < fills.length; j++) {
+                      if (fills[j][3] < minA) minA = fills[j][3];
+                    }
+                    covRects.push([x, y, x + w, y + h, minA]);
+                  }
+                }
+              }
+              if (!acc) return false;
+              let coverAlpha = 0;
+              if (covRects.length) {
+                const xs = [0, 100], ys = [0, 100];
+                for (let i = 0; i < covRects.length; i++) {
+                  xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                  xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+                }
+                const uniq = function(a) {
+                  return a.sort(function(p, q) { return p - q; })
+                    .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+                };
+                const ux = uniq(xs), uy = uniq(ys);
+                if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                  coverAlpha = 1;
+                  for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                    for (let yi = 0; yi + 1 < uy.length; yi++) {
+                      const cx = (ux[xi] + ux[xi + 1]) / 2;
+                      const cy = (uy[yi] + uy[yi + 1]) / 2;
+                      let best = 0;
+                      for (let i = 0; i < covRects.length; i++) {
+                        const r = covRects[i];
+                        if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                            cy <= r[3] && r[4] > best) best = r[4];
+                      }
+                      if (best < coverAlpha) coverAlpha = best;
+                      if (coverAlpha === 0) break;
+                    }
+                  }
+                }
+              }
+              if (coverAlpha > 0 && hasVb) {
+                // viewBox letterbox (preserveAspectRatio meet) par
+                // viewport ke bahar transparent band rehta hai; aspect
+                // match ya background-size cover ho tabhi daava rakho.
+                const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                  .trim().toLowerCase();
+                const bgSize = String((cs && cs.backgroundSize) || '');
+                if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                  let okAspect = false;
+                  try {
+                    if (el && el.getBoundingClientRect) {
+                      const r = el.getBoundingClientRect();
+                      if (r.width > 0 && r.height > 0) {
+                        okAspect = Math.abs(
+                          (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                      }
+                    }
+                  } catch (_) {}
+                  if (!okAspect) coverAlpha = 0;
+                }
+              }
+              acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+              acc.lo[3] = coverAlpha;
+              if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+              return acc;
+            } catch (_) { return null; }
+          };
+          const layerRange = function(t) {
+            t = t.trim();
+            if (!t || t === 'none') return false;
+            let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+            if (m) {
+              const cands = splitTop(m[1]);
+              let acc = null;
+              for (let i = 0; i < cands.length; i++) {
+                let cand = cands[i].trim()
+                  .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                  .replace(/\s+type\([^)]*\)\s*$/i, '')
+                  .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                  .trim();
+                if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+                const r = layerRange(cand);
+                if (r === null) return null;
+                if (r) acc = unionRange(acc, r);
+              }
+              return acc || null;
+            }
+            m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+            if (m) {
+              const parts = splitTop(m[1]);
+              if (parts.length < 2) return null;
+              const a = layerRange(parts[0]);
+              const b = layerRange(parts[1]);
+              if (!a || !b) return null;
+              return unionRange(a, b);
+            }
+            m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+            if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+            m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+            if (!m) return null;
+            if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+            const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+            if (!toks.length) return null;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ti = 0; ti < toks.length; ti++) {
+              const c = anyColor(toks[ti]);
+              if (!c) return null;
+              for (let ch = 0; ch < 4; ch++) {
+                if (c[ch] < lo[ch]) lo[ch] = c[ch];
+                if (c[ch] > hi[ch]) hi[ch] = c[ch];
+              }
+            }
+            const r = mkRange(lo, hi);
+            r.isGradient = true;
+            return r;
+          };
+          const listAt = function(s, i) {
+            const parts = splitTop(String(s || ''));
+            return (parts[i % parts.length] || '').trim().toLowerCase();
+          };
+          const covers = function(li, range) {
+            const size = listAt(cs.backgroundSize || 'auto', li);
+            const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+            const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+            const rt = repeat.split(/\s+/);
+            let repX = false, repY = false;
+            if (repeat === 'repeat' || repeat === 'space' ||
+                repeat === 'round') { repX = repY = true; }
+            else if (repeat === 'repeat-x') repX = true;
+            else if (repeat === 'repeat-y') repY = true;
+            else if (rt.length === 2) {
+              repX = rt[0] !== 'no-repeat';
+              repY = rt[1] !== 'no-repeat';
+            } else if (repeat !== 'no-repeat') return null;
+            if (size === 'cover') return true;
+            if (size === 'contain' && range.isGradient) return true;
+            let areaW = 0, areaH = 0;
+            if (el && el.getBoundingClientRect) {
+              const rect = el.getBoundingClientRect();
+              areaW = rect.width;
+              areaH = rect.height;
+              const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+              if (origin === 'padding-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0);
+              } else if (origin === 'content-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0) +
+                  (parseFloat(cs.paddingLeft) || 0) +
+                  (parseFloat(cs.paddingRight) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0) +
+                  (parseFloat(cs.paddingTop) || 0) +
+                  (parseFloat(cs.paddingBottom) || 0);
+              }
+            }
+            const st = size.split(/\s+/);
+            const posT = pos.split(/\s+/);
+            const axis = function(tok, area, rep, posTok) {
+              if (!tok || tok === 'auto') {
+                return !!(range.isGradient || range.svgFill || rep);
+              }
+              if (tok === 'cover') return true;
+              if (tok === 'contain') return !!range.isGradient;
+              let sizePx = null;
+              if (/%$/.test(tok)) {
+                if (!(area > 0)) {
+                  return parseFloat(tok) >= 100 && rep === false ?
+                    true : (rep || parseFloat(tok) >= 100);
+                }
+                sizePx = parseFloat(tok) / 100 * area;
+              } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+              else return null;
+              if (!(sizePx > 0)) return false;
+              if (rep) return true;
+              if (!(area > 0)) return false;
+              let off = 0;
+              if (posTok && /%$/.test(posTok)) {
+                off = (area - sizePx) * parseFloat(posTok) / 100;
+              } else if (posTok && /px$/.test(posTok)) {
+                off = parseFloat(posTok);
+              }
+              return off <= 0.5 && off + sizePx >= area - 0.5;
+            };
+            const cx = axis(st[0], areaW, repX, posT[0]);
+            const cy = axis(st.length > 1 ? st[1] : 'auto',
+              areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+            if (cx === null || cy === null) return null;
+            return cx && cy;
+          };
+          const layers = splitTop(img);
+          let acc = null;
+          for (let li = 0; li < layers.length; li++) {
+            const range = layerRange(layers[li]);
+            if (range === false) continue;
+            if (!range) return null;
+            const cov = covers(li, range);
+            if (cov === null) return null;
+            if (!cov) range.lo[3] = 0;
+            acc = acc ? overRange(acc, range) : range;
+            if (acc.lo[3] >= 0.999) {
+              acc.lo[3] = 1;
+              acc.hi[3] = 1;
+              acc[3] = 1;
+              return acc;
+            }
+          }
+          if (!acc || acc.hi[3] === 0) return false;
+          const bgc = paintParseColor(cs.backgroundColor);
+          if (!bgc) return null;
+          if (bgc[3] === 0) return acc;
+          return overRange(acc, solidRange(bgc));
+        } catch (_) { return null; }
+      }
+    const paintEffectiveBg = function(el, skipOverlap) {
+      // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+      // transparent backgroundColor par, ya semi bgColor)
+      // ancestor chain par composite -- pehle semi par null
+      // (fail-open) tha aur composite-rang camo leak hota
+      // tha. Unknown layer semi ke neeche ho toh ab bhi
+      // null fail-open. Har chain node ka composite cache
+      // hota hai (descendant wahi reuse karta hai).
+      const chain = [];
+      const layers = [];
+      const over = function(top, under) {
+            const tlo = top.lo || top, thi = top.hi || top;
+            if (tlo[3] >= 1) return top;
+            if (!under) return null;
+            const ulo = under.lo || under, uhi = under.hi || under;
+            const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+              const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+            hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+            const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            out.lo = lo;
+            out.hi = hi;
+            return out;
+          };
+      const ovParse = paintParseColor;
+      const ovSolid = paintSolidGradientBg;
+      const ovOpacity = paintOpacityProduct;
+      const ovParent = paintParentOf;
+      const ovStyle = paintStyleOf;
+      // GHOST-OVERLAP-01: effective background sirf ancestor
+      // chain nahi hai -- candidate ke peeche paint hone wala
+      // non-ancestor element (absolute sibling overlay, negative
+      // z-index, pointer-events:none samet) asal background hai.
+      // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+      // 8 text rect): peeche wale painted layer cell-coverage se
+      // composite hote hain (halves/partial samet; partial par
+      // ancestor rang union mein rehta hai isliye readable hissa
+      // bacha rehta hai), paint order elementsFromPoint stack se,
+      // pointer-events:none / viewport-bahar par sibling z-index/
+      // DOM fallback se. Unknown peeche paint (raster/external
+      // image, transform, clip-path, filter) cell mein dikhe toh
+      // null fail-open; order unknown (non-sibling pe-none,
+      // shadow/frame paar) layer ignore = purana fail-open.
+      // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+      // naapa jaata hai -- har text-rect cell mein front
+      // composite alpha lo >= 0.98 ho toh text occluded
+      // (result par occluded flag), partial/semi readable/
+      // unknown-alpha (raster/external) front fail-open keep.
+      const overlapAdjust = function(el, anc) {
+        try {
+          if (!el || el.nodeType !== 1) return anc;
+          const doc = el.ownerDocument;
+          if (!doc) return anc;
+          const view = doc.defaultView || window;
+          const er = el.getBoundingClientRect();
+          if (!(er.width > 0) || !(er.height > 0)) return anc;
+          let targets = [];
+          let targetsTruncated = false;
+          try {
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            const rects = range.getClientRects();
+            for (let i = 0; i < rects.length && targets.length < 8; i++) {
+              const r = rects[i];
+              if (r.width > 0 && r.height > 0) targets.push(r);
+            }
+          if (rects.length > 8) targetsTruncated = true;
+          } catch (_) {}
+          if (!targets.length) targets = [er];
+          const root = el.getRootNode ? el.getRootNode() : doc;
+          const cache = paintEffectiveBg.__ovCache || (paintEffectiveBg.__ovCache = new WeakMap());
+          let list = cache.get(root);
+          if (list === undefined) {
+            list = null;
+            const all = root.querySelectorAll ?
+              root.querySelectorAll('*') : [];
+            if (all.length <= 6000) {
+              list = [];
+              for (let i = 0; i < all.length; i++) {
+                const o = all[i];
+                try {
+                  const r = o.getBoundingClientRect();
+                  if (!(r.width > 0) || !(r.height > 0)) continue;
+                  const cs = ovStyle(o);
+                  if (!cs || cs.display === 'none' ||
+                      cs.visibility === 'hidden' ||
+                      cs.visibility === 'collapse') continue;
+                  const hasImg = cs.backgroundImage &&
+                    cs.backgroundImage !== 'none';
+                  const bgc = ovParse(cs.backgroundColor);
+                  if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                  let unknown = false;
+                  if (cs.transform && cs.transform !== 'none') {
+                    unknown = true;
+                  }
+                  if (cs.clipPath && cs.clipPath !== 'none') {
+                    unknown = true;
+                  }
+                  const filt = String(cs.filter || 'none')
+                    .trim().toLowerCase();
+                  if (filt && filt !== 'none' &&
+                      filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                    unknown = true;
+                  }
+                  let radius = 0;
+                  const rads = [cs.borderTopLeftRadius,
+                    cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                    cs.borderBottomLeftRadius];
+                  for (let k = 0; k < 4; k++) {
+                    const v = parseFloat(rads[k]);
+                    if (isFinite(v) && v > radius) radius = v;
+                  }
+                  list.push({ o: o, r: r, cs: cs,
+                    unknown: unknown, radius: radius });
+                } catch (_) {}
+              }
+            }
+            cache.set(root, list);
+          }
+          if (!list || list.length > 2000) return anc;
+          const ancSet = new Set();
+          let p = ovParent(el);
+          for (let d = 0; d < 64 && p; d++) {
+            ancSet.add(p);
+            p = ovParent(p);
+          }
+          const layerOf = function(en) {
+            if (en.unknown) return null;
+            let c = null;
+            try {
+              c = ovParse(en.cs.backgroundColor);
+              if (en.cs.backgroundImage &&
+                  en.cs.backgroundImage !== 'none') {
+                const g = ovSolid(en.cs, en.o);
+                if (g === null) return null;
+                if (g) c = g;
+              }
+            } catch (_) { return null; }
+            if (!c) return null;
+            const prod = ovOpacity(en.o, en.cs);
+            if (!(prod > 0)) return false;
+            if (prod >= 1) return c;
+            const out = [c[0], c[1], c[2], c[3] * prod];
+            if (c.lo) {
+              out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+              out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+            }
+            return out;
+          };
+          const layerKey = function(cs) {
+            const zn = (!cs || cs.zIndex === 'auto' ||
+              cs.zIndex === undefined || cs.zIndex === null) ?
+              null : parseInt(cs.zIndex, 10);
+            const pos = cs ? cs.position : 'static';
+            if (pos !== 'static' && zn !== null && isFinite(zn) &&
+                zn < 0) return [-1, zn];
+            if (pos === 'static') return [0, 0];
+            if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+            return [1, 0];
+          };
+          const elKey = layerKey(ovStyle(el));
+          const stackIdx = function(t) {
+            const cx = (t.left + t.right) / 2;
+            const cy = (t.top + t.bottom) / 2;
+            if (!(cx >= 0 && cy >= 0 &&
+                cx <= (view.innerWidth || 0) &&
+                cy <= (view.innerHeight || 0))) return null;
+            try {
+              return (root.elementsFromPoint ? root : doc)
+                .elementsFromPoint(cx, cy);
+            } catch (_) { return null; }
+          };
+          const orderOf = function(en, stack) {
+            if (stack) {
+              let ei = -1;
+              let oi = -1;
+              for (let i = 0; i < stack.length; i++) {
+                if (oi < 0 && stack[i] === en.o) oi = i;
+                if (ei < 0 && (stack[i] === el ||
+                    (el.contains && el.contains(stack[i])))) ei = i;
+              }
+              if (ei >= 0 && oi >= 0) {
+                return oi > ei ? 'behind' : 'front';
+              }
+            }
+            if (!en.o.parentNode ||
+                en.o.parentNode !== el.parentNode) return 'unknown';
+            const ok = layerKey(en.cs);
+            if (ok[0] !== elKey[0]) {
+              return ok[0] < elKey[0] ? 'behind' : 'front';
+            }
+            if (ok[0] === 0) return 'behind';
+            if (ok[1] !== elKey[1]) {
+              return ok[1] < elKey[1] ? 'behind' : 'front';
+            }
+            return (en.o.compareDocumentPosition(el) & 4) ?
+              'behind' : 'front';
+          };
+          let union = null;
+          let anyBehind = false;
+          let occludedAll = !targetsTruncated;
+          let behindUnknown = false;
+          const unionInto = function(c) {
+            const lo = c.lo || c;
+            const hi = c.hi || c;
+            if (!union) {
+              union = [c[0], c[1], c[2], c[3]];
+              union.lo = [lo[0], lo[1], lo[2], lo[3]];
+              union.hi = [hi[0], hi[1], hi[2], hi[3]];
+              return;
+            }
+            for (let ch = 0; ch < 4; ch++) {
+              if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+              if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+              union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+            }
+          };
+          for (let ti = 0; ti < targets.length; ti++) {
+            const t = targets[ti];
+            const stack = stackIdx(t);
+            const layers = [];
+            const frontLayers = [];
+            for (let i = 0; i < list.length; i++) {
+              const en = list[i];
+              if (en.o === el || ancSet.has(en.o)) continue;
+              if (el.contains && el.contains(en.o)) continue;
+              const rr = {
+                left: en.r.left + en.radius,
+                right: en.r.right - en.radius,
+                top: en.r.top + en.radius,
+                bottom: en.r.bottom - en.radius
+              };
+              if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+              if (rr.right <= t.left || rr.left >= t.right ||
+                  rr.bottom <= t.top || rr.top >= t.bottom) continue;
+              const ord = orderOf(en, stack);
+              if (ord !== 'behind' && ord !== 'front') continue;
+              const c = layerOf(en);
+              if (c === false) continue;
+              if (ord === 'front' && c === null) continue;
+              let si = -1;
+              if (stack) {
+                for (let s = 0; s < stack.length; s++) {
+                  if (stack[s] === en.o) { si = s; break; }
+                }
+              }
+              if (ord === 'front') {
+                frontLayers.push({ en: en, rr: rr, c: c, si: si });
+              } else {
+                layers.push({ en: en, rr: rr, c: c, si: si });
+              }
+              if (layers.length + frontLayers.length > 16) return anc;
+            }
+            if (!layers.length && !frontLayers.length) {
+              occludedAll = false;
+              if (anc) unionInto(anc);
+              continue;
+            }
+            if (layers.length) anyBehind = true;
+            layers.sort(function(a, b) {
+              if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+              const ka = layerKey(a.en.cs);
+              const kb = layerKey(b.en.cs);
+              if (ka[0] !== kb[0]) return kb[0] - ka[0];
+              if (ka[1] !== kb[1]) return kb[1] - ka[1];
+              return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+                1 : -1;
+            });
+            const xs = [t.left, t.right];
+            const ys = [t.top, t.bottom];
+            const allLayers = layers.concat(frontLayers);
+            for (let i = 0; i < allLayers.length; i++) {
+              const rr = allLayers[i].rr;
+              xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+              xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+            }
+            const uniq = function(a) {
+              a.sort(function(x, y) { return x - y; });
+              return a.filter(function(v, i) {
+                return i === 0 || v - a[i - 1] > 0.01;
+              });
+            };
+            const ux = uniq(xs);
+            const uy = uniq(ys);
+            if (ux.length > 18 || uy.length > 18) return anc;
+            for (let xi = 0; xi + 1 < ux.length; xi++) {
+              for (let yi = 0; yi + 1 < uy.length; yi++) {
+                const cx = (ux[xi] + ux[xi + 1]) / 2;
+                const cy = (uy[yi] + uy[yi + 1]) / 2;
+                let acc = anc;
+                for (let i = layers.length - 1; i >= 0; i--) {
+                  const rr = layers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const c = layers[i].c;
+                  if (c === null) {
+                    acc = null;
+                  } else if (!acc) {
+                    if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                  } else {
+                    acc = over(c, acc);
+                  }
+                }
+                if (!acc) behindUnknown = true;
+                else unionInto(acc);
+                let remain = 1;
+                for (let i = 0; i < frontLayers.length; i++) {
+                  const rr = frontLayers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const fc = frontLayers[i].c;
+                  remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+                }
+                if (1 - remain < 0.98) occludedAll = false;
+              }
+            }
+          }
+          if (occludedAll) {
+            const base = (anyBehind && union) ? union :
+              (anc || [0, 0, 0, 1]);
+            const out = [base[0], base[1], base[2], base[3]];
+            if (base.lo) {
+              out.lo = base.lo.slice();
+              out.hi = base.hi.slice();
+            }
+            out.occluded = true;
+            return out;
+          }
+          if (behindUnknown) return null;
+          return anyBehind ? union : anc;
+        } catch (_) { return anc; }
+      };
+      let node = el;
+      let behind = null;
+      let resolved = false;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        if (paintBgCache.has(node)) {
+          behind = paintBgCache.get(node);
+          resolved = true;
+          break;
+        }
+        chain.push(node);
+        const cs = paintStyleOf(node);
+        if (!cs) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        let c = paintParseColor(cs.backgroundColor);
+        let unknown = false;
+        if (cs.backgroundImage &&
+            cs.backgroundImage !== 'none') {
+          const gradBg = paintSolidGradientBg(cs, node);
+          if (gradBg === null) unknown = true;
+          else if (gradBg) c = gradBg;
+        }
+        if (unknown || !c) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        layers.push(c);
+        if ((c.lo ? c.lo[3] : c[3]) >= 1) {
+          resolved = true;
+          break;
+        }
+        node = paintParentOf(node);
+      }
+      if (!resolved) {
+        let scheme = '';
+        try {
+          const view = (el.ownerDocument &&
+            el.ownerDocument.defaultView) || window;
+          scheme = String(view.getComputedStyle(
+            view.document.documentElement).colorScheme || '');
+        } catch (_) {}
+        const darkOnly = scheme.indexOf('dark') !== -1 &&
+          scheme.indexOf('light') === -1;
+        behind = darkOnly ? null : [255, 255, 255, 1];
+      }
+      let acc = behind;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        if (!layer) {
+
+          acc = null;
+
+        } else if ((layer.lo ? layer.lo[3] : layer[3]) >= 1) {
+
+          acc = layer;
+
+        } else if ((layer.hi ? layer.hi[3] : layer[3]) > 0) {
+
+          acc = acc ? over(layer, acc) : null;
+
+        }
+        paintBgCache.set(chain[i], acc);
+      }
+          if (skipOverlap) return acc;
+          const cs0 = paintStyleOf(el);
+          if (!cs0) return acc;
+          let own = paintParseColor(cs0.backgroundColor);
+          if (cs0.backgroundImage &&
+              cs0.backgroundImage !== 'none') {
+            const g = paintSolidGradientBg(cs0, el);
+            if (g === null) return acc;
+            if (g) own = g;
+          }
+          if (!own) return acc;
+          const parent = paintParentOf(el);
+          if (!parent) return acc;
+          const anc = paintEffectiveBg(parent, true);
+          const adj = overlapAdjust(el, anc);
+          if (adj && adj.occluded) return adj;
+          if (!acc) return acc;
+          if ((own.lo ? own.lo[3] : own[3]) >= 1) return acc;
+          if (!anc) return acc;
+          if (adj === anc) return acc;
+          if (!adj) return null;
+          if ((own.hi ? own.hi[3] : own[3]) === 0) return adj;
+          return over(own, adj);
+    };
+    const paintTextHidden = function(el, csOpt) {
+      try {
+        if (!el || el.nodeType !== 1) return false;
+        const hit = paintCache.get(el);
+        if (hit !== undefined) return hit;
+        const cs = csOpt || paintStyleOf(el);
+        let verdict = false;
+        const occBg = cs ? paintEffectiveBg(el) : null;
+        if (occBg && occBg.occluded) verdict = true;
+        else if (cs) {
+          const clipText = String(cs.webkitBackgroundClip ||
+            cs.backgroundClip || '').toLowerCase() === 'text';
+          const clipGrad = (clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') ?
+            paintSolidGradientBg(cs, el) : false;
+          let clipGhost = false;
+          if (clipGrad && (clipGrad.hi ? clipGrad.hi[3] : clipGrad[3]) > 0) {
+            const clipParent = paintParentOf(el);
+            const behind = clipParent ?
+              paintEffectiveBg(clipParent) : null;
+            const clipScaled = [clipGrad[0], clipGrad[1],
+              clipGrad[2], clipGrad[3] * paintOpacityProduct(el)];
+            if (clipGrad.lo) {
+              const cp = paintOpacityProduct(el);
+              clipScaled.lo = [clipGrad.lo[0], clipGrad.lo[1],
+                clipGrad.lo[2], clipGrad.lo[3] * cp];
+              clipScaled.hi = [clipGrad.hi[0], clipGrad.hi[1],
+                clipGrad.hi[2], clipGrad.hi[3] * cp];
+            }
+            clipGhost = !!(behind &&
+              paintGhostColor(clipScaled, behind));
+          }
+          if (!(clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') || clipGhost) {
+            const fill = paintParseColor(
+              cs.webkitTextFillColor || cs.color);
+            if (fill) {
+              const prod = paintOpacityProduct(el);
+              const scaled = [fill[0], fill[1], fill[2],
+                fill[3] * prod];
+              if (scaled[3] === 0) verdict = true;
+              else {
+                const bg = occBg;
+                if (bg && paintGhostColor(scaled, bg)) verdict = true;
+              }
+              if (verdict) {
+                const bg = occBg;
+                if (cs.textShadow && cs.textShadow !== 'none') {
+                  const sm = String(cs.textShadow)
+                    .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+                  const shc = sm ? paintParseColor(sm[0]) : null;
+                  if (shc ? (shc[3] * prod > 0 &&
+                        (!bg || !paintGhostColor(
+                          [shc[0], shc[1], shc[2], shc[3] * prod],
+                          bg))) :
+                      (!bg || !paintGhostColor([0, 0, 0, prod], bg) ||
+                        !paintGhostColor([255, 255, 255, prod], bg))) {
+                    verdict = false;
+                  }
+                }
+                if (verdict &&
+                    parseFloat(cs.webkitTextStrokeWidth) > 0) {
+                  const stc = paintParseColor(cs.webkitTextStrokeColor);
+                  if (stc && stc[3] * prod > 0 &&
+                      (!bg || !paintGhostColor(
+                        [stc[0], stc[1], stc[2], stc[3] * prod], bg))) {
+                    verdict = false;
+                  }
+                }
+              }
+            }
+          }
+        }
+        paintCache.set(el, verdict);
+        return verdict;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01 indent: bada negative text-indent text ko
+    // box/clip/document se bahar bhejta hai. Text node ke Range
+    // rects asal paint jagah hain: koi rect clip ke andar ho
+    // (dusri line, chhota indent) toh text bacha rahega.
+    const indentTextHidden = function(textNode) {
+      try {
+        const el = textNode && textNode.parentElement;
+        if (!el || !String(textNode.nodeValue || '').trim()) return false;
+        const view = (el.ownerDocument &&
+          el.ownerDocument.defaultView) || window;
+        const cs = paintStyleOf(el);
+        if (!cs) return false;
+        const indent = parseFloat(cs.textIndent);
+        if (!isFinite(indent) || indent >= 0) return false;
+        const doc = el.ownerDocument;
+        const de = doc && doc.documentElement;
+        const sx = view.scrollX || 0;
+        const sy = view.scrollY || 0;
+        const docW = Math.max((de && de.scrollWidth) || 0,
+          view.innerWidth || 0);
+        const docH = Math.max((de && de.scrollHeight) || 0,
+          view.innerHeight || 0);
+        const clip = {
+          left: -sx, top: -sy,
+          right: docW > 0 ? docW - sx : Infinity,
+          bottom: docH > 0 ? docH - sy : Infinity
+        };
+        let node = el;
+        for (let depth = 0; depth < 64 && node; depth++) {
+          const ncs = node === el ? cs : paintStyleOf(node);
+          if (ncs) {
+            const clipX = ncs.overflowX === 'hidden' ||
+              ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+              ncs.overflowX === 'scroll';
+            const clipY = ncs.overflowY === 'hidden' ||
+              ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+              ncs.overflowY === 'scroll';
+            if (clipX || clipY) {
+              const nr = node.getBoundingClientRect();
+              if (clipX) {
+                clip.left = Math.max(clip.left, nr.left);
+                clip.right = Math.min(clip.right, nr.right);
+              }
+              if (clipY) {
+                clip.top = Math.max(clip.top, nr.top);
+                clip.bottom = Math.min(clip.bottom, nr.bottom);
+              }
+            }
+          }
+          node = paintParentOf(node);
+        }
+        const range = doc.createRange();
+        range.selectNode(textNode);
+        const rects = range.getClientRects();
+        let any = false;
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (r.width === 0 && r.height === 0) continue;
+          any = true;
+          if (r.right > clip.left && r.left < clip.right &&
+              r.bottom > clip.top && r.top < clip.bottom) return false;
+        }
+        return any;
+      } catch (_) { return false; }
+    };
+    let out = '';
+    const walk = function(n, isRoot) {
+      if (!n) return;
+      if (n.nodeType === 3) { out += n.nodeValue || ''; return; }
+      if (n.nodeType !== 1) return;
+      const tag = (n.tagName || '').toLowerCase();
+      if (!isRoot && n.matches && n.matches(stripSel)) return;
+      let cs = null;
+      try {
+        const view = (n.ownerDocument && n.ownerDocument.defaultView) || window;
+        cs = view && view.getComputedStyle ? view.getComputedStyle(n) : null;
+      } catch (_) { cs = null; }
+      if (!isRoot) {
+        const ariaHidden = n.getAttribute && n.getAttribute('aria-hidden');
+        if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return;
+        if (cs) {
+          if (cs.display === 'none') return;
+          if (parseFloat(cs.opacity) === 0) return;
+          const w = parseFloat(cs.width);
+          const h = parseFloat(cs.height);
+          if ((w === 0 && cs.overflowX === 'hidden') ||
+              (h === 0 && cs.overflowY === 'hidden')) return;
+          let rect = null;
+          try { rect = n.getBoundingClientRect(); } catch (_) { rect = null; }
+          if (rect && clipFullyInset(cs.clipPath, rect)) return;
+          if (geoTextHidden(n, rect)) return;
+        }
+      }
+      const softHidden = cs && (cs.visibility === 'hidden' ||
+        cs.visibility === 'collapse' || parseFloat(cs.fontSize) === 0 ||
+        paintTextHidden(n, cs));
+      const kids = n.childNodes || [];
+      for (let i = 0; i < kids.length; i++) {
+        const kid = kids[i];
+        if (tag === 'details' && !n.open &&
+            !((kid.tagName || '').toLowerCase() === 'summary')) continue;
+        if (softHidden && kid.nodeType === 3) continue;
+        if (kid.nodeType === 3 && indentTextHidden(kid)) continue;
+        walk(kid, false);
+      }
+    };
+    walk(node, true);
+    return out;
+  };
+  // BLIND-WIZARD-LOGIN-01: associated label teen raaston se --
+  // aria-labelledby, el.labels (label[for] + wrapping <label> dono,
+  // bina id wala login/wizard field bhi), phir closest/for fallback.
+  // Label text mein nested control (select options, button) ka text
+  // nahi ghusega: clone par strip. Must stay identical across
+  // discover and revalidate, warna REF_CHANGED false-positive hoga.
+  const labelTextOf = function(node) {
+    if (!node) return '';
+    return visibleText(node, true);
+  };
+  // CANARY-MATRIX-01: display:none/visibility:hidden <label> visible
+  // label nahi hai -- uska text discover label mein verbatim leak
+  // hota tha. Sirf label element skip karo (placeholder/name fallback
+  // chalega); aria-labelledby wala rasta (sr-only a11y) waisa hi.
+  // Must stay identical across discover, revalidate and
+  // resolve-target, warna REF_CHANGED false-positive hoga.
+  // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+  // document (top:-10000, translateY(-10000), fixed wahi)
+  // ya transform scale se rect dim <1px jabki layout size
+  // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+  // bhi; child rect wahi dikhata hai). Document coord =
+  // rect + scroll, scroll ke baad asal text bacha rahe;
+  // self/ancestor fixed ho toh viewport rect hi hisaab.
+  // width:0/height:0 overflow-visible paint (layout 0)
+  // ghost nahi. Must stay identical across discover /
+  // meta / revalidate / browse / extract / assert / JS.
+  const geoTextHidden = function(el, rect) {
+    try {
+      if (!rect) return false;
+      if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+          (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+        let scaled = false;
+        let sn = el;
+        for (let d = 0; sn && d < 64; d++) {
+          const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+          const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+          if (scs && ((scs.transform && scs.transform !== 'none') ||
+              (scs.scale && scs.scale !== 'none') ||
+              (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+          if (sn.parentElement) { sn = sn.parentElement; continue; }
+          const srn = sn.getRootNode ? sn.getRootNode() : null;
+          if (srn && srn.host) { sn = srn.host; continue; }
+          const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+          sn = sv2 ? sv2.frameElement : null;
+        }
+        if (scaled) return true;
+      }
+      if (rect.right >= -100 && rect.bottom >= -100) return false;
+      let node = el;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs && cs.position === 'fixed') {
+          return rect.right < -100 || rect.bottom < -100;
+        }
+        if (node.parentElement) { node = node.parentElement; continue; }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+        const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+        node = v2 ? v2.frameElement : null;
+      }
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+        rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+    } catch (_) { return false; }
+  };
+  const labelVisible = function(node) {
+    try {
+      const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return false;
+      const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+      const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+      if (!cs) return true;
+      if (cs.display === 'none' || cs.visibility === 'hidden' ||
+          cs.visibility === 'collapse') return false;
+      // LABEL-ROOT-01: label element khud hard-hidden ho (opacity:0,
+      // clip-path fully-inset, far-offscreen, zero-size
+      // overflow-hidden) toh poora text naam mein leak hota tha --
+      // visibleText root ka hard-hidden jaan-boojh kar nahi lagata
+      // (sr-only aria-labelledby bacha rahe), isliye gate yahan hai.
+      if (parseFloat(cs.opacity) === 0) return false;
+      const w = parseFloat(cs.width);
+      const h = parseFloat(cs.height);
+      if ((w === 0 && cs.overflowX === 'hidden') ||
+          (h === 0 && cs.overflowY === 'hidden')) return false;
+      let rect = null;
+      try { rect = node.getBoundingClientRect(); } catch (_) { rect = null; }
+      if (geoTextHidden(node, rect)) return false;
+      if (rect && cs.clipPath && cs.clipPath !== 'none') {
+        const s = String(cs.clipPath).trim().toLowerCase();
+        if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) return false;
+        const m = s.match(/^inset\(([^)]*)\)/);
+        if (m) {
+          const raw = m[1].trim().split(/\s+/).slice(0, 4);
+          if (raw.length && raw[0] !== '') {
+            const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+              : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+              : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+            const dim = [rect.height, rect.width, rect.height, rect.width];
+            const px = vals.map(function(v, i) {
+              const n = parseFloat(v);
+              if (!isFinite(n)) return 0;
+              return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+            });
+            if (px[0] + px[2] >= rect.height - 0.5 ||
+                px[1] + px[3] >= rect.width - 0.5) return false;
+          }
+        }
+      }
+      return true;
+    } catch (_) { return true; }
+  };
+  const assocLabel = function(el) {
+    const labelledby = el.getAttribute('aria-labelledby');
+    if (labelledby) {
+      const root = (el.getRootNode && el.getRootNode()) || document;
+      const parts = labelledby.split(/\s+/).filter(Boolean).map(function(id) {
+        const n = root.getElementById ? root.getElementById(id) : null;
+        return n ? labelTextOf(n) : '';
+      }).filter(function(t) { return t.trim(); });
+      if (parts.length) return parts.join(' ');
     }
-    const clone = node.cloneNode(true);
-    clone.querySelectorAll(stripSel).forEach(function(n) { n.remove(); });
-    return clone.textContent || '';
+    if (el.labels) {
+      for (let i = 0; i < el.labels.length; i++) {
+        if (labelVisible(el.labels[i])) {
+          const lt = labelTextOf(el.labels[i]);
+          if (lt.trim()) return lt;
+        }
+      }
+    }
+    const wrap = el.closest ? el.closest('label') : null;
+    if (wrap && labelVisible(wrap)) {
+      const wt = labelTextOf(wrap);
+      if (wt.trim()) return wt;
+    }
+    if (el.id) {
+      try {
+        const escaped = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : el.id.replace(/["\\]/g, '\\$&');
+        const labelRoot = (el.getRootNode && el.getRootNode()) || document;
+        const assoc = labelRoot.querySelector ? labelRoot.querySelector('label[for="' + escaped + '"]') : null;
+        if (assoc && labelVisible(assoc)) {
+          const at = labelTextOf(assoc);
+          if (at.trim()) return at;
+        }
+      } catch (_) {}
+    }
+    return '';
   };
 
   if (spec.kind === 'text') {
@@ -496,13 +10977,7 @@ const JS_RESOLVE_TARGET_LIST: &str = r#"function(spec) {
       if (role !== wantedRole) continue;
       if (wantedName !== null) {
         let name = el.getAttribute('aria-label') || '';
-        if (!name && el.id) {
-          try {
-            const escaped = (typeof CSS !== 'undefined' && CSS.escape) ? CSS.escape(el.id) : el.id.replace(/["\\]/g, '\\$&');
-            const assoc = document.querySelector('label[for="' + escaped + '"]');
-            if (assoc) name = visibleText(assoc);
-          } catch (_) {}
-        }
+        if (!name) name = assocLabel(el);
         if (!name && tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
           name = visibleText(el);
         }
@@ -910,6 +11385,53 @@ macro_rules! js_other_control {
 // assert/secret wali hi hai, taaki har jagah ek hi niyam ho.
 const JS_PREPARE_FILL: &str = concat!(
     r#"function() {
+  // INERT-01: element khud ya composed ancestor (shadow host /
+  // frameElement samet) inert ho toh woh control agent ke liye
+  // maujood hi nahi hai -- modal ke peeche ka background enabled
+  // control ki tarah list hota tha, aur inert input par fill/press
+  // chup-chaap kahin aur jaata tha. inert boolean attribute hai:
+  // inert="false" bhi inert hai (hasAttribute hi sahi hisaab).
+  // Modal dialog ke bahar ka hissa browser khud inert karta hai
+  // bina attribute ke; woh dialog:modal se pakda jaata hai --
+  // segment-start node (el / shadow host / frameElement) kisi
+  // modal dialog ke andar nahi toh inert. Ancestor chain par
+  // modal check nahi lagta, warna dialog ke andar ka control bhi
+  // body ancestor se inert ho jaata. Must stay identical across
+  // discover, discover meta, revalidate and browse-discover.
+  const modalCache = new Map();
+  const inertOf = function(el) {
+    let node = el;
+    let segmentStart = true;
+    for (let depth = 0; node && depth < 64; depth++) {
+      try {
+        if (node.hasAttribute && node.hasAttribute('inert')) return true;
+        if (segmentStart) {
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.nodeType === 9) {
+            let modals = modalCache.get(rootNode);
+            if (modals === undefined) {
+              modals = Array.from(rootNode.querySelectorAll('dialog:modal'));
+              modalCache.set(rootNode, modals);
+            }
+            if (modals.length &&
+                !modals.some(function(m) { return m.contains(node); })) {
+              return true;
+            }
+          }
+          segmentStart = false;
+        }
+      } catch (_) {}
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        node = rootNode.host; segmentStart = true; continue;
+      }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+      segmentStart = true;
+    }
+    return false;
+  };
   if (!this || !this.isConnected) return { ok: false, reason: 'detached' };
   const attrType = (this.getAttribute && this.getAttribute('type') || '').trim().toLowerCase();
   const propType = typeof this.type === 'string' ? this.type.trim().toLowerCase() : '';
@@ -921,7 +11443,7 @@ const JS_PREPARE_FILL: &str = concat!(
       tokens.indexOf('one-time-code') !== -1) {
     return { ok: false, reason: 'sensitive_field' };
   }
-  if (this.disabled || this.getAttribute('aria-disabled') === 'true') {
+  if (this.disabled || this.getAttribute('aria-disabled') === 'true' || inertOf(this)) {
     return { ok: false, reason: 'disabled' };
   }
   if (this.readOnly) {
@@ -979,6 +11501,53 @@ const JS_PREPARE_FILL: &str = concat!(
 // Backspace ka faisla hota hai).
 const JS_UNIQUE_PREPARE_FILL: &str = concat!(
     r#"function(selector) {
+  // INERT-01: element khud ya composed ancestor (shadow host /
+  // frameElement samet) inert ho toh woh control agent ke liye
+  // maujood hi nahi hai -- modal ke peeche ka background enabled
+  // control ki tarah list hota tha, aur inert input par fill/press
+  // chup-chaap kahin aur jaata tha. inert boolean attribute hai:
+  // inert="false" bhi inert hai (hasAttribute hi sahi hisaab).
+  // Modal dialog ke bahar ka hissa browser khud inert karta hai
+  // bina attribute ke; woh dialog:modal se pakda jaata hai --
+  // segment-start node (el / shadow host / frameElement) kisi
+  // modal dialog ke andar nahi toh inert. Ancestor chain par
+  // modal check nahi lagta, warna dialog ke andar ka control bhi
+  // body ancestor se inert ho jaata. Must stay identical across
+  // discover, discover meta, revalidate and browse-discover.
+  const modalCache = new Map();
+  const inertOf = function(el) {
+    let node = el;
+    let segmentStart = true;
+    for (let depth = 0; node && depth < 64; depth++) {
+      try {
+        if (node.hasAttribute && node.hasAttribute('inert')) return true;
+        if (segmentStart) {
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.nodeType === 9) {
+            let modals = modalCache.get(rootNode);
+            if (modals === undefined) {
+              modals = Array.from(rootNode.querySelectorAll('dialog:modal'));
+              modalCache.set(rootNode, modals);
+            }
+            if (modals.length &&
+                !modals.some(function(m) { return m.contains(node); })) {
+              return true;
+            }
+          }
+          segmentStart = false;
+        }
+      } catch (_) {}
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        node = rootNode.host; segmentStart = true; continue;
+      }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+      segmentStart = true;
+    }
+    return false;
+  };
   const nodes = document.querySelectorAll(selector);
   if (nodes.length !== 1) return nodes.length;
   const el = nodes[0];
@@ -993,7 +11562,7 @@ const JS_UNIQUE_PREPARE_FILL: &str = concat!(
       tokens.indexOf('one-time-code') !== -1) {
     return 'sensitive_field';
   }
-  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return 'disabled';
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true' || inertOf(el)) return 'disabled';
   if (el.readOnly) return 'readonly';
   const other = "#,
     js_other_control!(),
@@ -1033,6 +11602,53 @@ const JS_UNIQUE_PREPARE_FILL: &str = concat!(
 // field would let a later extract read it back, so that refuses
 // before any text is inserted.
 const JS_PREPARE_SECRET_FILL: &str = r#"function() {
+  // INERT-01: element khud ya composed ancestor (shadow host /
+  // frameElement samet) inert ho toh woh control agent ke liye
+  // maujood hi nahi hai -- modal ke peeche ka background enabled
+  // control ki tarah list hota tha, aur inert input par fill/press
+  // chup-chaap kahin aur jaata tha. inert boolean attribute hai:
+  // inert="false" bhi inert hai (hasAttribute hi sahi hisaab).
+  // Modal dialog ke bahar ka hissa browser khud inert karta hai
+  // bina attribute ke; woh dialog:modal se pakda jaata hai --
+  // segment-start node (el / shadow host / frameElement) kisi
+  // modal dialog ke andar nahi toh inert. Ancestor chain par
+  // modal check nahi lagta, warna dialog ke andar ka control bhi
+  // body ancestor se inert ho jaata. Must stay identical across
+  // discover, discover meta, revalidate and browse-discover.
+  const modalCache = new Map();
+  const inertOf = function(el) {
+    let node = el;
+    let segmentStart = true;
+    for (let depth = 0; node && depth < 64; depth++) {
+      try {
+        if (node.hasAttribute && node.hasAttribute('inert')) return true;
+        if (segmentStart) {
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.nodeType === 9) {
+            let modals = modalCache.get(rootNode);
+            if (modals === undefined) {
+              modals = Array.from(rootNode.querySelectorAll('dialog:modal'));
+              modalCache.set(rootNode, modals);
+            }
+            if (modals.length &&
+                !modals.some(function(m) { return m.contains(node); })) {
+              return true;
+            }
+          }
+          segmentStart = false;
+        }
+      } catch (_) {}
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        node = rootNode.host; segmentStart = true; continue;
+      }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+      segmentStart = true;
+    }
+    return false;
+  };
   if (!this || !this.isConnected) return { ok: false, reason: 'detached' };
   const attrType = (this.getAttribute && this.getAttribute('type') || '').trim().toLowerCase();
   const propType = typeof this.type === 'string' ? this.type.trim().toLowerCase() : '';
@@ -1045,7 +11661,7 @@ const JS_PREPARE_SECRET_FILL: &str = r#"function() {
     tokens.indexOf('one-time-code') !== -1
   );
   if (!sensitive) return { ok: false, reason: 'not_sensitive' };
-  if (this.disabled || this.getAttribute('aria-disabled') === 'true') {
+  if (this.disabled || this.getAttribute('aria-disabled') === 'true' || inertOf(this)) {
     return { ok: false, reason: 'disabled' };
   }
   if (this.readOnly) return { ok: false, reason: 'readonly' };
@@ -1086,7 +11702,62 @@ const JS_CONFIRM_FILL: &str = r#"function(expected) {
 }"#;
 
 const JS_FOCUS_ELEMENT: &str = r#"function() {
+  // INERT-01: element khud ya composed ancestor (shadow host /
+  // frameElement samet) inert ho toh woh control agent ke liye
+  // maujood hi nahi hai -- modal ke peeche ka background enabled
+  // control ki tarah list hota tha, aur inert input par fill/press
+  // chup-chaap kahin aur jaata tha. inert boolean attribute hai:
+  // inert="false" bhi inert hai (hasAttribute hi sahi hisaab).
+  // Modal dialog ke bahar ka hissa browser khud inert karta hai
+  // bina attribute ke; woh dialog:modal se pakda jaata hai --
+  // segment-start node (el / shadow host / frameElement) kisi
+  // modal dialog ke andar nahi toh inert. Ancestor chain par
+  // modal check nahi lagta, warna dialog ke andar ka control bhi
+  // body ancestor se inert ho jaata. Must stay identical across
+  // discover, discover meta, revalidate and browse-discover.
+  const modalCache = new Map();
+  const inertOf = function(el) {
+    let node = el;
+    let segmentStart = true;
+    for (let depth = 0; node && depth < 64; depth++) {
+      try {
+        if (node.hasAttribute && node.hasAttribute('inert')) return true;
+        if (segmentStart) {
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.nodeType === 9) {
+            let modals = modalCache.get(rootNode);
+            if (modals === undefined) {
+              modals = Array.from(rootNode.querySelectorAll('dialog:modal'));
+              modalCache.set(rootNode, modals);
+            }
+            if (modals.length &&
+                !modals.some(function(m) { return m.contains(node); })) {
+              return true;
+            }
+          }
+          segmentStart = false;
+        }
+      } catch (_) {}
+      if (node.parentElement) { node = node.parentElement; continue; }
+      const rootNode = node.getRootNode ? node.getRootNode() : null;
+      if (rootNode && rootNode.host) {
+        node = rootNode.host; segmentStart = true; continue;
+      }
+      const view = node.ownerDocument && node.ownerDocument.defaultView;
+      node = view ? view.frameElement : null;
+      segmentStart = true;
+    }
+    return false;
+  };
   if (!this || !this.isConnected) return false;
+  // INERT-01: inert/disabled target par press key chup-chaap body
+  // ko jaata tha aur ok:true milta tha. 'disabled' refusal hai,
+  // Rust use UNSUPPORTED_OP (disabled) banaata hai -- fill wala hi
+  // pattern. Detached par purana behaviour (false, press aage).
+  if (this.disabled || (this.getAttribute &&
+      this.getAttribute('aria-disabled') === 'true') || inertOf(this)) {
+    return 'disabled';
+  }
   if (typeof this.focus === 'function') this.focus();
   return true;
 }"#;
@@ -1127,12 +11798,20 @@ const JS_PRESS_NAV_LIKELY: &str = r#"function() {
   };
 }"#;
 
-// EXTRACT-SCRIPT-01 / BLIND-READ-01: extract returns user-visible content only.
-// Inline script/style/noscript/template bodies, HTML comments,
-// hidden-input values (CSRF / idempotency tokens, embedded answers),
-// display:none, visibility:hidden, [hidden], and aria-hidden="true" decoys
-// are not visible page content and must never come back verbatim —
-// registered-secret redaction cannot know them. Direct extract of
+// EXTRACT-SCRIPT-01 / BLIND-READ-01 / CANARY-MATRIX-01: extract returns
+// user-visible content only. Inline script/style/noscript/template
+// bodies, HTML comments, hidden-input values (CSRF / idempotency
+// tokens, embedded answers), display:none, visibility:hidden,
+// [hidden], aria-hidden="true", opacity:0, geometry-ghost
+// (GEO-TEXT-01: far-above/far-left document + scale-ghost;
+// scrolled-past content document-coord se stays), fully-inset
+// clip-path, zero-size overflow-hidden,
+// closed <details> non-summary content, font-size:0 and
+// transparent/rgba-alpha-0 color decoys are not visible page content
+// and must never come back verbatim -- registered-secret redaction
+// cannot know them. font-size/color are inherited text state (a
+// descendant override is visible again); opacity/clip/offscreen/
+// zero-overflow clip the whole subtree. Direct extract of
 // non-visible carrier elements refuses, like password/one-time-code fields.
 // Tables/lists render with deterministic separators in text mode, and
 // mode === 'structured' returns bounded row arrays for tables/lists.
@@ -1166,33 +11845,1543 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
       return null;
     }
   };
-  const isSubtreeHidden = function(node) {
-    if (!node || node.nodeType !== 1) return false;
-    if (isCarrierTag(node) || isSensitive(node)) return true;
-    const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
-    if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return true;
-    const cs = getStyle(node);
-    if (cs && cs.display === 'none') return true;
-    if (node.hasAttribute && node.hasAttribute('hidden') && (!cs || cs.display === 'none')) return true;
-    return false;
-  };
-  const getVisHidden = function(node, inherited) {
-    if (!node || node.nodeType !== 1) return inherited;
-    const cs = getStyle(node);
-    if (cs) {
-      if (cs.visibility === 'hidden' || cs.visibility === 'collapse') return true;
-      if (cs.visibility === 'visible') return false;
-    }
-    return inherited;
-  };
-  const MAX_SHADOW_DEPTH = 8;
-  const MAX_SHADOW_NODES = 50000;
   const composedParent = function(node) {
     if (!node) return null;
     if (node.parentElement) return node.parentElement;
     const pn = node.parentNode;
     return (pn && pn.host) || null;
   };
+  const colorAlphaZero = function(color) {
+    if (!color) return false;
+    const s = String(color).trim().toLowerCase();
+    if (s === 'transparent') return true;
+    let m = s.match(/^(?:rgba|hsla)\((.*)\)$/);
+    if (m) {
+      const parts = m[1].split(',');
+      return parts.length === 4 && parseFloat(parts[3]) === 0;
+    }
+    m = s.match(/\/\s*([0-9.]+)%?\s*\)$/);
+    return Boolean(m) && parseFloat(m[1]) === 0;
+  };
+  const clipFullyInset = function(clipPath, rect) {
+    if (!clipPath || clipPath === 'none') return false;
+    const s = String(clipPath).trim().toLowerCase();
+    if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(s)) return true;
+    const m = s.match(/^inset\(([^)]*)\)/);
+    if (!m || !rect) return false;
+    const raw = m[1].trim().split(/\s+/).slice(0, 4);
+    if (!raw.length || raw[0] === '') return false;
+    const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+      : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+      : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+    const dim = [rect.height, rect.width, rect.height, rect.width];
+    const px = vals.map(function(v, i) {
+      const n = parseFloat(v);
+      if (!isFinite(n)) return 0;
+      return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+    });
+    return px[0] + px[2] >= rect.height - 0.5 ||
+      px[1] + px[3] >= rect.width - 0.5;
+  };
+  const inClosedDetails = function(node) {
+    let cur = node;
+    for (let parent = composedParent(cur); parent; parent = composedParent(parent)) {
+      if ((parent.tagName || '').toLowerCase() === 'details' && !parent.open &&
+          (cur.tagName || '').toLowerCase() !== 'summary') return true;
+      cur = parent;
+    }
+    return false;
+  };
+  // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+  // document (top:-10000, translateY(-10000), fixed wahi)
+  // ya transform scale se rect dim <1px jabki layout size
+  // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+  // bhi; child rect wahi dikhata hai). Document coord =
+  // rect + scroll, scroll ke baad asal text bacha rahe;
+  // self/ancestor fixed ho toh viewport rect hi hisaab.
+  // width:0/height:0 overflow-visible paint (layout 0)
+  // ghost nahi. Must stay identical across discover /
+  // meta / revalidate / browse / extract / assert / JS.
+  const geoTextHidden = function(el, rect) {
+    try {
+      if (!rect) return false;
+      if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+          (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+        let scaled = false;
+        let sn = el;
+        for (let d = 0; sn && d < 64; d++) {
+          const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+          const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+          if (scs && ((scs.transform && scs.transform !== 'none') ||
+              (scs.scale && scs.scale !== 'none') ||
+              (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+          if (sn.parentElement) { sn = sn.parentElement; continue; }
+          const srn = sn.getRootNode ? sn.getRootNode() : null;
+          if (srn && srn.host) { sn = srn.host; continue; }
+          const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+          sn = sv2 ? sv2.frameElement : null;
+        }
+        if (scaled) return true;
+      }
+      if (rect.right >= -100 && rect.bottom >= -100) return false;
+      let node = el;
+      for (let depth = 0; node && depth < 64; depth++) {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+        if (cs && cs.position === 'fixed') {
+          return rect.right < -100 || rect.bottom < -100;
+        }
+        if (node.parentElement) { node = node.parentElement; continue; }
+        const rootNode = node.getRootNode ? node.getRootNode() : null;
+        if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+        const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+        node = v2 ? v2.frameElement : null;
+      }
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+        rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+    } catch (_) { return false; }
+  };
+  // PAINT-TEXT-01: text-paint ghost -- same/near-colour camouflage,
+  // semi-transparent fill, partial opacity (self/ancestor/filter),
+  // -webkit-text-fill-color transparent/camo. Candidate wala hisaab
+  // (TEXT-HIDDEN-01..04): alpha-blended fill (opacity product samet)
+  // ka WCAG contrast effective background se < 1.25 aur max channel
+  // delta <= 40 toh text padha hi nahi ja sakta. Unknown background
+  // (gradient/image unknown/dark canvas) fail-open;
+  // semi layer ancestor par composite (SEMI-GRADIENT-01).
+  // background-clip:text, visible text-shadow/text-stroke rescue.
+  // Descendant colour override apne computed style mein dikhta hai;
+  // ancestor opacity cancel nahi ho sakta. Shape/border rescue yahan
+  // nahi: woh candidate ko dikhata hai, text ko nahi. Must stay
+  // identical across discover / meta / revalidate / browse /
+  // extract / assert / JS.
+  const paintCache = new WeakMap();
+  const paintProdCache = new WeakMap();
+  const paintBgCache = new WeakMap();
+  const paintParentOf = function(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    try {
+      const rn = node.getRootNode ? node.getRootNode() : null;
+      if (rn && rn.host) return rn.host;
+    } catch (_) {}
+    try {
+      const v = node.ownerDocument && node.ownerDocument.defaultView;
+      return v ? v.frameElement : null;
+    } catch (_) { return null; }
+  };
+  const paintStyleOf = function(node) {
+    try {
+      const view = (node.ownerDocument &&
+        node.ownerDocument.defaultView) || window;
+      return view && view.getComputedStyle ?
+        view.getComputedStyle(node) : null;
+    } catch (_) { return null; }
+  };
+  // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+  // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+  // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+  // ghost fail-open leak hota tha (candidate + extract/label/
+  // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+  // bahar clamp. Must stay identical across all copies.
+  const paintParseColor = function(s) {
+    if (!s) return null;
+    const v = String(s).trim().toLowerCase();
+    if (v === 'transparent') return [0, 0, 0, 0];
+    const clamp255 = function(x) {
+      return Math.round(Math.min(255, Math.max(0, x)));
+    };
+    const gamma = function(c) {
+      return c <= 0.0031308 ? 12.92 * c :
+        1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+    };
+    const fromLinear = function(r, g, b, a) {
+      return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+        clamp255(gamma(b) * 255), a];
+    };
+    const xyzToSrgb = function(x, y, z, a) {
+      return fromLinear(
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+    };
+    const num = function(tok, pctScale) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+      return n;
+    };
+    const hue = function(tok) {
+      if (tok === 'none') return 0;
+      let n = parseFloat(tok);
+      if (!isFinite(n)) return null;
+      if (tok.indexOf('turn') !== -1) n = n * 360;
+      else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+      else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+      return n * Math.PI / 180;
+    };
+    const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+    if (!m) return null;
+    const fn = m[1];
+    const slash = m[2].split('/');
+    const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+      .filter(function(x) { return x.length > 0; });
+    let alpha = 1;
+    const alphaTok = slash.length > 1 ? slash[1].trim() :
+      (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+        parts[3] : null);
+    if (alphaTok !== null && alphaTok !== '') {
+      alpha = num(alphaTok, 1);
+      if (alpha === null) return null;
+    }
+    if (fn === 'rgb' || fn === 'rgba') {
+      if (parts.length < 3) return null;
+      const out = [];
+      for (let i = 0; i < 3; i++) {
+        const n = num(parts[i], 255);
+        if (n === null) return null;
+        out.push(clamp255(n));
+      }
+      out.push(alpha);
+      return out;
+    }
+    if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+      if (parts.length < 3) return null;
+      const h = hue(parts[0]);
+      const s1 = num(parts[1], 1);
+      const s2 = num(parts[2], 1);
+      if (h === null || s1 === null || s2 === null) return null;
+      let r, g, b;
+      if (fn === 'hwb') {
+        const pure = [0, 1, 2].map(function(i) {
+          const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        });
+        const w = Math.min(1, Math.max(0, s1));
+        const bl = Math.min(1, Math.max(0, s2));
+        if (w + bl >= 1) {
+          const grey = w / (w + bl);
+          r = g = b = grey;
+        } else {
+          r = pure[0] * (1 - w - bl) + w;
+          g = pure[1] * (1 - w - bl) + w;
+          b = pure[2] * (1 - w - bl) + w;
+        }
+      } else {
+        const sat = Math.min(1, Math.max(0, s1));
+        const li = Math.min(1, Math.max(0, s2));
+        const a2 = sat * Math.min(li, 1 - li);
+        const f = function(n) {
+          const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+          return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+        };
+        r = f(0); g = f(8); b = f(4);
+      }
+      return [clamp255(r * 255), clamp255(g * 255),
+        clamp255(b * 255), alpha];
+    }
+    if (fn === 'oklch' || fn === 'oklab') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 1);
+      let oa, ob;
+      if (fn === 'oklch') {
+        const C = num(parts[1], 0.4);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        oa = C * Math.cos(H); ob = C * Math.sin(H);
+      } else {
+        oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+      }
+      if (L === null || oa === null || ob === null) return null;
+      const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+      const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+      const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+      return fromLinear(
+        4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+        -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+        -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+        alpha);
+    }
+    if (fn === 'lab' || fn === 'lch') {
+      if (parts.length < 3) return null;
+      const L = num(parts[0], 100);
+      let la, lb;
+      if (fn === 'lch') {
+        const C = num(parts[1], 150);
+        const H = hue(parts[2]);
+        if (C === null || H === null) return null;
+        la = C * Math.cos(H); lb = C * Math.sin(H);
+      } else {
+        la = num(parts[1], 125); lb = num(parts[2], 125);
+      }
+      if (L === null || la === null || lb === null) return null;
+      const fy = (L + 16) / 116;
+      const fx = fy + la / 500;
+      const fz = fy - lb / 200;
+      const finv = function(t) {
+        return t > 6 / 29 ? t * t * t :
+          3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+      };
+      const x50 = 0.96422 * finv(fx);
+      const y50 = finv(fy);
+      const z50 = 0.82521 * finv(fz);
+      return xyzToSrgb(
+        0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+        -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+        0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+        alpha);
+    }
+    if (fn === 'color') {
+      if (parts.length < 4) return null;
+      const space = parts[0];
+      const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+      if (c[0] === null || c[1] === null || c[2] === null) return null;
+      if (space === 'srgb') {
+        return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+          clamp255(c[2] * 255), alpha];
+      }
+      if (space === 'srgb-linear') {
+        return fromLinear(c[0], c[1], c[2], alpha);
+      }
+      const degamma = function(x) {
+        return x <= 0.04045 ? x / 12.92 :
+          Math.pow((x + 0.055) / 1.055, 2.4);
+      };
+      if (space === 'display-p3') {
+        const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+        return xyzToSrgb(
+          0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+          0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+          0.0451133819 * g + 1.0439443689 * b, alpha);
+      }
+      if (space === 'rec2020') {
+        const dg = function(x) {
+          const ax = Math.abs(x);
+          const lin = ax < 0.081 ? ax / 4.5 :
+            Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+          return x < 0 ? -lin : lin;
+        };
+        const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+        return xyzToSrgb(
+          0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+          0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+          0.0280726930 * g + 1.0609850577 * b, alpha);
+      }
+      // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+      // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+      // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+      // null par camo ghost fail-open leak hota tha.
+      if (space === 'xyz' || space === 'xyz-d65') {
+        return xyzToSrgb(c[0], c[1], c[2], alpha);
+      }
+      if (space === 'xyz-d50') {
+        return xyzToSrgb(
+          0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+          -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+          0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+          alpha);
+      }
+      if (space === 'a98-rgb') {
+        const dg98 = function(x) {
+          return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+        };
+        const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+        return xyzToSrgb(
+          0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+          0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+          0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+          alpha);
+      }
+      if (space === 'prophoto-rgb') {
+        const dgpp = function(x) {
+          return Math.abs(x) <= 0.03125 ? x / 16 :
+            (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+        };
+        const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+        const x50 = 0.7977667167 * r + 0.1351816932 * g +
+          0.0313473496 * b;
+        const y50 = 0.2880748285 * r + 0.7118352343 * g +
+          0.0000856539 * b;
+        const z50 = 0.8251651007 * b;
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      return null;
+    }
+    return null;
+  };
+  const paintGhostColor = function(fg, bg) {
+    if (!fg || !bg) return false;
+    if (fg.lo || bg.lo) {
+      const corners = function(c, alpha) {
+        if (!c.lo) return [c];
+        const out = [];
+        for (let i = 0; i < 8; i++) out.push([
+          (i & 1) ? c.hi[0] : c.lo[0],
+          (i & 2) ? c.hi[1] : c.lo[1],
+          (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+        return out;
+      };
+      const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+      const bgs = corners(bg, bg[3]);
+      for (let i = 0; i < fgs.length; i++) {
+        for (let j = 0; j < bgs.length; j++) {
+          if (!paintGhostColor(fgs[i], bgs[j])) return false;
+        }
+      }
+      return true;
+    }
+    const a = Math.min(1, Math.max(0, fg[3]));
+    const eff = [0, 1, 2].map(function(i) {
+      return fg[i] * a + bg[i] * (1 - a);
+    });
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(eff[i] - bg[i]) > 40) return false;
+    }
+    const lum = function(c) {
+      const f = function(v) {
+        v = v / 255;
+        return v <= 0.03928 ? v / 12.92 :
+          Math.pow((v + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+        0.0722 * f(c[2]);
+    };
+    const le = lum(eff);
+    const lb = lum(bg);
+    const hi = Math.max(le, lb);
+    const lo = Math.min(le, lb);
+    return (hi + 0.05) / (lo + 0.05) < 1.25;
+  };
+  const paintOpacityProduct = function(el) {
+    const chain = [];
+    let node = el;
+    let prod = 1;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      const hit = paintProdCache.get(node);
+      if (hit !== undefined) { prod = hit; break; }
+      chain.push(node);
+      node = paintParentOf(node);
+      if (!node) prod = 1;
+    }
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const cs = paintStyleOf(chain[i]);
+      let own = 1;
+      if (cs) {
+        const o = parseFloat(cs.opacity);
+        if (isFinite(o)) own *= Math.min(1, Math.max(0, o));
+        const f = String(cs.filter || 'none').trim().toLowerCase();
+        if (f && f !== 'none' && f.indexOf('url(') === -1) {
+          const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+          let m;
+          while ((m = re.exec(f)) !== null) {
+            let v = parseFloat(m[1]);
+            if (isFinite(v)) {
+              if (m[2] === '%') v = v / 100;
+              own *= Math.min(1, Math.max(0, v));
+            }
+          }
+        }
+      }
+      prod = own * prod;
+      paintProdCache.set(chain[i], prod);
+    }
+    return paintProdCache.get(el);
+  };
+  // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+  // rang hai -- har layer gradient ho aur saare stops ek dusre
+  // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+  // background wahi rang hai (backgroundColor par composite
+  // samet, upar wali opaque layer neeche wali ko dhak deti
+  // hai). Transparent gradient ignore (false); asal multi-
+  // colour gradient, url()/image-set, chhota background-size
+  // ya unparseable stop unknown (null) -- fail-open.
+  const paintSolidGradientBg = function(cs, el) {
+      // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+      // range hai. Multi-colour gradient / solid data-SVG /
+      // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+      // ghost tabhi jab text range ke har kone par camo ho
+      // (ghostColor range-aware hai). Partial patch (chhota
+      // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+      // patch ke bahar wala ancestor rang bhi range mein rahe --
+      // readable surround par text bacha rahega. Unknown image/
+      // unparseable stop ab bhi null fail-open.
+      try {
+        const img = String((cs && cs.backgroundImage) || 'none').trim();
+        if (!img || img === 'none') return false;
+        const splitTop = function(s) {
+          const out = [];
+          let depth = 0, start = 0, quote = '';
+          for (let p = 0; p < s.length; p++) {
+            const ch = s[p];
+            if (quote) {
+              if (ch === quote && s[p - 1] !== '\\') quote = '';
+            } else if (ch === '"' || ch === "'") quote = ch;
+            else if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            else if (ch === ',' && depth === 0) {
+              out.push(s.slice(start, p));
+              start = p + 1;
+            }
+          }
+          out.push(s.slice(start));
+          return out;
+        };
+        const mkRange = function(lo, hi) {
+          const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          r.lo = lo.slice();
+          r.hi = hi.slice();
+          return r;
+        };
+        const solidRange = function(c) { return mkRange(c, c); };
+        const unionRange = function(a, b) {
+          if (!a) return b;
+          if (!b) return a;
+          const lo = [], hi = [];
+          for (let i = 0; i < 4; i++) {
+            lo.push(Math.min(a.lo[i], b.lo[i]));
+            hi.push(Math.max(a.hi[i], b.hi[i]));
+          }
+          return mkRange(lo, hi);
+        };
+        const overRange = function(top, under) {
+          if (!under) return top;
+          if (top.lo[3] >= 1) return top;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [top.lo[ch], top.hi[ch]];
+            const ta = [top.lo[3], top.hi[3]];
+            const uv = [under.lo[ch], under.hi[ch]];
+            const ua = [under.lo[3], under.hi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+          hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+          return mkRange(lo, hi);
+        };
+        const named = {white:[255,255,255,1],black:[0,0,0,1],
+          red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+          yellow:[255,255,0,1],gray:[128,128,128,1],
+          grey:[128,128,128,1],silver:[192,192,192,1],
+          maroon:[128,0,0,1],purple:[128,0,128,1],
+          fuchsia:[255,0,255,1],lime:[0,255,0,1],
+          olive:[128,128,0,1],navy:[0,0,128,1],
+          teal:[0,128,128,1],aqua:[0,255,255,1],
+          orange:[255,165,0,1],transparent:[0,0,0,0]};
+        const anyColor = function(tok) {
+          const t = String(tok).trim().toLowerCase();
+          if (named[t]) return named[t].slice();
+          if (t[0] === '#') {
+            let h = t.slice(1);
+            if (h.length === 3 || h.length === 4) {
+              h = h.split('').map(function(x) { return x + x; }).join('');
+            }
+            if (h.length !== 6 && h.length !== 8) return null;
+            return [parseInt(h.slice(0, 2), 16),
+              parseInt(h.slice(2, 4), 16),
+              parseInt(h.slice(4, 6), 16),
+              h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+          }
+          return paintParseColor(t);
+        };
+        const svgRange = function(url) {
+          // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+          // paints (multi rect/circle/path..., gradient-fill stops,
+          // default kala fill, stroke) ka union rang-range; rect
+          // coverage (halves/viewBox-full samet) se alpha-lo, warna
+          // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+          // range mein rahe. Script/image/use/pattern/filter/mask/
+          // style/class/g-inheritance/currentColor/var unknown
+          // (null) -- fail-open, readable mix bacha rahega.
+          try {
+            const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+            if (!m) return null;
+            let svg = m[1];
+            if (/^[\s\S]{0,56};base64,/i.test(url)) {
+              svg = atob(svg.replace(/\s/g, ''));
+            } else {
+              svg = decodeURIComponent(svg);
+            }
+            if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+            const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+            if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+            if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+            const attr = function(tag, name) {
+              const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+              return am ? am[1].trim() : null;
+            };
+            const styleVal = function(tag, name) {
+              const style = attr(tag, 'style') || '';
+              const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+              return sm ? sm[1].trim() : null;
+            };
+            const pick = function(tag, name) {
+              const v = styleVal(tag, name);
+              return v !== null ? v : attr(tag, name);
+            };
+            const opOf = function(tag, name) {
+              const v = pick(tag, name);
+              if (v === null) return 1;
+              const n = parseFloat(v);
+              if (!isFinite(n)) return -1;
+              return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+            };
+            const paint = function(value, mul) {
+              // Rangon ki list, [] = paint nahi, null = unknown.
+              if (value === null) value = 'black';
+              const v = String(value).trim();
+              if (/^none$/i.test(v)) return [];
+              if (/var\(|currentColor/i.test(v)) return null;
+              const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+              if (um) {
+                const gre = new RegExp(
+                  '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                  um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                const gm = svg.match(gre);
+                if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                if (!stops.length) return null;
+                const out = [];
+                for (let i = 0; i < stops.length; i++) {
+                  if (/\bclass\s*=/i.test(stops[i])) return null;
+                  const so = opOf(stops[i], 'stop-opacity');
+                  if (so < 0) return null;
+                  const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                  if (!sc || sc.length !== 1) return null;
+                  out.push(sc[0]);
+                }
+                return out;
+              }
+              if (/^url\(/i.test(v)) return null;
+              const c = anyColor(v);
+              if (!c) return null;
+              c[3] *= mul;
+              return [c];
+            };
+            const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+              .map(parseFloat);
+            const hasVb = vb.length === 4 && vb.every(isFinite) &&
+              vb[2] > 0 && vb[3] > 0;
+            const shapes = svg.match(
+              /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+            if (!shapes.length) return false;
+            if (shapes.length > 256) return null;
+            let acc = null;
+            const covRects = [];
+            for (let i = 0; i < shapes.length; i++) {
+              const tag = shapes[i];
+              const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+              if (/\bclass\s*=/i.test(tag)) return null;
+              const style = attr(tag, 'style') || '';
+              if (/var\(/i.test(style)) return null;
+              if (/display\s*:\s*none/i.test(style) ||
+                  /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                  /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                continue;
+              }
+              const op = opOf(tag, 'opacity');
+              const fo = opOf(tag, 'fill-opacity');
+              const so = opOf(tag, 'stroke-opacity');
+              if (op < 0 || fo < 0 || so < 0) return null;
+              const fills = paint(pick(tag, 'fill'), op * fo);
+              if (fills === null) return null;
+              let colors = fills.slice();
+              const stroke = pick(tag, 'stroke');
+              if (stroke !== null) {
+                const sc = paint(stroke, op * so);
+                if (sc === null) return null;
+                colors = colors.concat(sc);
+              }
+              for (let j = 0; j < colors.length; j++) {
+                acc = unionRange(acc, solidRange(colors[j]));
+              }
+              // Rect coverage: geometry % ya viewBox units mein ho,
+              // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+              if (kind === 'rect' && fills.length &&
+                  !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                  !(parseFloat(attr(tag, 'rx')) > 0) &&
+                  !(parseFloat(attr(tag, 'ry')) > 0)) {
+                const axis = function(v, origin, span) {
+                  if (v === null) return null;
+                  const t = String(v).trim();
+                  const n = parseFloat(t);
+                  if (!isFinite(n)) return null;
+                  if (n === 0) return 0;
+                  if (/%$/.test(t)) return n;
+                  if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                    return (n - origin) / span * 100;
+                  }
+                  return null;
+                };
+                const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                const w = axis(attr(tag, 'width'), 0, vb[2]);
+                const h = axis(attr(tag, 'height'), 0, vb[3]);
+                // width/height % wahi hai; units mein span se % banta
+                // hai lekin origin ghataana galat hoga -- axis() width
+                // par origin 0 deta hai, isliye w/h seedha % hai.
+                if (x !== null && y !== null && w !== null && h !== null &&
+                    w > 0 && h > 0) {
+                  let minA = 1;
+                  for (let j = 0; j < fills.length; j++) {
+                    if (fills[j][3] < minA) minA = fills[j][3];
+                  }
+                  covRects.push([x, y, x + w, y + h, minA]);
+                }
+              }
+            }
+            if (!acc) return false;
+            let coverAlpha = 0;
+            if (covRects.length) {
+              const xs = [0, 100], ys = [0, 100];
+              for (let i = 0; i < covRects.length; i++) {
+                xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+              }
+              const uniq = function(a) {
+                return a.sort(function(p, q) { return p - q; })
+                  .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+              };
+              const ux = uniq(xs), uy = uniq(ys);
+              if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                coverAlpha = 1;
+                for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                  for (let yi = 0; yi + 1 < uy.length; yi++) {
+                    const cx = (ux[xi] + ux[xi + 1]) / 2;
+                    const cy = (uy[yi] + uy[yi + 1]) / 2;
+                    let best = 0;
+                    for (let i = 0; i < covRects.length; i++) {
+                      const r = covRects[i];
+                      if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                          cy <= r[3] && r[4] > best) best = r[4];
+                    }
+                    if (best < coverAlpha) coverAlpha = best;
+                    if (coverAlpha === 0) break;
+                  }
+                }
+              }
+            }
+            if (coverAlpha > 0 && hasVb) {
+              // viewBox letterbox (preserveAspectRatio meet) par
+              // viewport ke bahar transparent band rehta hai; aspect
+              // match ya background-size cover ho tabhi daava rakho.
+              const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                .trim().toLowerCase();
+              const bgSize = String((cs && cs.backgroundSize) || '');
+              if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                let okAspect = false;
+                try {
+                  if (el && el.getBoundingClientRect) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) {
+                      okAspect = Math.abs(
+                        (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                    }
+                  }
+                } catch (_) {}
+                if (!okAspect) coverAlpha = 0;
+              }
+            }
+            acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+            acc.lo[3] = coverAlpha;
+            if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+            return acc;
+          } catch (_) { return null; }
+        };
+        const layerRange = function(t) {
+          t = t.trim();
+          if (!t || t === 'none') return false;
+          let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+          if (m) {
+            const cands = splitTop(m[1]);
+            let acc = null;
+            for (let i = 0; i < cands.length; i++) {
+              let cand = cands[i].trim()
+                .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                .replace(/\s+type\([^)]*\)\s*$/i, '')
+                .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                .trim();
+              if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+              const r = layerRange(cand);
+              if (r === null) return null;
+              if (r) acc = unionRange(acc, r);
+            }
+            return acc || null;
+          }
+          m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+          if (m) {
+            const parts = splitTop(m[1]);
+            if (parts.length < 2) return null;
+            const a = layerRange(parts[0]);
+            const b = layerRange(parts[1]);
+            if (!a || !b) return null;
+            return unionRange(a, b);
+          }
+          m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+          if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+          m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+          if (!m) return null;
+          if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+          const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+          if (!toks.length) return null;
+          const lo = [255, 255, 255, 1];
+          const hi = [0, 0, 0, 0];
+          for (let ti = 0; ti < toks.length; ti++) {
+            const c = anyColor(toks[ti]);
+            if (!c) return null;
+            for (let ch = 0; ch < 4; ch++) {
+              if (c[ch] < lo[ch]) lo[ch] = c[ch];
+              if (c[ch] > hi[ch]) hi[ch] = c[ch];
+            }
+          }
+          const r = mkRange(lo, hi);
+          r.isGradient = true;
+          return r;
+        };
+        const listAt = function(s, i) {
+          const parts = splitTop(String(s || ''));
+          return (parts[i % parts.length] || '').trim().toLowerCase();
+        };
+        const covers = function(li, range) {
+          const size = listAt(cs.backgroundSize || 'auto', li);
+          const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+          const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+          const rt = repeat.split(/\s+/);
+          let repX = false, repY = false;
+          if (repeat === 'repeat' || repeat === 'space' ||
+              repeat === 'round') { repX = repY = true; }
+          else if (repeat === 'repeat-x') repX = true;
+          else if (repeat === 'repeat-y') repY = true;
+          else if (rt.length === 2) {
+            repX = rt[0] !== 'no-repeat';
+            repY = rt[1] !== 'no-repeat';
+          } else if (repeat !== 'no-repeat') return null;
+          if (size === 'cover') return true;
+          if (size === 'contain' && range.isGradient) return true;
+          let areaW = 0, areaH = 0;
+          if (el && el.getBoundingClientRect) {
+            const rect = el.getBoundingClientRect();
+            areaW = rect.width;
+            areaH = rect.height;
+            const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+            if (origin === 'padding-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0);
+            } else if (origin === 'content-box') {
+              areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                (parseFloat(cs.borderRightWidth) || 0) +
+                (parseFloat(cs.paddingLeft) || 0) +
+                (parseFloat(cs.paddingRight) || 0);
+              areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                (parseFloat(cs.borderBottomWidth) || 0) +
+                (parseFloat(cs.paddingTop) || 0) +
+                (parseFloat(cs.paddingBottom) || 0);
+            }
+          }
+          const st = size.split(/\s+/);
+          const posT = pos.split(/\s+/);
+          const axis = function(tok, area, rep, posTok) {
+            if (!tok || tok === 'auto') {
+              return !!(range.isGradient || range.svgFill || rep);
+            }
+            if (tok === 'cover') return true;
+            if (tok === 'contain') return !!range.isGradient;
+            let sizePx = null;
+            if (/%$/.test(tok)) {
+              if (!(area > 0)) {
+                return parseFloat(tok) >= 100 && rep === false ?
+                  true : (rep || parseFloat(tok) >= 100);
+              }
+              sizePx = parseFloat(tok) / 100 * area;
+            } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+            else return null;
+            if (!(sizePx > 0)) return false;
+            if (rep) return true;
+            if (!(area > 0)) return false;
+            let off = 0;
+            if (posTok && /%$/.test(posTok)) {
+              off = (area - sizePx) * parseFloat(posTok) / 100;
+            } else if (posTok && /px$/.test(posTok)) {
+              off = parseFloat(posTok);
+            }
+            return off <= 0.5 && off + sizePx >= area - 0.5;
+          };
+          const cx = axis(st[0], areaW, repX, posT[0]);
+          const cy = axis(st.length > 1 ? st[1] : 'auto',
+            areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+          if (cx === null || cy === null) return null;
+          return cx && cy;
+        };
+        const layers = splitTop(img);
+        let acc = null;
+        for (let li = 0; li < layers.length; li++) {
+          const range = layerRange(layers[li]);
+          if (range === false) continue;
+          if (!range) return null;
+          const cov = covers(li, range);
+          if (cov === null) return null;
+          if (!cov) range.lo[3] = 0;
+          acc = acc ? overRange(acc, range) : range;
+          if (acc.lo[3] >= 0.999) {
+            acc.lo[3] = 1;
+            acc.hi[3] = 1;
+            acc[3] = 1;
+            return acc;
+          }
+        }
+        if (!acc || acc.hi[3] === 0) return false;
+        const bgc = paintParseColor(cs.backgroundColor);
+        if (!bgc) return null;
+        if (bgc[3] === 0) return acc;
+        return overRange(acc, solidRange(bgc));
+      } catch (_) { return null; }
+    }
+  const paintEffectiveBg = function(el, skipOverlap) {
+    // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+    // transparent backgroundColor par, ya semi bgColor)
+    // ancestor chain par composite -- pehle semi par null
+    // (fail-open) tha aur composite-rang camo leak hota
+    // tha. Unknown layer semi ke neeche ho toh ab bhi
+    // null fail-open. Har chain node ka composite cache
+    // hota hai (descendant wahi reuse karta hai).
+    const chain = [];
+    const layers = [];
+    const over = function(top, under) {
+          const tlo = top.lo || top, thi = top.hi || top;
+          if (tlo[3] >= 1) return top;
+          if (!under) return null;
+          const ulo = under.lo || under, uhi = under.hi || under;
+          const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+          for (let ch = 0; ch < 3; ch++) {
+            const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+            const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+            for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+            for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+              const a = ta[j] + (1 - ta[j]) * ua[l];
+              const v = a > 0 ?
+                (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+              if (v < lo[ch]) lo[ch] = v;
+              if (v > hi[ch]) hi[ch] = v;
+            }
+          }
+          lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+          hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+          const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+            (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+          out.lo = lo;
+          out.hi = hi;
+          return out;
+        };
+    const ovParse = paintParseColor;
+    const ovSolid = paintSolidGradientBg;
+    const ovOpacity = paintOpacityProduct;
+    const ovParent = paintParentOf;
+    const ovStyle = paintStyleOf;
+    // GHOST-OVERLAP-01: effective background sirf ancestor
+    // chain nahi hai -- candidate ke peeche paint hone wala
+    // non-ancestor element (absolute sibling overlay, negative
+    // z-index, pointer-events:none samet) asal background hai.
+    // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+    // 8 text rect): peeche wale painted layer cell-coverage se
+    // composite hote hain (halves/partial samet; partial par
+    // ancestor rang union mein rehta hai isliye readable hissa
+    // bacha rehta hai), paint order elementsFromPoint stack se,
+    // pointer-events:none / viewport-bahar par sibling z-index/
+    // DOM fallback se. Unknown peeche paint (raster/external
+    // image, transform, clip-path, filter) cell mein dikhe toh
+    // null fail-open; order unknown (non-sibling pe-none,
+    // shadow/frame paar) layer ignore = purana fail-open.
+    // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+    // naapa jaata hai -- har text-rect cell mein front
+    // composite alpha lo >= 0.98 ho toh text occluded
+    // (result par occluded flag), partial/semi readable/
+    // unknown-alpha (raster/external) front fail-open keep.
+    const overlapAdjust = function(el, anc) {
+      try {
+        if (!el || el.nodeType !== 1) return anc;
+        const doc = el.ownerDocument;
+        if (!doc) return anc;
+        const view = doc.defaultView || window;
+        const er = el.getBoundingClientRect();
+        if (!(er.width > 0) || !(er.height > 0)) return anc;
+        let targets = [];
+        let targetsTruncated = false;
+        try {
+          const range = doc.createRange();
+          range.selectNodeContents(el);
+          const rects = range.getClientRects();
+          for (let i = 0; i < rects.length && targets.length < 8; i++) {
+            const r = rects[i];
+            if (r.width > 0 && r.height > 0) targets.push(r);
+          }
+        if (rects.length > 8) targetsTruncated = true;
+        } catch (_) {}
+        if (!targets.length) targets = [er];
+        const root = el.getRootNode ? el.getRootNode() : doc;
+        const cache = paintEffectiveBg.__ovCache || (paintEffectiveBg.__ovCache = new WeakMap());
+        let list = cache.get(root);
+        if (list === undefined) {
+          list = null;
+          const all = root.querySelectorAll ?
+            root.querySelectorAll('*') : [];
+          if (all.length <= 6000) {
+            list = [];
+            for (let i = 0; i < all.length; i++) {
+              const o = all[i];
+              try {
+                const r = o.getBoundingClientRect();
+                if (!(r.width > 0) || !(r.height > 0)) continue;
+                const cs = ovStyle(o);
+                if (!cs || cs.display === 'none' ||
+                    cs.visibility === 'hidden' ||
+                    cs.visibility === 'collapse') continue;
+                const hasImg = cs.backgroundImage &&
+                  cs.backgroundImage !== 'none';
+                const bgc = ovParse(cs.backgroundColor);
+                if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                let unknown = false;
+                if (cs.transform && cs.transform !== 'none') {
+                  unknown = true;
+                }
+                if (cs.clipPath && cs.clipPath !== 'none') {
+                  unknown = true;
+                }
+                const filt = String(cs.filter || 'none')
+                  .trim().toLowerCase();
+                if (filt && filt !== 'none' &&
+                    filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                  unknown = true;
+                }
+                let radius = 0;
+                const rads = [cs.borderTopLeftRadius,
+                  cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                  cs.borderBottomLeftRadius];
+                for (let k = 0; k < 4; k++) {
+                  const v = parseFloat(rads[k]);
+                  if (isFinite(v) && v > radius) radius = v;
+                }
+                list.push({ o: o, r: r, cs: cs,
+                  unknown: unknown, radius: radius });
+              } catch (_) {}
+            }
+          }
+          cache.set(root, list);
+        }
+        if (!list || list.length > 2000) return anc;
+        const ancSet = new Set();
+        let p = ovParent(el);
+        for (let d = 0; d < 64 && p; d++) {
+          ancSet.add(p);
+          p = ovParent(p);
+        }
+        const layerOf = function(en) {
+          if (en.unknown) return null;
+          let c = null;
+          try {
+            c = ovParse(en.cs.backgroundColor);
+            if (en.cs.backgroundImage &&
+                en.cs.backgroundImage !== 'none') {
+              const g = ovSolid(en.cs, en.o);
+              if (g === null) return null;
+              if (g) c = g;
+            }
+          } catch (_) { return null; }
+          if (!c) return null;
+          const prod = ovOpacity(en.o, en.cs);
+          if (!(prod > 0)) return false;
+          if (prod >= 1) return c;
+          const out = [c[0], c[1], c[2], c[3] * prod];
+          if (c.lo) {
+            out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+            out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+          }
+          return out;
+        };
+        const layerKey = function(cs) {
+          const zn = (!cs || cs.zIndex === 'auto' ||
+            cs.zIndex === undefined || cs.zIndex === null) ?
+            null : parseInt(cs.zIndex, 10);
+          const pos = cs ? cs.position : 'static';
+          if (pos !== 'static' && zn !== null && isFinite(zn) &&
+              zn < 0) return [-1, zn];
+          if (pos === 'static') return [0, 0];
+          if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+          return [1, 0];
+        };
+        const elKey = layerKey(ovStyle(el));
+        const stackIdx = function(t) {
+          const cx = (t.left + t.right) / 2;
+          const cy = (t.top + t.bottom) / 2;
+          if (!(cx >= 0 && cy >= 0 &&
+              cx <= (view.innerWidth || 0) &&
+              cy <= (view.innerHeight || 0))) return null;
+          try {
+            return (root.elementsFromPoint ? root : doc)
+              .elementsFromPoint(cx, cy);
+          } catch (_) { return null; }
+        };
+        const orderOf = function(en, stack) {
+          if (stack) {
+            let ei = -1;
+            let oi = -1;
+            for (let i = 0; i < stack.length; i++) {
+              if (oi < 0 && stack[i] === en.o) oi = i;
+              if (ei < 0 && (stack[i] === el ||
+                  (el.contains && el.contains(stack[i])))) ei = i;
+            }
+            if (ei >= 0 && oi >= 0) {
+              return oi > ei ? 'behind' : 'front';
+            }
+          }
+          if (!en.o.parentNode ||
+              en.o.parentNode !== el.parentNode) return 'unknown';
+          const ok = layerKey(en.cs);
+          if (ok[0] !== elKey[0]) {
+            return ok[0] < elKey[0] ? 'behind' : 'front';
+          }
+          if (ok[0] === 0) return 'behind';
+          if (ok[1] !== elKey[1]) {
+            return ok[1] < elKey[1] ? 'behind' : 'front';
+          }
+          return (en.o.compareDocumentPosition(el) & 4) ?
+            'behind' : 'front';
+        };
+        let union = null;
+        let anyBehind = false;
+        let occludedAll = !targetsTruncated;
+        let behindUnknown = false;
+        const unionInto = function(c) {
+          const lo = c.lo || c;
+          const hi = c.hi || c;
+          if (!union) {
+            union = [c[0], c[1], c[2], c[3]];
+            union.lo = [lo[0], lo[1], lo[2], lo[3]];
+            union.hi = [hi[0], hi[1], hi[2], hi[3]];
+            return;
+          }
+          for (let ch = 0; ch < 4; ch++) {
+            if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+            if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+            union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+          }
+        };
+        for (let ti = 0; ti < targets.length; ti++) {
+          const t = targets[ti];
+          const stack = stackIdx(t);
+          const layers = [];
+          const frontLayers = [];
+          for (let i = 0; i < list.length; i++) {
+            const en = list[i];
+            if (en.o === el || ancSet.has(en.o)) continue;
+            if (el.contains && el.contains(en.o)) continue;
+            const rr = {
+              left: en.r.left + en.radius,
+              right: en.r.right - en.radius,
+              top: en.r.top + en.radius,
+              bottom: en.r.bottom - en.radius
+            };
+            if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+            if (rr.right <= t.left || rr.left >= t.right ||
+                rr.bottom <= t.top || rr.top >= t.bottom) continue;
+            const ord = orderOf(en, stack);
+            if (ord !== 'behind' && ord !== 'front') continue;
+            const c = layerOf(en);
+            if (c === false) continue;
+            if (ord === 'front' && c === null) continue;
+            let si = -1;
+            if (stack) {
+              for (let s = 0; s < stack.length; s++) {
+                if (stack[s] === en.o) { si = s; break; }
+              }
+            }
+            if (ord === 'front') {
+              frontLayers.push({ en: en, rr: rr, c: c, si: si });
+            } else {
+              layers.push({ en: en, rr: rr, c: c, si: si });
+            }
+            if (layers.length + frontLayers.length > 16) return anc;
+          }
+          if (!layers.length && !frontLayers.length) {
+            occludedAll = false;
+            if (anc) unionInto(anc);
+            continue;
+          }
+          if (layers.length) anyBehind = true;
+          layers.sort(function(a, b) {
+            if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+            const ka = layerKey(a.en.cs);
+            const kb = layerKey(b.en.cs);
+            if (ka[0] !== kb[0]) return kb[0] - ka[0];
+            if (ka[1] !== kb[1]) return kb[1] - ka[1];
+            return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+              1 : -1;
+          });
+          const xs = [t.left, t.right];
+          const ys = [t.top, t.bottom];
+          const allLayers = layers.concat(frontLayers);
+          for (let i = 0; i < allLayers.length; i++) {
+            const rr = allLayers[i].rr;
+            xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+            xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+            ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+          }
+          const uniq = function(a) {
+            a.sort(function(x, y) { return x - y; });
+            return a.filter(function(v, i) {
+              return i === 0 || v - a[i - 1] > 0.01;
+            });
+          };
+          const ux = uniq(xs);
+          const uy = uniq(ys);
+          if (ux.length > 18 || uy.length > 18) return anc;
+          for (let xi = 0; xi + 1 < ux.length; xi++) {
+            for (let yi = 0; yi + 1 < uy.length; yi++) {
+              const cx = (ux[xi] + ux[xi + 1]) / 2;
+              const cy = (uy[yi] + uy[yi + 1]) / 2;
+              let acc = anc;
+              for (let i = layers.length - 1; i >= 0; i--) {
+                const rr = layers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const c = layers[i].c;
+                if (c === null) {
+                  acc = null;
+                } else if (!acc) {
+                  if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                } else {
+                  acc = over(c, acc);
+                }
+              }
+              if (!acc) behindUnknown = true;
+              else unionInto(acc);
+              let remain = 1;
+              for (let i = 0; i < frontLayers.length; i++) {
+                const rr = frontLayers[i].rr;
+                if (cx < rr.left || cx > rr.right ||
+                    cy < rr.top || cy > rr.bottom) continue;
+                const fc = frontLayers[i].c;
+                remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+              }
+              if (1 - remain < 0.98) occludedAll = false;
+            }
+          }
+        }
+        if (occludedAll) {
+          const base = (anyBehind && union) ? union :
+            (anc || [0, 0, 0, 1]);
+          const out = [base[0], base[1], base[2], base[3]];
+          if (base.lo) {
+            out.lo = base.lo.slice();
+            out.hi = base.hi.slice();
+          }
+          out.occluded = true;
+          return out;
+        }
+        if (behindUnknown) return null;
+        return anyBehind ? union : anc;
+      } catch (_) { return anc; }
+    };
+    let node = el;
+    let behind = null;
+    let resolved = false;
+    for (let depth = 0; depth < 64 && node; depth++) {
+      if (paintBgCache.has(node)) {
+        behind = paintBgCache.get(node);
+        resolved = true;
+        break;
+      }
+      chain.push(node);
+      const cs = paintStyleOf(node);
+      if (!cs) {
+        layers.push(null);
+        resolved = true;
+        break;
+      }
+      let c = paintParseColor(cs.backgroundColor);
+      let unknown = false;
+      if (cs.backgroundImage &&
+          cs.backgroundImage !== 'none') {
+        const gradBg = paintSolidGradientBg(cs, node);
+        if (gradBg === null) unknown = true;
+        else if (gradBg) c = gradBg;
+      }
+      if (unknown || !c) {
+        layers.push(null);
+        resolved = true;
+        break;
+      }
+      layers.push(c);
+      if ((c.lo ? c.lo[3] : c[3]) >= 1) {
+        resolved = true;
+        break;
+      }
+      node = paintParentOf(node);
+    }
+    if (!resolved) {
+      let scheme = '';
+      try {
+        const view = (el.ownerDocument &&
+          el.ownerDocument.defaultView) || window;
+        scheme = String(view.getComputedStyle(
+          view.document.documentElement).colorScheme || '');
+      } catch (_) {}
+      const darkOnly = scheme.indexOf('dark') !== -1 &&
+        scheme.indexOf('light') === -1;
+      behind = darkOnly ? null : [255, 255, 255, 1];
+    }
+    let acc = behind;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const layer = layers[i];
+      if (!layer) {
+
+        acc = null;
+
+      } else if ((layer.lo ? layer.lo[3] : layer[3]) >= 1) {
+
+        acc = layer;
+
+      } else if ((layer.hi ? layer.hi[3] : layer[3]) > 0) {
+
+        acc = acc ? over(layer, acc) : null;
+
+      }
+      paintBgCache.set(chain[i], acc);
+    }
+        if (skipOverlap) return acc;
+        const cs0 = paintStyleOf(el);
+        if (!cs0) return acc;
+        let own = paintParseColor(cs0.backgroundColor);
+        if (cs0.backgroundImage &&
+            cs0.backgroundImage !== 'none') {
+          const g = paintSolidGradientBg(cs0, el);
+          if (g === null) return acc;
+          if (g) own = g;
+        }
+        if (!own) return acc;
+        const parent = paintParentOf(el);
+        if (!parent) return acc;
+        const anc = paintEffectiveBg(parent, true);
+        const adj = overlapAdjust(el, anc);
+        if (adj && adj.occluded) return adj;
+        if (!acc) return acc;
+        if ((own.lo ? own.lo[3] : own[3]) >= 1) return acc;
+        if (!anc) return acc;
+        if (adj === anc) return acc;
+        if (!adj) return null;
+        if ((own.hi ? own.hi[3] : own[3]) === 0) return adj;
+        return over(own, adj);
+  };
+  const paintTextHidden = function(el, csOpt) {
+    try {
+      if (!el || el.nodeType !== 1) return false;
+      const hit = paintCache.get(el);
+      if (hit !== undefined) return hit;
+      const cs = csOpt || paintStyleOf(el);
+      let verdict = false;
+      const occBg = cs ? paintEffectiveBg(el) : null;
+      if (occBg && occBg.occluded) verdict = true;
+      else if (cs) {
+        const clipText = String(cs.webkitBackgroundClip ||
+          cs.backgroundClip || '').toLowerCase() === 'text';
+        const clipGrad = (clipText && cs.backgroundImage &&
+            cs.backgroundImage !== 'none') ?
+          paintSolidGradientBg(cs, el) : false;
+        let clipGhost = false;
+        if (clipGrad && (clipGrad.hi ? clipGrad.hi[3] : clipGrad[3]) > 0) {
+          const clipParent = paintParentOf(el);
+          const behind = clipParent ?
+            paintEffectiveBg(clipParent) : null;
+          const clipScaled = [clipGrad[0], clipGrad[1],
+            clipGrad[2], clipGrad[3] * paintOpacityProduct(el)];
+          if (clipGrad.lo) {
+            const cp = paintOpacityProduct(el);
+            clipScaled.lo = [clipGrad.lo[0], clipGrad.lo[1],
+              clipGrad.lo[2], clipGrad.lo[3] * cp];
+            clipScaled.hi = [clipGrad.hi[0], clipGrad.hi[1],
+              clipGrad.hi[2], clipGrad.hi[3] * cp];
+          }
+          clipGhost = !!(behind &&
+            paintGhostColor(clipScaled, behind));
+        }
+        if (!(clipText && cs.backgroundImage &&
+            cs.backgroundImage !== 'none') || clipGhost) {
+          const fill = paintParseColor(
+            cs.webkitTextFillColor || cs.color);
+          if (fill) {
+            const prod = paintOpacityProduct(el);
+            const scaled = [fill[0], fill[1], fill[2],
+              fill[3] * prod];
+            if (scaled[3] === 0) verdict = true;
+            else {
+              const bg = occBg;
+              if (bg && paintGhostColor(scaled, bg)) verdict = true;
+            }
+            if (verdict) {
+              const bg = occBg;
+              if (cs.textShadow && cs.textShadow !== 'none') {
+                const sm = String(cs.textShadow)
+                  .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+                const shc = sm ? paintParseColor(sm[0]) : null;
+                if (shc ? (shc[3] * prod > 0 &&
+                      (!bg || !paintGhostColor(
+                        [shc[0], shc[1], shc[2], shc[3] * prod],
+                        bg))) :
+                    (!bg || !paintGhostColor([0, 0, 0, prod], bg) ||
+                      !paintGhostColor([255, 255, 255, prod], bg))) {
+                  verdict = false;
+                }
+              }
+              if (verdict &&
+                  parseFloat(cs.webkitTextStrokeWidth) > 0) {
+                const stc = paintParseColor(cs.webkitTextStrokeColor);
+                if (stc && stc[3] * prod > 0 &&
+                    (!bg || !paintGhostColor(
+                      [stc[0], stc[1], stc[2], stc[3] * prod], bg))) {
+                  verdict = false;
+                }
+              }
+            }
+          }
+        }
+      }
+      paintCache.set(el, verdict);
+      return verdict;
+    } catch (_) { return false; }
+  };
+  // PAINT-TEXT-01 indent: bada negative text-indent text ko
+  // box/clip/document se bahar bhejta hai. Text node ke Range
+  // rects asal paint jagah hain: koi rect clip ke andar ho
+  // (dusri line, chhota indent) toh text bacha rahega.
+  const indentTextHidden = function(textNode) {
+    try {
+      const el = textNode && textNode.parentElement;
+      if (!el || !String(textNode.nodeValue || '').trim()) return false;
+      const view = (el.ownerDocument &&
+        el.ownerDocument.defaultView) || window;
+      const cs = paintStyleOf(el);
+      if (!cs) return false;
+      const indent = parseFloat(cs.textIndent);
+      if (!isFinite(indent) || indent >= 0) return false;
+      const doc = el.ownerDocument;
+      const de = doc && doc.documentElement;
+      const sx = view.scrollX || 0;
+      const sy = view.scrollY || 0;
+      const docW = Math.max((de && de.scrollWidth) || 0,
+        view.innerWidth || 0);
+      const docH = Math.max((de && de.scrollHeight) || 0,
+        view.innerHeight || 0);
+      const clip = {
+        left: -sx, top: -sy,
+        right: docW > 0 ? docW - sx : Infinity,
+        bottom: docH > 0 ? docH - sy : Infinity
+      };
+      let node = el;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        const ncs = node === el ? cs : paintStyleOf(node);
+        if (ncs) {
+          const clipX = ncs.overflowX === 'hidden' ||
+            ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+            ncs.overflowX === 'scroll';
+          const clipY = ncs.overflowY === 'hidden' ||
+            ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+            ncs.overflowY === 'scroll';
+          if (clipX || clipY) {
+            const nr = node.getBoundingClientRect();
+            if (clipX) {
+              clip.left = Math.max(clip.left, nr.left);
+              clip.right = Math.min(clip.right, nr.right);
+            }
+            if (clipY) {
+              clip.top = Math.max(clip.top, nr.top);
+              clip.bottom = Math.min(clip.bottom, nr.bottom);
+            }
+          }
+        }
+        node = paintParentOf(node);
+      }
+      const range = doc.createRange();
+      range.selectNode(textNode);
+      const rects = range.getClientRects();
+      let any = false;
+      for (let i = 0; i < rects.length; i++) {
+        const r = rects[i];
+        if (r.width === 0 && r.height === 0) continue;
+        any = true;
+        if (r.right > clip.left && r.left < clip.right &&
+            r.bottom > clip.top && r.top < clip.bottom) return false;
+      }
+      return any;
+    } catch (_) { return false; }
+  };
+  const isSubtreeHidden = function(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (isCarrierTag(node) || isSensitive(node)) return true;
+    const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+    if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return true;
+    // CANARY-MATRIX-01: closed <details> ka sirf <summary> visible
+    // hai; baaki content expand hone tak page par dikhta hi nahi.
+    if (inClosedDetails(node)) return true;
+    const cs = getStyle(node);
+    if (cs && cs.display === 'none') return true;
+    if (node.hasAttribute && node.hasAttribute('hidden') && (!cs || cs.display === 'none')) return true;
+    if (!cs) return false;
+    if (parseFloat(cs.opacity) === 0) return true;
+    // Sirf explicit overflow:hidden -- replaced elements (img) ka
+    // UA default overflow:clip hota hai, broken img width:0 par
+    // alt/structure gayab nahi hona chahiye.
+    const w = parseFloat(cs.width);
+    const h = parseFloat(cs.height);
+    if ((w === 0 && cs.overflowX === 'hidden') ||
+        (h === 0 && cs.overflowY === 'hidden')) return true;
+    let rect = null;
+    try { rect = node.getBoundingClientRect(); } catch (_) { rect = null; }
+    if (rect && clipFullyInset(cs.clipPath, rect)) return true;
+    // GEO-TEXT-01: far-above/far-left document ya scale-ghost
+    // text extract mein nahi aayega; scroll ke baad asal
+    // scrolled-past content document-coord se bacha rahega.
+    if (geoTextHidden(node, rect)) return true;
+    return false;
+  };
+  // Inherited text state: visibility/font-size/color computed style
+  // mein inherit + override dono dikhte hain, isliye descendant
+  // override (font-size:14px, color:black, visibility:visible)
+  // phir se visible hai.
+  const getTextState = function(node, inherited) {
+    if (!node || node.nodeType !== 1) return inherited;
+    const cs = getStyle(node);
+    if (!cs) return inherited;
+    return {
+      vis: cs.visibility === 'hidden' || cs.visibility === 'collapse',
+      font0: parseFloat(cs.fontSize) === 0,
+      color0: paintTextHidden(node, cs),
+      paint: paintTextHidden(node, cs)
+    };
+  };
+  const textHidden = function(state) {
+    return Boolean(state && (state.vis || state.font0 ||
+      state.color0 || state.paint));
+  };
+  const MAX_SHADOW_DEPTH = 8;
+  const MAX_SHADOW_NODES = 50000;
   const hasOpenShadowRoot = function(root) {
     if (!root || root.nodeType !== 1) return false;
     if (root.shadowRoot) return true;
@@ -1214,12 +13403,14 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
         break;
       }
     }
-    if (hiddenSubtree) return { hiddenSubtree: true, visHidden: true };
-    let visHidden = false;
-    for (let i = chain.length - 1; i >= 0; i--) {
-      visHidden = getVisHidden(chain[i], visHidden);
+    if (hiddenSubtree) {
+      return { hiddenSubtree: true, textState: { vis: true, font0: false, color0: false } };
     }
-    return { hiddenSubtree: false, visHidden: visHidden };
+    let textState = { vis: false, font0: false, color0: false };
+    for (let i = chain.length - 1; i >= 0; i--) {
+      textState = getTextState(chain[i], textState);
+    }
+    return { hiddenSubtree: false, textState: textState };
   };
   const BLOCK_TAGS = {
     address: 1, article: 1, aside: 1, blockquote: 1, dd: 1, div: 1, dl: 1,
@@ -1228,7 +13419,7 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
     li: 1, main: 1, nav: 1, ol: 1, p: 1, pre: 1, section: 1, table: 1,
     tbody: 1, tfoot: 1, thead: 1, tr: 1, ul: 1
   };
-  const readVisibleText = function(root, initialVisHidden, useShadow) {
+  const readVisibleText = function(root, initialState, useShadow) {
     let out = '';
     let hasStructure = false;
     let visited = 0;
@@ -1241,7 +13432,7 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
         out += sep;
       }
     };
-    const renderTable = function(tableEl, visHidden) {
+    const renderTable = function(tableEl, tableState) {
       hasStructure = true;
       const trs = tableEl.querySelectorAll('tr');
       let rowCount = 0;
@@ -1249,14 +13440,14 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
         const tr = trs[i];
         if (tr.closest && tr.closest('table') !== tableEl) continue;
         let skip = false;
-        let trVis = visHidden;
+        let trState = tableState;
         const path = [];
         for (let cur = tr; cur && cur !== tableEl; cur = useShadow ? composedParent(cur) : cur.parentElement) {
           path.push(cur);
           if (isSubtreeHidden(cur)) { skip = true; break; }
         }
         if (skip) continue;
-        for (let p = path.length - 1; p >= 0; p--) trVis = getVisHidden(path[p], trVis);
+        for (let p = path.length - 1; p >= 0; p--) trState = getTextState(path[p], trState);
         const cells = [];
         const children = tr.children || [];
         for (let j = 0; j < children.length; j++) {
@@ -1264,11 +13455,11 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
           const ctag = (c.tagName || '').toLowerCase();
           if (ctag !== 'td' && ctag !== 'th') continue;
           if (isSubtreeHidden(c)) continue;
-          const cVis = getVisHidden(c, trVis);
-          const cellRes = readVisibleText(c, cVis, useShadow);
+          const cState = getTextState(c, trState);
+          const cellRes = readVisibleText(c, cState, useShadow);
           if (cellRes.truncated) capHit = true;
           const cellTxt = cellRes.text.replace(/\s+/g, ' ').trim();
-          if (cVis && cellTxt === '') continue;
+          if (textHidden(cState) && cellTxt === '') continue;
           cells.push(cellTxt);
         }
         if (cells.length > 0) {
@@ -1278,22 +13469,23 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
         }
       }
     };
-    const walk = function(node, visHidden, depth) {
+    const walk = function(node, state, depth) {
       if (!node) return;
       if (useShadow && ++visited > MAX_SHADOW_NODES) {
         capHit = true;
         return;
       }
       if (node.nodeType === 3) {
-        if (!visHidden) out += node.nodeValue || '';
+        if (!textHidden(state) && !inClosedDetails(node) &&
+            !indentTextHidden(node)) out += node.nodeValue || '';
         return;
       }
       if (node.nodeType !== 1) return;
       if (node !== root && isSubtreeHidden(node)) return;
-      const nextVis = node === root ? visHidden : getVisHidden(node, visHidden);
+      const nextVis = node === root ? state : getTextState(node, state);
       const t = (node.tagName || '').toLowerCase();
       if (t === 'br') {
-        if (!nextVis) out += '\n';
+        if (!textHidden(nextVis)) out += '\n';
         return;
       }
       if (t === 'table') {
@@ -1334,7 +13526,7 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
       if (isBlock && t === 'li') ensureSep('\n');
       else if (isBlock) ensureSep(' ');
     };
-    walk(root, initialVisHidden, 0);
+    walk(root, initialState, 0);
     return { text: out, hasStructure: hasStructure, truncated: capHit };
   };
   const collectStructured = function(root, cap, useShadow) {
@@ -1356,14 +13548,14 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
       }
       return false;
     };
-    const visWithin = function(node, baseVis) {
+    const stateWithin = function(node, baseState) {
       const path = [];
       for (let cur = node; cur && cur.nodeType === 1; cur = useShadow ? composedParent(cur) : cur.parentElement) {
         path.push(cur);
         if (cur === root) break;
       }
-      let v = baseVis;
-      for (let i = path.length - 1; i >= 0; i--) v = getVisHidden(path[i], v);
+      let v = baseState;
+      for (let i = path.length - 1; i >= 0; i--) v = getTextState(path[i], v);
       return v;
     };
     const rootState = ancestorState(root);
@@ -1424,7 +13616,7 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
           const tr = trs[ri];
           if (tr.closest && tr.closest('table') !== table) continue;
           if (hiddenWithin(tr)) continue;
-          const trVis = visWithin(tr, rootState.visHidden);
+          const trState = stateWithin(tr, rootState.textState);
           const cells = [];
           const cellEls = tr.children || [];
           for (let ci = 0; ci < cellEls.length; ci++) {
@@ -1432,11 +13624,11 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
             const ctag = (c.tagName || '').toLowerCase();
             if (ctag !== 'td' && ctag !== 'th') continue;
             if (isSubtreeHidden(c)) continue;
-            const cVis = getVisHidden(c, trVis);
-            const cellRes = readVisibleText(c, cVis, useShadow);
+            const cState = getTextState(c, trState);
+            const cellRes = readVisibleText(c, cState, useShadow);
             if (cellRes.truncated) truncated = true;
             const txt = cellRes.text.replace(/\s+/g, ' ').trim();
-            if (cVis && txt === '') continue;
+            if (textHidden(cState) && txt === '') continue;
             cells.push(txt);
           }
           if (cells.length > 0 && !pushRow(cells)) {
@@ -1462,11 +13654,11 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
         const item = items[ii];
         if ((item.tagName || '').toLowerCase() !== 'li') continue;
         if (isSubtreeHidden(item)) continue;
-        const itemVis = visWithin(item, rootState.visHidden);
-        const itemRes = readVisibleText(item, itemVis, useShadow);
+        const itemState = stateWithin(item, rootState.textState);
+        const itemRes = readVisibleText(item, itemState, useShadow);
         if (itemRes.truncated) truncated = true;
         const txt = itemRes.text.replace(/\s+/g, ' ').trim();
-        if (itemVis && txt === '') continue;
+        if (textHidden(itemState) && txt === '') continue;
         if (!pushRow([txt])) {
           return { rows: rows, truncated: truncated };
         }
@@ -1498,7 +13690,7 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
     };
   }
   if (mode === 'value' && 'value' in this && typeof this.value === 'string') {
-    if (state.hiddenSubtree || isSubtreeHidden(this) || state.visHidden) {
+    if (state.hiddenSubtree || isSubtreeHidden(this) || textHidden(state.textState)) {
       return { blocked: false, value: '', hasStructure: false };
     }
     return { blocked: false, value: String(this.value), hasStructure: false };
@@ -1507,39 +13699,71 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
     if (state.hiddenSubtree || isSubtreeHidden(this)) {
       return { blocked: false, value: '', hasStructure: false };
     }
-    const stripSel = 'script, style, noscript, template, input[type="hidden" i]';
-    const sensitiveSel = 'input[type="password"], [type="password"], [autocomplete*="one-time-code"], [autocomplete*="current-password"], [autocomplete*="new-password"]';
-    const hasStrip = typeof this.querySelector === 'function' &&
-      Boolean(this.querySelector(stripSel + ', ' + sensitiveSel));
-    let hasComment = false;
-    if (this.ownerDocument) {
-      const walker = this.ownerDocument.createTreeWalker(this, NodeFilter.SHOW_COMMENT);
-      hasComment = Boolean(walker.nextNode());
-    }
-    if (!hasStrip && !hasComment) {
-      return { blocked: false, value: this.innerHTML || '', hasStructure: false };
-    }
+    // CANARY-MATRIX-01: html mode descendant attributes verbatim
+    // deta tha -- a[href]/img[src]/form[action] query token, option
+    // value, title/data-*/on* sab leak. Ab hamesha clone par
+    // original ke saath pair-walk: hidden subtree gayab, attributes
+    // allowlist (structure: id/class/name/type/role/aria-*/alt/
+    // placeholder...), URL attrs ka query+fragment strip aur
+    // non-http(s)/mailto/tel scheme drop, value sirf non-sensitive
+    // input/button par (option value visible nahi hai). Root ke
+    // apne attrs innerHTML mein pehle bhi nahi aate the.
     const clone = this.cloneNode(true);
-    const doomed = clone.querySelectorAll(stripSel);
-    for (let i = 0; i < doomed.length; i++) doomed[i].remove();
-    if (hasComment && clone.ownerDocument) {
-      const walker = clone.ownerDocument.createTreeWalker(clone, NodeFilter.SHOW_COMMENT);
-      const comments = [];
-      let node;
-      while ((node = walker.nextNode())) comments.push(node);
-      for (let i = 0; i < comments.length; i++) comments[i].remove();
-    }
-    const candidates = clone.querySelectorAll('input, textarea, [contenteditable], [autocomplete]');
-    for (let i = 0; i < candidates.length; i++) {
-      const desc = candidates[i];
-      if (isSensitive(desc)) {
-        desc.removeAttribute('value');
-        const dtag = desc.tagName ? desc.tagName.toLowerCase() : '';
-        if (dtag === 'textarea' || desc.isContentEditable) {
-          desc.textContent = '';
+    const sanitizeUrl = function(v) {
+      const str = String(v || '').trim();
+      const scheme = str.match(/^([a-z][a-z0-9+.-]*):/i);
+      if (scheme && ['http', 'https', 'mailto', 'tel']
+          .indexOf(scheme[1].toLowerCase()) === -1) return null;
+      return str.split(/[?#]/)[0];
+    };
+    const KEEP = {
+      id: 1, 'class': 1, name: 1, type: 1, role: 1, 'for': 1, alt: 1,
+      placeholder: 1, checked: 1, selected: 1, disabled: 1,
+      readonly: 1, required: 1, multiple: 1, colspan: 1, rowspan: 1,
+      scope: 1, headers: 1, lang: 1, dir: 1, tabindex: 1,
+      autocomplete: 1, method: 1, enctype: 1, rel: 1, target: 1,
+      width: 1, height: 1, min: 1, max: 1, step: 1, pattern: 1,
+      maxlength: 1, rows: 1, cols: 1, wrap: 1
+    };
+    const URL_ATTRS = { href: 1, src: 1, action: 1, formaction: 1, cite: 1 };
+    const cleanAttrs = function(orig, el) {
+      const t = (orig.tagName || '').toLowerCase();
+      const attrs = Array.from(el.attributes || []);
+      for (let i = 0; i < attrs.length; i++) {
+        const name = attrs[i].name.toLowerCase();
+        if (URL_ATTRS[name]) {
+          const v = sanitizeUrl(attrs[i].value);
+          if (v === null || v === '') el.removeAttribute(attrs[i].name);
+          else el.setAttribute(attrs[i].name, v);
+          continue;
         }
+        if (name === 'value' && (t === 'input' || t === 'button') &&
+            !isSensitive(orig)) continue;
+        if (KEEP[name] || name.indexOf('aria-') === 0) continue;
+        el.removeAttribute(attrs[i].name);
       }
-    }
+    };
+    const cleanKids = function(orig, el, inherited) {
+      const okids = Array.from(orig.childNodes || []);
+      const ckids = Array.from(el.childNodes || []);
+      for (let i = 0; i < okids.length; i++) {
+        const o = okids[i];
+        const c = ckids[i];
+        if (!c) continue;
+        if (o.nodeType === 8) { c.remove(); continue; }
+        if (o.nodeType === 3) {
+          if (textHidden(inherited) || inClosedDetails(o) ||
+              indentTextHidden(o)) c.remove();
+          continue;
+        }
+        if (o.nodeType !== 1) { c.remove(); continue; }
+        if (isSubtreeHidden(o)) { c.remove(); continue; }
+        const next = getTextState(o, inherited);
+        cleanAttrs(o, c);
+        cleanKids(o, c, next);
+      }
+    };
+    cleanKids(this, clone, state.textState);
     return { blocked: false, value: clone.innerHTML || '', hasStructure: false };
   }
   if (state.hiddenSubtree || isSubtreeHidden(this)) {
@@ -1549,7 +13773,7 @@ const JS_EXTRACT_ELEMENT: &str = r#"function(mode, maxRows) {
   const stripSel = 'script, style, noscript, template, input[type="hidden" i]';
   const sensitiveSel = 'input[type="password"], [type="password"], [autocomplete*="one-time-code"], [autocomplete*="current-password"], [autocomplete*="new-password"]';
   const useShadow = hasOpenShadowRoot(this);
-  const vis = readVisibleText(this, state.visHidden, useShadow);
+  const vis = readVisibleText(this, state.textState, useShadow);
   if (!useShadow && !vis.hasStructure) {
     const hasStrip = typeof this.querySelector === 'function' &&
       Boolean(this.querySelector(stripSel + ', ' + sensitiveSel + ', [hidden], [aria-hidden="true"]'));
@@ -1584,18 +13808,1582 @@ const JS_ASSERT_SNAPSHOT: &str = r#"function(opts) {
   const visible = style.display !== 'none' && style.visibility !== 'hidden' && (rect.width > 0 || rect.height > 0);
   let text = '';
   if (opts.needsText) {
+    // EXTRACT-SCRIPT-01 / CANARY-MATRIX-01: assert failure actual
+    // text echo karta hai, isliye extract wale hi visible rules --
+    // script/style/noscript/template/hidden-input, display:none,
+    // visibility:hidden, aria-hidden, opacity:0, far-offscreen,
+    // fully-inset clip-path, zero-size overflow-hidden, closed
+    // <details> non-summary, font-size:0, transparent color.
+    // Original par walk, page mutate nahi hota.
+    const getStyle = function(node) {
+      try {
+        const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+        return view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+      } catch (_) { return null; }
+    };
+    const parentOf = function(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      const pn = node.parentNode;
+      return (pn && pn.host) || null;
+    };
+    const colorAlphaZero = function(color) {
+      if (!color) return false;
+      const str = String(color).trim().toLowerCase();
+      if (str === 'transparent') return true;
+      let m = str.match(/^(?:rgba|hsla)\((.*)\)$/);
+      if (m) {
+        const parts = m[1].split(',');
+        return parts.length === 4 && parseFloat(parts[3]) === 0;
+      }
+      m = str.match(/\/\s*([0-9.]+)%?\s*\)$/);
+      return Boolean(m) && parseFloat(m[1]) === 0;
+    };
+    const clipFullyInset = function(clipPath, r) {
+      if (!clipPath || clipPath === 'none') return false;
+      const str = String(clipPath).trim().toLowerCase();
+      if (/^circle\(\s*0(px|%)?(\s|\)|at)/.test(str)) return true;
+      const m = str.match(/^inset\(([^)]*)\)/);
+      if (!m || !r) return false;
+      const raw = m[1].trim().split(/\s+/).slice(0, 4);
+      if (!raw.length || raw[0] === '') return false;
+      const vals = raw.length === 1 ? [raw[0], raw[0], raw[0], raw[0]]
+        : raw.length === 2 ? [raw[0], raw[1], raw[0], raw[1]]
+        : raw.length === 3 ? [raw[0], raw[1], raw[2], raw[1]] : raw;
+      const dim = [r.height, r.width, r.height, r.width];
+      const px = vals.map(function(v, i) {
+        const n = parseFloat(v);
+        if (!isFinite(n)) return 0;
+        return v.indexOf('%') !== -1 ? (n / 100) * dim[i] : n;
+      });
+      return px[0] + px[2] >= r.height - 0.5 || px[1] + px[3] >= r.width - 0.5;
+    };
+    // GEO-TEXT-01: geometry-ghost text -- far-above/far-left
+    // document (top:-10000, translateY(-10000), fixed wahi)
+    // ya transform scale se rect dim <1px jabki layout size
+    // >=1px (scaleX(0)/scaleY(0)/scale(tiny), ancestor par
+    // bhi; child rect wahi dikhata hai). Document coord =
+    // rect + scroll, scroll ke baad asal text bacha rahe;
+    // self/ancestor fixed ho toh viewport rect hi hisaab.
+    // width:0/height:0 overflow-visible paint (layout 0)
+    // ghost nahi. Must stay identical across discover /
+    // meta / revalidate / browse / extract / assert / JS.
+    const geoTextHidden = function(el, rect) {
+      try {
+        if (!rect) return false;
+        if ((rect.width < 1 && (el.offsetWidth || 0) >= 1) ||
+            (rect.height < 1 && (el.offsetHeight || 0) >= 1)) {
+          let scaled = false;
+          let sn = el;
+          for (let d = 0; sn && d < 64; d++) {
+            const sv = (sn.ownerDocument && sn.ownerDocument.defaultView) || window;
+            const scs = sv && sv.getComputedStyle ? sv.getComputedStyle(sn) : null;
+            if (scs && ((scs.transform && scs.transform !== 'none') ||
+                (scs.scale && scs.scale !== 'none') ||
+                (scs.zoom && parseFloat(scs.zoom) < 0.05))) { scaled = true; break; }
+            if (sn.parentElement) { sn = sn.parentElement; continue; }
+            const srn = sn.getRootNode ? sn.getRootNode() : null;
+            if (srn && srn.host) { sn = srn.host; continue; }
+            const sv2 = sn.ownerDocument && sn.ownerDocument.defaultView;
+            sn = sv2 ? sv2.frameElement : null;
+          }
+          if (scaled) return true;
+        }
+        if (rect.right >= -100 && rect.bottom >= -100) return false;
+        let node = el;
+        for (let depth = 0; node && depth < 64; depth++) {
+          const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+          const cs = view && view.getComputedStyle ? view.getComputedStyle(node) : null;
+          if (cs && cs.position === 'fixed') {
+            return rect.right < -100 || rect.bottom < -100;
+          }
+          if (node.parentElement) { node = node.parentElement; continue; }
+          const rootNode = node.getRootNode ? node.getRootNode() : null;
+          if (rootNode && rootNode.host) { node = rootNode.host; continue; }
+          const v2 = node.ownerDocument && node.ownerDocument.defaultView;
+          node = v2 ? v2.frameElement : null;
+        }
+        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+        return rect.right + (view ? (view.scrollX || 0) : 0) < -100 ||
+          rect.bottom + (view ? (view.scrollY || 0) : 0) < -100;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01: text-paint ghost -- same/near-colour camouflage,
+    // semi-transparent fill, partial opacity (self/ancestor/filter),
+    // -webkit-text-fill-color transparent/camo. Candidate wala hisaab
+    // (TEXT-HIDDEN-01..04): alpha-blended fill (opacity product samet)
+    // ka WCAG contrast effective background se < 1.25 aur max channel
+    // delta <= 40 toh text padha hi nahi ja sakta. Unknown background
+    // (gradient/image unknown/dark canvas) fail-open;
+  // semi layer ancestor par composite (SEMI-GRADIENT-01).
+    // background-clip:text, visible text-shadow/text-stroke rescue.
+    // Descendant colour override apne computed style mein dikhta hai;
+    // ancestor opacity cancel nahi ho sakta. Shape/border rescue yahan
+    // nahi: woh candidate ko dikhata hai, text ko nahi. Must stay
+    // identical across discover / meta / revalidate / browse /
+    // extract / assert / JS.
+    const paintCache = new WeakMap();
+    const paintProdCache = new WeakMap();
+    const paintBgCache = new WeakMap();
+    const paintParentOf = function(node) {
+      if (!node) return null;
+      if (node.parentElement) return node.parentElement;
+      try {
+        const rn = node.getRootNode ? node.getRootNode() : null;
+        if (rn && rn.host) return rn.host;
+      } catch (_) {}
+      try {
+        const v = node.ownerDocument && node.ownerDocument.defaultView;
+        return v ? v.frameElement : null;
+      } catch (_) { return null; }
+    };
+    const paintStyleOf = function(node) {
+      try {
+        const view = (node.ownerDocument &&
+          node.ownerDocument.defaultView) || window;
+        return view && view.getComputedStyle ?
+          view.getComputedStyle(node) : null;
+      } catch (_) { return null; }
+    };
+    // COLORSPACE-01: modern colour functions (oklch/oklab/lab/lch/
+    // color(display-p3|srgb|srgb-linear|rec2020)/hsl/hwb) ko sRGB
+    // [r,g,b,a] mein badlo -- warna parse null hota tha aur camo
+    // ghost fail-open leak hota tha (candidate + extract/label/
+    // assert sab). Conversion CSS Color 4 matrices se, gamut ke
+    // bahar clamp. Must stay identical across all copies.
+    const paintParseColor = function(s) {
+      if (!s) return null;
+      const v = String(s).trim().toLowerCase();
+      if (v === 'transparent') return [0, 0, 0, 0];
+      const clamp255 = function(x) {
+        return Math.round(Math.min(255, Math.max(0, x)));
+      };
+      const gamma = function(c) {
+        return c <= 0.0031308 ? 12.92 * c :
+          1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+      };
+      const fromLinear = function(r, g, b, a) {
+        return [clamp255(gamma(r) * 255), clamp255(gamma(g) * 255),
+          clamp255(gamma(b) * 255), a];
+      };
+      const xyzToSrgb = function(x, y, z, a) {
+        return fromLinear(
+          3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+          -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+          0.0556434 * x - 0.2040259 * y + 1.0572252 * z, a);
+      };
+      const num = function(tok, pctScale) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('%') !== -1) n = n / 100 * pctScale;
+        return n;
+      };
+      const hue = function(tok) {
+        if (tok === 'none') return 0;
+        let n = parseFloat(tok);
+        if (!isFinite(n)) return null;
+        if (tok.indexOf('turn') !== -1) n = n * 360;
+        else if (tok.indexOf('rad') !== -1) n = n * 180 / Math.PI;
+        else if (tok.indexOf('grad') !== -1) n = n * 0.9;
+        return n * Math.PI / 180;
+      };
+      const m = v.match(/^([a-z-]+)\(([^)]*)\)$/);
+      if (!m) return null;
+      const fn = m[1];
+      const slash = m[2].split('/');
+      const parts = slash[0].replace(/,/g, ' ').split(/\s+/)
+        .filter(function(x) { return x.length > 0; });
+      let alpha = 1;
+      const alphaTok = slash.length > 1 ? slash[1].trim() :
+        (parts.length > 3 && (fn === 'rgba' || fn === 'hsla') ?
+          parts[3] : null);
+      if (alphaTok !== null && alphaTok !== '') {
+        alpha = num(alphaTok, 1);
+        if (alpha === null) return null;
+      }
+      if (fn === 'rgb' || fn === 'rgba') {
+        if (parts.length < 3) return null;
+        const out = [];
+        for (let i = 0; i < 3; i++) {
+          const n = num(parts[i], 255);
+          if (n === null) return null;
+          out.push(clamp255(n));
+        }
+        out.push(alpha);
+        return out;
+      }
+      if (fn === 'hsl' || fn === 'hsla' || fn === 'hwb') {
+        if (parts.length < 3) return null;
+        const h = hue(parts[0]);
+        const s1 = num(parts[1], 1);
+        const s2 = num(parts[2], 1);
+        if (h === null || s1 === null || s2 === null) return null;
+        let r, g, b;
+        if (fn === 'hwb') {
+          const pure = [0, 1, 2].map(function(i) {
+            const k = (i * 4 + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return 0.5 - 0.5 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          });
+          const w = Math.min(1, Math.max(0, s1));
+          const bl = Math.min(1, Math.max(0, s2));
+          if (w + bl >= 1) {
+            const grey = w / (w + bl);
+            r = g = b = grey;
+          } else {
+            r = pure[0] * (1 - w - bl) + w;
+            g = pure[1] * (1 - w - bl) + w;
+            b = pure[2] * (1 - w - bl) + w;
+          }
+        } else {
+          const sat = Math.min(1, Math.max(0, s1));
+          const li = Math.min(1, Math.max(0, s2));
+          const a2 = sat * Math.min(li, 1 - li);
+          const f = function(n) {
+            const k = (n + ((h * 180 / Math.PI) % 360 + 360) % 360 / 30) % 12;
+            return li - a2 * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+          };
+          r = f(0); g = f(8); b = f(4);
+        }
+        return [clamp255(r * 255), clamp255(g * 255),
+          clamp255(b * 255), alpha];
+      }
+      if (fn === 'oklch' || fn === 'oklab') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 1);
+        let oa, ob;
+        if (fn === 'oklch') {
+          const C = num(parts[1], 0.4);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          oa = C * Math.cos(H); ob = C * Math.sin(H);
+        } else {
+          oa = num(parts[1], 0.4); ob = num(parts[2], 0.4);
+        }
+        if (L === null || oa === null || ob === null) return null;
+        const l = Math.pow(L + 0.3963377774 * oa + 0.2158037573 * ob, 3);
+        const mm = Math.pow(L - 0.1055613458 * oa - 0.0638541728 * ob, 3);
+        const ss = Math.pow(L - 0.0894841775 * oa - 1.2914855480 * ob, 3);
+        return fromLinear(
+          4.0767416621 * l - 3.3077115913 * mm + 0.2309699292 * ss,
+          -1.2684380046 * l + 2.6097574011 * mm - 0.3413193965 * ss,
+          -0.0041960863 * l - 0.7034186147 * mm + 1.7076147010 * ss,
+          alpha);
+      }
+      if (fn === 'lab' || fn === 'lch') {
+        if (parts.length < 3) return null;
+        const L = num(parts[0], 100);
+        let la, lb;
+        if (fn === 'lch') {
+          const C = num(parts[1], 150);
+          const H = hue(parts[2]);
+          if (C === null || H === null) return null;
+          la = C * Math.cos(H); lb = C * Math.sin(H);
+        } else {
+          la = num(parts[1], 125); lb = num(parts[2], 125);
+        }
+        if (L === null || la === null || lb === null) return null;
+        const fy = (L + 16) / 116;
+        const fx = fy + la / 500;
+        const fz = fy - lb / 200;
+        const finv = function(t) {
+          return t > 6 / 29 ? t * t * t :
+            3 * (6 / 29) * (6 / 29) * (t - 16 / 116);
+        };
+        const x50 = 0.96422 * finv(fx);
+        const y50 = finv(fy);
+        const z50 = 0.82521 * finv(fz);
+        return xyzToSrgb(
+          0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+          -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+          0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+          alpha);
+      }
+      if (fn === 'color') {
+        if (parts.length < 4) return null;
+        const space = parts[0];
+        const c = [num(parts[1], 1), num(parts[2], 1), num(parts[3], 1)];
+        if (c[0] === null || c[1] === null || c[2] === null) return null;
+        if (space === 'srgb') {
+          return [clamp255(c[0] * 255), clamp255(c[1] * 255),
+            clamp255(c[2] * 255), alpha];
+        }
+        if (space === 'srgb-linear') {
+          return fromLinear(c[0], c[1], c[2], alpha);
+        }
+        const degamma = function(x) {
+          return x <= 0.04045 ? x / 12.92 :
+            Math.pow((x + 0.055) / 1.055, 2.4);
+        };
+        if (space === 'display-p3') {
+          const r = degamma(c[0]), g = degamma(c[1]), b = degamma(c[2]);
+          return xyzToSrgb(
+            0.4865709486 * r + 0.2656676932 * g + 0.1982172852 * b,
+            0.2289745641 * r + 0.6917385218 * g + 0.0792869141 * b,
+            0.0451133819 * g + 1.0439443689 * b, alpha);
+        }
+        if (space === 'rec2020') {
+          const dg = function(x) {
+            const ax = Math.abs(x);
+            const lin = ax < 0.081 ? ax / 4.5 :
+              Math.pow((ax + 0.099) / 1.099, 1 / 0.45);
+            return x < 0 ? -lin : lin;
+          };
+          const r = dg(c[0]), g = dg(c[1]), b = dg(c[2]);
+          return xyzToSrgb(
+            0.6369580483 * r + 0.1446169036 * g + 0.1688809752 * b,
+            0.2627002120 * r + 0.6779980715 * g + 0.0593017165 * b,
+            0.0280726930 * g + 1.0609850577 * b, alpha);
+        }
+        // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+        // xyz-d65) bhi CSS Color 4 se -- Chrome computed style
+        // mein inhe waisa hi rakhta hai (xyz -> xyz-d65), parse
+        // null par camo ghost fail-open leak hota tha.
+        if (space === 'xyz' || space === 'xyz-d65') {
+          return xyzToSrgb(c[0], c[1], c[2], alpha);
+        }
+        if (space === 'xyz-d50') {
+          return xyzToSrgb(
+            0.9555766 * c[0] - 0.0230393 * c[1] + 0.0631636 * c[2],
+            -0.0282895 * c[0] + 1.0099416 * c[1] + 0.0210077 * c[2],
+            0.0122982 * c[0] - 0.0204830 * c[1] + 1.3299098 * c[2],
+            alpha);
+        }
+        if (space === 'a98-rgb') {
+          const dg98 = function(x) {
+            return (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 563 / 256);
+          };
+          const r = dg98(c[0]), g = dg98(c[1]), b = dg98(c[2]);
+          return xyzToSrgb(
+            0.5766690429 * r + 0.1855582379 * g + 0.1882286462 * b,
+            0.2973449753 * r + 0.6273635663 * g + 0.0752914585 * b,
+            0.0270313614 * r + 0.0706888525 * g + 0.9913375368 * b,
+            alpha);
+        }
+        if (space === 'prophoto-rgb') {
+          const dgpp = function(x) {
+            return Math.abs(x) <= 0.03125 ? x / 16 :
+              (x < 0 ? -1 : 1) * Math.pow(Math.abs(x), 1.8);
+          };
+          const r = dgpp(c[0]), g = dgpp(c[1]), b = dgpp(c[2]);
+          const x50 = 0.7977667167 * r + 0.1351816932 * g +
+            0.0313473496 * b;
+          const y50 = 0.2880748285 * r + 0.7118352343 * g +
+            0.0000856539 * b;
+          const z50 = 0.8251651007 * b;
+          return xyzToSrgb(
+            0.9555766 * x50 - 0.0230393 * y50 + 0.0631636 * z50,
+            -0.0282895 * x50 + 1.0099416 * y50 + 0.0210077 * z50,
+            0.0122982 * x50 - 0.0204830 * y50 + 1.3299098 * z50,
+            alpha);
+        }
+        return null;
+      }
+      return null;
+    };
+    const paintGhostColor = function(fg, bg) {
+      if (!fg || !bg) return false;
+      if (fg.lo || bg.lo) {
+        const corners = function(c, alpha) {
+          if (!c.lo) return [c];
+          const out = [];
+          for (let i = 0; i < 8; i++) out.push([
+            (i & 1) ? c.hi[0] : c.lo[0],
+            (i & 2) ? c.hi[1] : c.lo[1],
+            (i & 4) ? c.hi[2] : c.lo[2], alpha]);
+          return out;
+        };
+        const fgs = corners(fg, fg.lo ? fg.hi[3] : fg[3]);
+        const bgs = corners(bg, bg[3]);
+        for (let i = 0; i < fgs.length; i++) {
+          for (let j = 0; j < bgs.length; j++) {
+            if (!paintGhostColor(fgs[i], bgs[j])) return false;
+          }
+        }
+        return true;
+      }
+      const a = Math.min(1, Math.max(0, fg[3]));
+      const eff = [0, 1, 2].map(function(i) {
+        return fg[i] * a + bg[i] * (1 - a);
+      });
+      for (let i = 0; i < 3; i++) {
+        if (Math.abs(eff[i] - bg[i]) > 40) return false;
+      }
+      const lum = function(c) {
+        const f = function(v) {
+          v = v / 255;
+          return v <= 0.03928 ? v / 12.92 :
+            Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) +
+          0.0722 * f(c[2]);
+      };
+      const le = lum(eff);
+      const lb = lum(bg);
+      const hi = Math.max(le, lb);
+      const lo = Math.min(le, lb);
+      return (hi + 0.05) / (lo + 0.05) < 1.25;
+    };
+    const paintOpacityProduct = function(el) {
+      const chain = [];
+      let node = el;
+      let prod = 1;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        const hit = paintProdCache.get(node);
+        if (hit !== undefined) { prod = hit; break; }
+        chain.push(node);
+        node = paintParentOf(node);
+        if (!node) prod = 1;
+      }
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const cs = paintStyleOf(chain[i]);
+        let own = 1;
+        if (cs) {
+          const o = parseFloat(cs.opacity);
+          if (isFinite(o)) own *= Math.min(1, Math.max(0, o));
+          const f = String(cs.filter || 'none').trim().toLowerCase();
+          if (f && f !== 'none' && f.indexOf('url(') === -1) {
+            const re = /opacity\(\s*([0-9]*\.?[0-9]+)(%?)\s*\)/g;
+            let m;
+            while ((m = re.exec(f)) !== null) {
+              let v = parseFloat(m[1]);
+              if (isFinite(v)) {
+                if (m[2] === '%') v = v / 100;
+                own *= Math.min(1, Math.max(0, v));
+              }
+            }
+          }
+        }
+        prod = own * prod;
+        paintProdCache.set(chain[i], prod);
+      }
+      return paintProdCache.get(el);
+    };
+    // GRADIENT-BG-01: solid/near-solid gradient asal mein ek hi
+    // rang hai -- har layer gradient ho aur saare stops ek dusre
+    // se <=8 channel / <=0.02 alpha ke andar hon toh effective
+    // background wahi rang hai (backgroundColor par composite
+    // samet, upar wali opaque layer neeche wali ko dhak deti
+    // hai). Transparent gradient ignore (false); asal multi-
+    // colour gradient, url()/image-set, chhota background-size
+    // ya unparseable stop unknown (null) -- fail-open.
+    const paintSolidGradientBg = function(cs, el) {
+        // GHOST-GRADIENT-IMAGE-01: background ek rang nahi, rang-
+        // range hai. Multi-colour gradient / solid data-SVG /
+        // image-set / cross-fade ke saare sambhav rang lo/hi mein;
+        // ghost tabhi jab text range ke har kone par camo ho
+        // (ghostColor range-aware hai). Partial patch (chhota
+        // no-repeat size) alpha-lo 0 ke saath aata hai, taaki
+        // patch ke bahar wala ancestor rang bhi range mein rahe --
+        // readable surround par text bacha rahega. Unknown image/
+        // unparseable stop ab bhi null fail-open.
+        try {
+          const img = String((cs && cs.backgroundImage) || 'none').trim();
+          if (!img || img === 'none') return false;
+          const splitTop = function(s) {
+            const out = [];
+            let depth = 0, start = 0, quote = '';
+            for (let p = 0; p < s.length; p++) {
+              const ch = s[p];
+              if (quote) {
+                if (ch === quote && s[p - 1] !== '\\') quote = '';
+              } else if (ch === '"' || ch === "'") quote = ch;
+              else if (ch === '(') depth++;
+              else if (ch === ')') depth--;
+              else if (ch === ',' && depth === 0) {
+                out.push(s.slice(start, p));
+                start = p + 1;
+              }
+            }
+            out.push(s.slice(start));
+            return out;
+          };
+          const mkRange = function(lo, hi) {
+            const r = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            r.lo = lo.slice();
+            r.hi = hi.slice();
+            return r;
+          };
+          const solidRange = function(c) { return mkRange(c, c); };
+          const unionRange = function(a, b) {
+            if (!a) return b;
+            if (!b) return a;
+            const lo = [], hi = [];
+            for (let i = 0; i < 4; i++) {
+              lo.push(Math.min(a.lo[i], b.lo[i]));
+              hi.push(Math.max(a.hi[i], b.hi[i]));
+            }
+            return mkRange(lo, hi);
+          };
+          const overRange = function(top, under) {
+            if (!under) return top;
+            if (top.lo[3] >= 1) return top;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [top.lo[ch], top.hi[ch]];
+              const ta = [top.lo[3], top.hi[3]];
+              const uv = [under.lo[ch], under.hi[ch]];
+              const ua = [under.lo[3], under.hi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = top.lo[3] + (1 - top.lo[3]) * under.lo[3];
+            hi[3] = top.hi[3] + (1 - top.hi[3]) * under.hi[3];
+            return mkRange(lo, hi);
+          };
+          const named = {white:[255,255,255,1],black:[0,0,0,1],
+            red:[255,0,0,1],green:[0,128,0,1],blue:[0,0,255,1],
+            yellow:[255,255,0,1],gray:[128,128,128,1],
+            grey:[128,128,128,1],silver:[192,192,192,1],
+            maroon:[128,0,0,1],purple:[128,0,128,1],
+            fuchsia:[255,0,255,1],lime:[0,255,0,1],
+            olive:[128,128,0,1],navy:[0,0,128,1],
+            teal:[0,128,128,1],aqua:[0,255,255,1],
+            orange:[255,165,0,1],transparent:[0,0,0,0]};
+          const anyColor = function(tok) {
+            const t = String(tok).trim().toLowerCase();
+            if (named[t]) return named[t].slice();
+            if (t[0] === '#') {
+              let h = t.slice(1);
+              if (h.length === 3 || h.length === 4) {
+                h = h.split('').map(function(x) { return x + x; }).join('');
+              }
+              if (h.length !== 6 && h.length !== 8) return null;
+              return [parseInt(h.slice(0, 2), 16),
+                parseInt(h.slice(2, 4), 16),
+                parseInt(h.slice(4, 6), 16),
+                h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1];
+            }
+            return paintParseColor(t);
+          };
+          const svgRange = function(url) {
+            // GHOST-SVG-MULTI-01: deterministic data-SVG ke saare shape
+            // paints (multi rect/circle/path..., gradient-fill stops,
+            // default kala fill, stroke) ka union rang-range; rect
+            // coverage (halves/viewBox-full samet) se alpha-lo, warna
+            // alpha-lo 0 taaki partial patch ke bahar ancestor rang
+            // range mein rahe. Script/image/use/pattern/filter/mask/
+            // style/class/g-inheritance/currentColor/var unknown
+            // (null) -- fail-open, readable mix bacha rahega.
+            try {
+              const m = url.match(/^data:image\/svg\+xml(?:;charset=[^;,]+)?(?:;base64)?,([\s\S]*)$/i);
+              if (!m) return null;
+              let svg = m[1];
+              if (/^[\s\S]{0,56};base64,/i.test(url)) {
+                svg = atob(svg.replace(/\s/g, ''));
+              } else {
+                svg = decodeURIComponent(svg);
+              }
+              if (/<\s*(script|image|use|foreignObject|pattern|filter|mask|animate|style|a)\b/i.test(svg)) return null;
+              const svgTag = (svg.match(/<svg\b[^>]*>/i) || [''])[0];
+              if (/\b(style|class)\s*=/i.test(svgTag)) return null;
+              if (/<g\b[^>]*\b(fill|stroke|style|class|opacity)\s*=/i.test(svg)) return null;
+              const attr = function(tag, name) {
+                const am = tag.match(new RegExp(name + '\\s*=\\s*["\']([^"\']*)["\']', 'i'));
+                return am ? am[1].trim() : null;
+              };
+              const styleVal = function(tag, name) {
+                const style = attr(tag, 'style') || '';
+                const sm = style.match(new RegExp('(?:^|;)\\s*' + name + '\\s*:\\s*([^;]+)', 'i'));
+                return sm ? sm[1].trim() : null;
+              };
+              const pick = function(tag, name) {
+                const v = styleVal(tag, name);
+                return v !== null ? v : attr(tag, name);
+              };
+              const opOf = function(tag, name) {
+                const v = pick(tag, name);
+                if (v === null) return 1;
+                const n = parseFloat(v);
+                if (!isFinite(n)) return -1;
+                return Math.min(1, Math.max(0, /%$/.test(v) ? n / 100 : n));
+              };
+              const paint = function(value, mul) {
+                // Rangon ki list, [] = paint nahi, null = unknown.
+                if (value === null) value = 'black';
+                const v = String(value).trim();
+                if (/^none$/i.test(v)) return [];
+                if (/var\(|currentColor/i.test(v)) return null;
+                const um = v.match(/^url\(\s*['"]?#([A-Za-z0-9_.:-]+)['"]?\s*\)$/i);
+                if (um) {
+                  const gre = new RegExp(
+                    '<(?:linear|radial)Gradient\\b[^>]*\\bid\\s*=\\s*["\']' +
+                    um[1] + '["\'][^>]*>([\\s\\S]*?)</(?:linear|radial)Gradient>', 'i');
+                  const gm = svg.match(gre);
+                  if (!gm || /\bhref\s*=/i.test(gm[0].slice(0, gm[0].indexOf('>')))) return null;
+                  const stops = gm[1].match(/<stop\b[^>]*>/gi) || [];
+                  if (!stops.length) return null;
+                  const out = [];
+                  for (let i = 0; i < stops.length; i++) {
+                    if (/\bclass\s*=/i.test(stops[i])) return null;
+                    const so = opOf(stops[i], 'stop-opacity');
+                    if (so < 0) return null;
+                    const sc = paint(pick(stops[i], 'stop-color'), mul * so);
+                    if (!sc || sc.length !== 1) return null;
+                    out.push(sc[0]);
+                  }
+                  return out;
+                }
+                if (/^url\(/i.test(v)) return null;
+                const c = anyColor(v);
+                if (!c) return null;
+                c[3] *= mul;
+                return [c];
+              };
+              const vb = (attr(svgTag, 'viewBox') || '').split(/[\s,]+/)
+                .map(parseFloat);
+              const hasVb = vb.length === 4 && vb.every(isFinite) &&
+                vb[2] > 0 && vb[3] > 0;
+              const shapes = svg.match(
+                /<(rect|circle|ellipse|path|polygon|polyline|line|text)\b[^>]*>/gi) || [];
+              if (!shapes.length) return false;
+              if (shapes.length > 256) return null;
+              let acc = null;
+              const covRects = [];
+              for (let i = 0; i < shapes.length; i++) {
+                const tag = shapes[i];
+                const kind = (tag.match(/^<([a-z]+)/i) || [])[1].toLowerCase();
+                if (/\bclass\s*=/i.test(tag)) return null;
+                const style = attr(tag, 'style') || '';
+                if (/var\(/i.test(style)) return null;
+                if (/display\s*:\s*none/i.test(style) ||
+                    /visibility\s*:\s*(hidden|collapse)/i.test(style) ||
+                    /^(hidden|collapse)$/i.test(pick(tag, 'visibility') || '')) {
+                  continue;
+                }
+                const op = opOf(tag, 'opacity');
+                const fo = opOf(tag, 'fill-opacity');
+                const so = opOf(tag, 'stroke-opacity');
+                if (op < 0 || fo < 0 || so < 0) return null;
+                const fills = paint(pick(tag, 'fill'), op * fo);
+                if (fills === null) return null;
+                let colors = fills.slice();
+                const stroke = pick(tag, 'stroke');
+                if (stroke !== null) {
+                  const sc = paint(stroke, op * so);
+                  if (sc === null) return null;
+                  colors = colors.concat(sc);
+                }
+                for (let j = 0; j < colors.length; j++) {
+                  acc = unionRange(acc, solidRange(colors[j]));
+                }
+                // Rect coverage: geometry % ya viewBox units mein ho,
+                // transform/clip/rounded na ho, tabhi alpha-lo ka daava.
+                if (kind === 'rect' && fills.length &&
+                    !/\b(transform|clip-path|mask)\s*=/i.test(tag) &&
+                    !(parseFloat(attr(tag, 'rx')) > 0) &&
+                    !(parseFloat(attr(tag, 'ry')) > 0)) {
+                  const axis = function(v, origin, span) {
+                    if (v === null) return null;
+                    const t = String(v).trim();
+                    const n = parseFloat(t);
+                    if (!isFinite(n)) return null;
+                    if (n === 0) return 0;
+                    if (/%$/.test(t)) return n;
+                    if (/^-?[0-9.]+(px)?$/i.test(t) && hasVb) {
+                      return (n - origin) / span * 100;
+                    }
+                    return null;
+                  };
+                  const x = axis(attr(tag, 'x') || '0', vb[0], vb[2]);
+                  const y = axis(attr(tag, 'y') || '0', vb[1], vb[3]);
+                  const w = axis(attr(tag, 'width'), 0, vb[2]);
+                  const h = axis(attr(tag, 'height'), 0, vb[3]);
+                  // width/height % wahi hai; units mein span se % banta
+                  // hai lekin origin ghataana galat hoga -- axis() width
+                  // par origin 0 deta hai, isliye w/h seedha % hai.
+                  if (x !== null && y !== null && w !== null && h !== null &&
+                      w > 0 && h > 0) {
+                    let minA = 1;
+                    for (let j = 0; j < fills.length; j++) {
+                      if (fills[j][3] < minA) minA = fills[j][3];
+                    }
+                    covRects.push([x, y, x + w, y + h, minA]);
+                  }
+                }
+              }
+              if (!acc) return false;
+              let coverAlpha = 0;
+              if (covRects.length) {
+                const xs = [0, 100], ys = [0, 100];
+                for (let i = 0; i < covRects.length; i++) {
+                  xs.push(Math.max(0, Math.min(100, covRects[i][0])));
+                  xs.push(Math.max(0, Math.min(100, covRects[i][2])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][1])));
+                  ys.push(Math.max(0, Math.min(100, covRects[i][3])));
+                }
+                const uniq = function(a) {
+                  return a.sort(function(p, q) { return p - q; })
+                    .filter(function(v, i, arr) { return i === 0 || v !== arr[i - 1]; });
+                };
+                const ux = uniq(xs), uy = uniq(ys);
+                if ((ux.length - 1) * (uy.length - 1) <= 4096) {
+                  coverAlpha = 1;
+                  for (let xi = 0; xi + 1 < ux.length && coverAlpha > 0; xi++) {
+                    for (let yi = 0; yi + 1 < uy.length; yi++) {
+                      const cx = (ux[xi] + ux[xi + 1]) / 2;
+                      const cy = (uy[yi] + uy[yi + 1]) / 2;
+                      let best = 0;
+                      for (let i = 0; i < covRects.length; i++) {
+                        const r = covRects[i];
+                        if (cx >= r[0] && cx <= r[2] && cy >= r[1] &&
+                            cy <= r[3] && r[4] > best) best = r[4];
+                      }
+                      if (best < coverAlpha) coverAlpha = best;
+                      if (coverAlpha === 0) break;
+                    }
+                  }
+                }
+              }
+              if (coverAlpha > 0 && hasVb) {
+                // viewBox letterbox (preserveAspectRatio meet) par
+                // viewport ke bahar transparent band rehta hai; aspect
+                // match ya background-size cover ho tabhi daava rakho.
+                const par = (attr(svgTag, 'preserveAspectRatio') || '')
+                  .trim().toLowerCase();
+                const bgSize = String((cs && cs.backgroundSize) || '');
+                if (par !== 'none' && !/\bcover\b/.test(bgSize)) {
+                  let okAspect = false;
+                  try {
+                    if (el && el.getBoundingClientRect) {
+                      const r = el.getBoundingClientRect();
+                      if (r.width > 0 && r.height > 0) {
+                        okAspect = Math.abs(
+                          (r.width / r.height) / (vb[2] / vb[3]) - 1) < 0.02;
+                      }
+                    }
+                  } catch (_) {}
+                  if (!okAspect) coverAlpha = 0;
+                }
+              }
+              acc.svgFill = !/<svg\b[^>]*\b(width|height)\s*=/i.test(svg);
+              acc.lo[3] = coverAlpha;
+              if (coverAlpha > acc.hi[3]) acc.hi[3] = coverAlpha;
+              return acc;
+            } catch (_) { return null; }
+          };
+          const layerRange = function(t) {
+            t = t.trim();
+            if (!t || t === 'none') return false;
+            let m = t.match(/^(?:-webkit-)?image-set\(([\s\S]*)\)$/i);
+            if (m) {
+              const cands = splitTop(m[1]);
+              let acc = null;
+              for (let i = 0; i < cands.length; i++) {
+                let cand = cands[i].trim()
+                  .replace(/\s+(?:[0-9.]+(?:x|dppx|dpi|dpcm)|type\([^)]*\))\s*$/i, '')
+                  .replace(/\s+type\([^)]*\)\s*$/i, '')
+                  .replace(/\s+[0-9.]+(?:x|dppx|dpi|dpcm)\s*$/i, '')
+                  .trim();
+                if (/^["']/.test(cand)) cand = 'url(' + cand + ')';
+                const r = layerRange(cand);
+                if (r === null) return null;
+                if (r) acc = unionRange(acc, r);
+              }
+              return acc || null;
+            }
+            m = t.match(/^-webkit-cross-fade\(([\s\S]*)\)$/i);
+            if (m) {
+              const parts = splitTop(m[1]);
+              if (parts.length < 2) return null;
+              const a = layerRange(parts[0]);
+              const b = layerRange(parts[1]);
+              if (!a || !b) return null;
+              return unionRange(a, b);
+            }
+            m = t.match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i);
+            if (m) return svgRange((m[1] || m[2] || m[3] || '').trim());
+            m = t.match(/^(?:repeating-)?(?:linear|radial|conic)-gradient\(([\s\S]*)\)$/i);
+            if (!m) return null;
+            if (/color-mix\(|var\(|env\(/i.test(m[1])) return null;
+            const toks = m[1].match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^()]*\)|#[0-9a-f]{3,8}\b|\btransparent\b/gi) || [];
+            if (!toks.length) return null;
+            const lo = [255, 255, 255, 1];
+            const hi = [0, 0, 0, 0];
+            for (let ti = 0; ti < toks.length; ti++) {
+              const c = anyColor(toks[ti]);
+              if (!c) return null;
+              for (let ch = 0; ch < 4; ch++) {
+                if (c[ch] < lo[ch]) lo[ch] = c[ch];
+                if (c[ch] > hi[ch]) hi[ch] = c[ch];
+              }
+            }
+            const r = mkRange(lo, hi);
+            r.isGradient = true;
+            return r;
+          };
+          const listAt = function(s, i) {
+            const parts = splitTop(String(s || ''));
+            return (parts[i % parts.length] || '').trim().toLowerCase();
+          };
+          const covers = function(li, range) {
+            const size = listAt(cs.backgroundSize || 'auto', li);
+            const repeat = listAt(cs.backgroundRepeat || 'repeat', li);
+            const pos = listAt(cs.backgroundPosition || '0% 0%', li);
+            const rt = repeat.split(/\s+/);
+            let repX = false, repY = false;
+            if (repeat === 'repeat' || repeat === 'space' ||
+                repeat === 'round') { repX = repY = true; }
+            else if (repeat === 'repeat-x') repX = true;
+            else if (repeat === 'repeat-y') repY = true;
+            else if (rt.length === 2) {
+              repX = rt[0] !== 'no-repeat';
+              repY = rt[1] !== 'no-repeat';
+            } else if (repeat !== 'no-repeat') return null;
+            if (size === 'cover') return true;
+            if (size === 'contain' && range.isGradient) return true;
+            let areaW = 0, areaH = 0;
+            if (el && el.getBoundingClientRect) {
+              const rect = el.getBoundingClientRect();
+              areaW = rect.width;
+              areaH = rect.height;
+              const origin = listAt(cs.backgroundOrigin || 'padding-box', li);
+              if (origin === 'padding-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0);
+              } else if (origin === 'content-box') {
+                areaW -= (parseFloat(cs.borderLeftWidth) || 0) +
+                  (parseFloat(cs.borderRightWidth) || 0) +
+                  (parseFloat(cs.paddingLeft) || 0) +
+                  (parseFloat(cs.paddingRight) || 0);
+                areaH -= (parseFloat(cs.borderTopWidth) || 0) +
+                  (parseFloat(cs.borderBottomWidth) || 0) +
+                  (parseFloat(cs.paddingTop) || 0) +
+                  (parseFloat(cs.paddingBottom) || 0);
+              }
+            }
+            const st = size.split(/\s+/);
+            const posT = pos.split(/\s+/);
+            const axis = function(tok, area, rep, posTok) {
+              if (!tok || tok === 'auto') {
+                return !!(range.isGradient || range.svgFill || rep);
+              }
+              if (tok === 'cover') return true;
+              if (tok === 'contain') return !!range.isGradient;
+              let sizePx = null;
+              if (/%$/.test(tok)) {
+                if (!(area > 0)) {
+                  return parseFloat(tok) >= 100 && rep === false ?
+                    true : (rep || parseFloat(tok) >= 100);
+                }
+                sizePx = parseFloat(tok) / 100 * area;
+              } else if (/px$/.test(tok)) sizePx = parseFloat(tok);
+              else return null;
+              if (!(sizePx > 0)) return false;
+              if (rep) return true;
+              if (!(area > 0)) return false;
+              let off = 0;
+              if (posTok && /%$/.test(posTok)) {
+                off = (area - sizePx) * parseFloat(posTok) / 100;
+              } else if (posTok && /px$/.test(posTok)) {
+                off = parseFloat(posTok);
+              }
+              return off <= 0.5 && off + sizePx >= area - 0.5;
+            };
+            const cx = axis(st[0], areaW, repX, posT[0]);
+            const cy = axis(st.length > 1 ? st[1] : 'auto',
+              areaH, repY, posT.length > 1 ? posT[1] : posT[0]);
+            if (cx === null || cy === null) return null;
+            return cx && cy;
+          };
+          const layers = splitTop(img);
+          let acc = null;
+          for (let li = 0; li < layers.length; li++) {
+            const range = layerRange(layers[li]);
+            if (range === false) continue;
+            if (!range) return null;
+            const cov = covers(li, range);
+            if (cov === null) return null;
+            if (!cov) range.lo[3] = 0;
+            acc = acc ? overRange(acc, range) : range;
+            if (acc.lo[3] >= 0.999) {
+              acc.lo[3] = 1;
+              acc.hi[3] = 1;
+              acc[3] = 1;
+              return acc;
+            }
+          }
+          if (!acc || acc.hi[3] === 0) return false;
+          const bgc = paintParseColor(cs.backgroundColor);
+          if (!bgc) return null;
+          if (bgc[3] === 0) return acc;
+          return overRange(acc, solidRange(bgc));
+        } catch (_) { return null; }
+      }
+    const paintEffectiveBg = function(el, skipOverlap) {
+      // SEMI-GRADIENT-01: semi layer (semi-solid gradient
+      // transparent backgroundColor par, ya semi bgColor)
+      // ancestor chain par composite -- pehle semi par null
+      // (fail-open) tha aur composite-rang camo leak hota
+      // tha. Unknown layer semi ke neeche ho toh ab bhi
+      // null fail-open. Har chain node ka composite cache
+      // hota hai (descendant wahi reuse karta hai).
+      const chain = [];
+      const layers = [];
+      const over = function(top, under) {
+            const tlo = top.lo || top, thi = top.hi || top;
+            if (tlo[3] >= 1) return top;
+            if (!under) return null;
+            const ulo = under.lo || under, uhi = under.hi || under;
+            const lo = [255, 255, 255, 1], hi = [0, 0, 0, 0];
+            for (let ch = 0; ch < 3; ch++) {
+              const tv = [tlo[ch], thi[ch]], ta = [tlo[3], thi[3]];
+              const uv = [ulo[ch], uhi[ch]], ua = [ulo[3], uhi[3]];
+              for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++)
+              for (let k = 0; k < 2; k++) for (let l = 0; l < 2; l++) {
+                const a = ta[j] + (1 - ta[j]) * ua[l];
+                const v = a > 0 ?
+                  (tv[i] * ta[j] + uv[k] * ua[l] * (1 - ta[j])) / a : 0;
+                if (v < lo[ch]) lo[ch] = v;
+                if (v > hi[ch]) hi[ch] = v;
+              }
+            }
+            lo[3] = tlo[3] + (1 - tlo[3]) * ulo[3];
+            hi[3] = thi[3] + (1 - thi[3]) * uhi[3];
+            const out = [(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2,
+              (lo[2] + hi[2]) / 2, (lo[3] + hi[3]) / 2];
+            out.lo = lo;
+            out.hi = hi;
+            return out;
+          };
+      const ovParse = paintParseColor;
+      const ovSolid = paintSolidGradientBg;
+      const ovOpacity = paintOpacityProduct;
+      const ovParent = paintParentOf;
+      const ovStyle = paintStyleOf;
+      // GHOST-OVERLAP-01: effective background sirf ancestor
+      // chain nahi hai -- candidate ke peeche paint hone wala
+      // non-ancestor element (absolute sibling overlay, negative
+      // z-index, pointer-events:none samet) asal background hai.
+      // Bounded scan (6000 element, 2000 painted, 16 layer/target,
+      // 8 text rect): peeche wale painted layer cell-coverage se
+      // composite hote hain (halves/partial samet; partial par
+      // ancestor rang union mein rehta hai isliye readable hissa
+      // bacha rehta hai), paint order elementsFromPoint stack se,
+      // pointer-events:none / viewport-bahar par sibling z-index/
+      // DOM fallback se. Unknown peeche paint (raster/external
+      // image, transform, clip-path, filter) cell mein dikhe toh
+      // null fail-open; order unknown (non-sibling pe-none,
+      // shadow/frame paar) layer ignore = purana fail-open.
+      // GHOST-OCCLUSION-01: upar wala (front) overlay bhi
+      // naapa jaata hai -- har text-rect cell mein front
+      // composite alpha lo >= 0.98 ho toh text occluded
+      // (result par occluded flag), partial/semi readable/
+      // unknown-alpha (raster/external) front fail-open keep.
+      const overlapAdjust = function(el, anc) {
+        try {
+          if (!el || el.nodeType !== 1) return anc;
+          const doc = el.ownerDocument;
+          if (!doc) return anc;
+          const view = doc.defaultView || window;
+          const er = el.getBoundingClientRect();
+          if (!(er.width > 0) || !(er.height > 0)) return anc;
+          let targets = [];
+          let targetsTruncated = false;
+          try {
+            const range = doc.createRange();
+            range.selectNodeContents(el);
+            const rects = range.getClientRects();
+            for (let i = 0; i < rects.length && targets.length < 8; i++) {
+              const r = rects[i];
+              if (r.width > 0 && r.height > 0) targets.push(r);
+            }
+          if (rects.length > 8) targetsTruncated = true;
+          } catch (_) {}
+          if (!targets.length) targets = [er];
+          const root = el.getRootNode ? el.getRootNode() : doc;
+          const cache = paintEffectiveBg.__ovCache || (paintEffectiveBg.__ovCache = new WeakMap());
+          let list = cache.get(root);
+          if (list === undefined) {
+            list = null;
+            const all = root.querySelectorAll ?
+              root.querySelectorAll('*') : [];
+            if (all.length <= 6000) {
+              list = [];
+              for (let i = 0; i < all.length; i++) {
+                const o = all[i];
+                try {
+                  const r = o.getBoundingClientRect();
+                  if (!(r.width > 0) || !(r.height > 0)) continue;
+                  const cs = ovStyle(o);
+                  if (!cs || cs.display === 'none' ||
+                      cs.visibility === 'hidden' ||
+                      cs.visibility === 'collapse') continue;
+                  const hasImg = cs.backgroundImage &&
+                    cs.backgroundImage !== 'none';
+                  const bgc = ovParse(cs.backgroundColor);
+                  if (!hasImg && !(bgc && bgc[3] > 0)) continue;
+                  let unknown = false;
+                  if (cs.transform && cs.transform !== 'none') {
+                    unknown = true;
+                  }
+                  if (cs.clipPath && cs.clipPath !== 'none') {
+                    unknown = true;
+                  }
+                  const filt = String(cs.filter || 'none')
+                    .trim().toLowerCase();
+                  if (filt && filt !== 'none' &&
+                      filt.replace(/opacity\([^)]*\)/g, '').trim()) {
+                    unknown = true;
+                  }
+                  let radius = 0;
+                  const rads = [cs.borderTopLeftRadius,
+                    cs.borderTopRightRadius, cs.borderBottomRightRadius,
+                    cs.borderBottomLeftRadius];
+                  for (let k = 0; k < 4; k++) {
+                    const v = parseFloat(rads[k]);
+                    if (isFinite(v) && v > radius) radius = v;
+                  }
+                  list.push({ o: o, r: r, cs: cs,
+                    unknown: unknown, radius: radius });
+                } catch (_) {}
+              }
+            }
+            cache.set(root, list);
+          }
+          if (!list || list.length > 2000) return anc;
+          const ancSet = new Set();
+          let p = ovParent(el);
+          for (let d = 0; d < 64 && p; d++) {
+            ancSet.add(p);
+            p = ovParent(p);
+          }
+          const layerOf = function(en) {
+            if (en.unknown) return null;
+            let c = null;
+            try {
+              c = ovParse(en.cs.backgroundColor);
+              if (en.cs.backgroundImage &&
+                  en.cs.backgroundImage !== 'none') {
+                const g = ovSolid(en.cs, en.o);
+                if (g === null) return null;
+                if (g) c = g;
+              }
+            } catch (_) { return null; }
+            if (!c) return null;
+            const prod = ovOpacity(en.o, en.cs);
+            if (!(prod > 0)) return false;
+            if (prod >= 1) return c;
+            const out = [c[0], c[1], c[2], c[3] * prod];
+            if (c.lo) {
+              out.lo = [c.lo[0], c.lo[1], c.lo[2], c.lo[3] * prod];
+              out.hi = [c.hi[0], c.hi[1], c.hi[2], c.hi[3] * prod];
+            }
+            return out;
+          };
+          const layerKey = function(cs) {
+            const zn = (!cs || cs.zIndex === 'auto' ||
+              cs.zIndex === undefined || cs.zIndex === null) ?
+              null : parseInt(cs.zIndex, 10);
+            const pos = cs ? cs.position : 'static';
+            if (pos !== 'static' && zn !== null && isFinite(zn) &&
+                zn < 0) return [-1, zn];
+            if (pos === 'static') return [0, 0];
+            if (zn !== null && isFinite(zn) && zn > 0) return [2, zn];
+            return [1, 0];
+          };
+          const elKey = layerKey(ovStyle(el));
+          const stackIdx = function(t) {
+            const cx = (t.left + t.right) / 2;
+            const cy = (t.top + t.bottom) / 2;
+            if (!(cx >= 0 && cy >= 0 &&
+                cx <= (view.innerWidth || 0) &&
+                cy <= (view.innerHeight || 0))) return null;
+            try {
+              return (root.elementsFromPoint ? root : doc)
+                .elementsFromPoint(cx, cy);
+            } catch (_) { return null; }
+          };
+          const orderOf = function(en, stack) {
+            if (stack) {
+              let ei = -1;
+              let oi = -1;
+              for (let i = 0; i < stack.length; i++) {
+                if (oi < 0 && stack[i] === en.o) oi = i;
+                if (ei < 0 && (stack[i] === el ||
+                    (el.contains && el.contains(stack[i])))) ei = i;
+              }
+              if (ei >= 0 && oi >= 0) {
+                return oi > ei ? 'behind' : 'front';
+              }
+            }
+            if (!en.o.parentNode ||
+                en.o.parentNode !== el.parentNode) return 'unknown';
+            const ok = layerKey(en.cs);
+            if (ok[0] !== elKey[0]) {
+              return ok[0] < elKey[0] ? 'behind' : 'front';
+            }
+            if (ok[0] === 0) return 'behind';
+            if (ok[1] !== elKey[1]) {
+              return ok[1] < elKey[1] ? 'behind' : 'front';
+            }
+            return (en.o.compareDocumentPosition(el) & 4) ?
+              'behind' : 'front';
+          };
+          let union = null;
+          let anyBehind = false;
+          let occludedAll = !targetsTruncated;
+          let behindUnknown = false;
+          const unionInto = function(c) {
+            const lo = c.lo || c;
+            const hi = c.hi || c;
+            if (!union) {
+              union = [c[0], c[1], c[2], c[3]];
+              union.lo = [lo[0], lo[1], lo[2], lo[3]];
+              union.hi = [hi[0], hi[1], hi[2], hi[3]];
+              return;
+            }
+            for (let ch = 0; ch < 4; ch++) {
+              if (lo[ch] < union.lo[ch]) union.lo[ch] = lo[ch];
+              if (hi[ch] > union.hi[ch]) union.hi[ch] = hi[ch];
+              union[ch] = (union.lo[ch] + union.hi[ch]) / 2;
+            }
+          };
+          for (let ti = 0; ti < targets.length; ti++) {
+            const t = targets[ti];
+            const stack = stackIdx(t);
+            const layers = [];
+            const frontLayers = [];
+            for (let i = 0; i < list.length; i++) {
+              const en = list[i];
+              if (en.o === el || ancSet.has(en.o)) continue;
+              if (el.contains && el.contains(en.o)) continue;
+              const rr = {
+                left: en.r.left + en.radius,
+                right: en.r.right - en.radius,
+                top: en.r.top + en.radius,
+                bottom: en.r.bottom - en.radius
+              };
+              if (rr.right <= rr.left || rr.bottom <= rr.top) continue;
+              if (rr.right <= t.left || rr.left >= t.right ||
+                  rr.bottom <= t.top || rr.top >= t.bottom) continue;
+              const ord = orderOf(en, stack);
+              if (ord !== 'behind' && ord !== 'front') continue;
+              const c = layerOf(en);
+              if (c === false) continue;
+              if (ord === 'front' && c === null) continue;
+              let si = -1;
+              if (stack) {
+                for (let s = 0; s < stack.length; s++) {
+                  if (stack[s] === en.o) { si = s; break; }
+                }
+              }
+              if (ord === 'front') {
+                frontLayers.push({ en: en, rr: rr, c: c, si: si });
+              } else {
+                layers.push({ en: en, rr: rr, c: c, si: si });
+              }
+              if (layers.length + frontLayers.length > 16) return anc;
+            }
+            if (!layers.length && !frontLayers.length) {
+              occludedAll = false;
+              if (anc) unionInto(anc);
+              continue;
+            }
+            if (layers.length) anyBehind = true;
+            layers.sort(function(a, b) {
+              if (a.si >= 0 && b.si >= 0) return a.si - b.si;
+              const ka = layerKey(a.en.cs);
+              const kb = layerKey(b.en.cs);
+              if (ka[0] !== kb[0]) return kb[0] - ka[0];
+              if (ka[1] !== kb[1]) return kb[1] - ka[1];
+              return (a.en.o.compareDocumentPosition(b.en.o) & 4) ?
+                1 : -1;
+            });
+            const xs = [t.left, t.right];
+            const ys = [t.top, t.bottom];
+            const allLayers = layers.concat(frontLayers);
+            for (let i = 0; i < allLayers.length; i++) {
+              const rr = allLayers[i].rr;
+              xs.push(Math.max(t.left, Math.min(t.right, rr.left)));
+              xs.push(Math.max(t.left, Math.min(t.right, rr.right)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.top)));
+              ys.push(Math.max(t.top, Math.min(t.bottom, rr.bottom)));
+            }
+            const uniq = function(a) {
+              a.sort(function(x, y) { return x - y; });
+              return a.filter(function(v, i) {
+                return i === 0 || v - a[i - 1] > 0.01;
+              });
+            };
+            const ux = uniq(xs);
+            const uy = uniq(ys);
+            if (ux.length > 18 || uy.length > 18) return anc;
+            for (let xi = 0; xi + 1 < ux.length; xi++) {
+              for (let yi = 0; yi + 1 < uy.length; yi++) {
+                const cx = (ux[xi] + ux[xi + 1]) / 2;
+                const cy = (uy[yi] + uy[yi + 1]) / 2;
+                let acc = anc;
+                for (let i = layers.length - 1; i >= 0; i--) {
+                  const rr = layers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const c = layers[i].c;
+                  if (c === null) {
+                    acc = null;
+                  } else if (!acc) {
+                    if ((c.lo ? c.lo[3] : c[3]) >= 1) acc = c;
+                  } else {
+                    acc = over(c, acc);
+                  }
+                }
+                if (!acc) behindUnknown = true;
+                else unionInto(acc);
+                let remain = 1;
+                for (let i = 0; i < frontLayers.length; i++) {
+                  const rr = frontLayers[i].rr;
+                  if (cx < rr.left || cx > rr.right ||
+                      cy < rr.top || cy > rr.bottom) continue;
+                  const fc = frontLayers[i].c;
+                  remain *= 1 - (fc.lo ? fc.lo[3] : fc[3]);
+                }
+                if (1 - remain < 0.98) occludedAll = false;
+              }
+            }
+          }
+          if (occludedAll) {
+            const base = (anyBehind && union) ? union :
+              (anc || [0, 0, 0, 1]);
+            const out = [base[0], base[1], base[2], base[3]];
+            if (base.lo) {
+              out.lo = base.lo.slice();
+              out.hi = base.hi.slice();
+            }
+            out.occluded = true;
+            return out;
+          }
+          if (behindUnknown) return null;
+          return anyBehind ? union : anc;
+        } catch (_) { return anc; }
+      };
+      let node = el;
+      let behind = null;
+      let resolved = false;
+      for (let depth = 0; depth < 64 && node; depth++) {
+        if (paintBgCache.has(node)) {
+          behind = paintBgCache.get(node);
+          resolved = true;
+          break;
+        }
+        chain.push(node);
+        const cs = paintStyleOf(node);
+        if (!cs) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        let c = paintParseColor(cs.backgroundColor);
+        let unknown = false;
+        if (cs.backgroundImage &&
+            cs.backgroundImage !== 'none') {
+          const gradBg = paintSolidGradientBg(cs, node);
+          if (gradBg === null) unknown = true;
+          else if (gradBg) c = gradBg;
+        }
+        if (unknown || !c) {
+          layers.push(null);
+          resolved = true;
+          break;
+        }
+        layers.push(c);
+        if ((c.lo ? c.lo[3] : c[3]) >= 1) {
+          resolved = true;
+          break;
+        }
+        node = paintParentOf(node);
+      }
+      if (!resolved) {
+        let scheme = '';
+        try {
+          const view = (el.ownerDocument &&
+            el.ownerDocument.defaultView) || window;
+          scheme = String(view.getComputedStyle(
+            view.document.documentElement).colorScheme || '');
+        } catch (_) {}
+        const darkOnly = scheme.indexOf('dark') !== -1 &&
+          scheme.indexOf('light') === -1;
+        behind = darkOnly ? null : [255, 255, 255, 1];
+      }
+      let acc = behind;
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const layer = layers[i];
+        if (!layer) {
+
+          acc = null;
+
+        } else if ((layer.lo ? layer.lo[3] : layer[3]) >= 1) {
+
+          acc = layer;
+
+        } else if ((layer.hi ? layer.hi[3] : layer[3]) > 0) {
+
+          acc = acc ? over(layer, acc) : null;
+
+        }
+        paintBgCache.set(chain[i], acc);
+      }
+          if (skipOverlap) return acc;
+          const cs0 = paintStyleOf(el);
+          if (!cs0) return acc;
+          let own = paintParseColor(cs0.backgroundColor);
+          if (cs0.backgroundImage &&
+              cs0.backgroundImage !== 'none') {
+            const g = paintSolidGradientBg(cs0, el);
+            if (g === null) return acc;
+            if (g) own = g;
+          }
+          if (!own) return acc;
+          const parent = paintParentOf(el);
+          if (!parent) return acc;
+          const anc = paintEffectiveBg(parent, true);
+          const adj = overlapAdjust(el, anc);
+          if (adj && adj.occluded) return adj;
+          if (!acc) return acc;
+          if ((own.lo ? own.lo[3] : own[3]) >= 1) return acc;
+          if (!anc) return acc;
+          if (adj === anc) return acc;
+          if (!adj) return null;
+          if ((own.hi ? own.hi[3] : own[3]) === 0) return adj;
+          return over(own, adj);
+    };
+    const paintTextHidden = function(el, csOpt) {
+      try {
+        if (!el || el.nodeType !== 1) return false;
+        const hit = paintCache.get(el);
+        if (hit !== undefined) return hit;
+        const cs = csOpt || paintStyleOf(el);
+        let verdict = false;
+        const occBg = cs ? paintEffectiveBg(el) : null;
+        if (occBg && occBg.occluded) verdict = true;
+        else if (cs) {
+          const clipText = String(cs.webkitBackgroundClip ||
+            cs.backgroundClip || '').toLowerCase() === 'text';
+          const clipGrad = (clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') ?
+            paintSolidGradientBg(cs, el) : false;
+          let clipGhost = false;
+          if (clipGrad && (clipGrad.hi ? clipGrad.hi[3] : clipGrad[3]) > 0) {
+            const clipParent = paintParentOf(el);
+            const behind = clipParent ?
+              paintEffectiveBg(clipParent) : null;
+            const clipScaled = [clipGrad[0], clipGrad[1],
+              clipGrad[2], clipGrad[3] * paintOpacityProduct(el)];
+            if (clipGrad.lo) {
+              const cp = paintOpacityProduct(el);
+              clipScaled.lo = [clipGrad.lo[0], clipGrad.lo[1],
+                clipGrad.lo[2], clipGrad.lo[3] * cp];
+              clipScaled.hi = [clipGrad.hi[0], clipGrad.hi[1],
+                clipGrad.hi[2], clipGrad.hi[3] * cp];
+            }
+            clipGhost = !!(behind &&
+              paintGhostColor(clipScaled, behind));
+          }
+          if (!(clipText && cs.backgroundImage &&
+              cs.backgroundImage !== 'none') || clipGhost) {
+            const fill = paintParseColor(
+              cs.webkitTextFillColor || cs.color);
+            if (fill) {
+              const prod = paintOpacityProduct(el);
+              const scaled = [fill[0], fill[1], fill[2],
+                fill[3] * prod];
+              if (scaled[3] === 0) verdict = true;
+              else {
+                const bg = occBg;
+                if (bg && paintGhostColor(scaled, bg)) verdict = true;
+              }
+              if (verdict) {
+                const bg = occBg;
+                if (cs.textShadow && cs.textShadow !== 'none') {
+                  const sm = String(cs.textShadow)
+                    .match(/(?:rgba?|hsla?|hwb|oklch|oklab|lab|lch|color)\([^)]*\)/);
+                  const shc = sm ? paintParseColor(sm[0]) : null;
+                  if (shc ? (shc[3] * prod > 0 &&
+                        (!bg || !paintGhostColor(
+                          [shc[0], shc[1], shc[2], shc[3] * prod],
+                          bg))) :
+                      (!bg || !paintGhostColor([0, 0, 0, prod], bg) ||
+                        !paintGhostColor([255, 255, 255, prod], bg))) {
+                    verdict = false;
+                  }
+                }
+                if (verdict &&
+                    parseFloat(cs.webkitTextStrokeWidth) > 0) {
+                  const stc = paintParseColor(cs.webkitTextStrokeColor);
+                  if (stc && stc[3] * prod > 0 &&
+                      (!bg || !paintGhostColor(
+                        [stc[0], stc[1], stc[2], stc[3] * prod], bg))) {
+                    verdict = false;
+                  }
+                }
+              }
+            }
+          }
+        }
+        paintCache.set(el, verdict);
+        return verdict;
+      } catch (_) { return false; }
+    };
+    // PAINT-TEXT-01 indent: bada negative text-indent text ko
+    // box/clip/document se bahar bhejta hai. Text node ke Range
+    // rects asal paint jagah hain: koi rect clip ke andar ho
+    // (dusri line, chhota indent) toh text bacha rahega.
+    const indentTextHidden = function(textNode) {
+      try {
+        const el = textNode && textNode.parentElement;
+        if (!el || !String(textNode.nodeValue || '').trim()) return false;
+        const view = (el.ownerDocument &&
+          el.ownerDocument.defaultView) || window;
+        const cs = paintStyleOf(el);
+        if (!cs) return false;
+        const indent = parseFloat(cs.textIndent);
+        if (!isFinite(indent) || indent >= 0) return false;
+        const doc = el.ownerDocument;
+        const de = doc && doc.documentElement;
+        const sx = view.scrollX || 0;
+        const sy = view.scrollY || 0;
+        const docW = Math.max((de && de.scrollWidth) || 0,
+          view.innerWidth || 0);
+        const docH = Math.max((de && de.scrollHeight) || 0,
+          view.innerHeight || 0);
+        const clip = {
+          left: -sx, top: -sy,
+          right: docW > 0 ? docW - sx : Infinity,
+          bottom: docH > 0 ? docH - sy : Infinity
+        };
+        let node = el;
+        for (let depth = 0; depth < 64 && node; depth++) {
+          const ncs = node === el ? cs : paintStyleOf(node);
+          if (ncs) {
+            const clipX = ncs.overflowX === 'hidden' ||
+              ncs.overflowX === 'clip' || ncs.overflowX === 'auto' ||
+              ncs.overflowX === 'scroll';
+            const clipY = ncs.overflowY === 'hidden' ||
+              ncs.overflowY === 'clip' || ncs.overflowY === 'auto' ||
+              ncs.overflowY === 'scroll';
+            if (clipX || clipY) {
+              const nr = node.getBoundingClientRect();
+              if (clipX) {
+                clip.left = Math.max(clip.left, nr.left);
+                clip.right = Math.min(clip.right, nr.right);
+              }
+              if (clipY) {
+                clip.top = Math.max(clip.top, nr.top);
+                clip.bottom = Math.min(clip.bottom, nr.bottom);
+              }
+            }
+          }
+          node = paintParentOf(node);
+        }
+        const range = doc.createRange();
+        range.selectNode(textNode);
+        const rects = range.getClientRects();
+        let any = false;
+        for (let i = 0; i < rects.length; i++) {
+          const r = rects[i];
+          if (r.width === 0 && r.height === 0) continue;
+          any = true;
+          if (r.right > clip.left && r.left < clip.right &&
+              r.bottom > clip.top && r.top < clip.bottom) return false;
+        }
+        return any;
+      } catch (_) { return false; }
+    };
+    const isHiddenEl = function(node) {
+      if (!node || node.nodeType !== 1) return false;
+      const t = (node.tagName || '').toLowerCase();
+      const tp = (node.getAttribute && node.getAttribute('type') || '').trim().toLowerCase();
+      if (t === 'script' || t === 'style' || t === 'noscript' ||
+          t === 'template' || (t === 'input' && tp === 'hidden')) return true;
+      const nac = (node.getAttribute && node.getAttribute('autocomplete') || '').trim().toLowerCase();
+      const ntok = nac ? nac.split(/\s+/) : [];
+      if (tp === 'password' || ntok.indexOf('current-password') !== -1 ||
+          ntok.indexOf('new-password') !== -1 ||
+          ntok.indexOf('one-time-code') !== -1) return true;
+      const ariaHidden = node.getAttribute && node.getAttribute('aria-hidden');
+      if (ariaHidden && ariaHidden.trim().toLowerCase() === 'true') return true;
+      let cur = node;
+      for (let parent = parentOf(cur); parent; parent = parentOf(parent)) {
+        if ((parent.tagName || '').toLowerCase() === 'details' && !parent.open &&
+            (cur.tagName || '').toLowerCase() !== 'summary') return true;
+        cur = parent;
+      }
+      const cs = getStyle(node);
+      if (cs && cs.display === 'none') return true;
+      if (node.hasAttribute && node.hasAttribute('hidden') &&
+          (!cs || cs.display === 'none')) return true;
+      if (!cs) return false;
+      if (parseFloat(cs.opacity) === 0) return true;
+      const w = parseFloat(cs.width);
+      const h = parseFloat(cs.height);
+      if ((w === 0 && cs.overflowX === 'hidden') ||
+          (h === 0 && cs.overflowY === 'hidden')) return true;
+      let r = null;
+      try { r = node.getBoundingClientRect(); } catch (_) { r = null; }
+      if (r && clipFullyInset(cs.clipPath, r)) return true;
+      if (geoTextHidden(node, r)) return true;
+      return false;
+    };
+    const getTextState = function(node, inherited) {
+      if (!node || node.nodeType !== 1) return inherited;
+      const cs = getStyle(node);
+      if (!cs) return inherited;
+      return {
+        vis: cs.visibility === 'hidden' || cs.visibility === 'collapse',
+        font0: parseFloat(cs.fontSize) === 0,
+        color0: paintTextHidden(node, cs),
+        paint: paintTextHidden(node, cs)
+      };
+    };
+    const textHidden = function(state) {
+      return Boolean(state && (state.vis || state.font0 ||
+        state.color0 || state.paint));
+    };
+    const chain = [];
+    let ancestorHidden = false;
+    for (let cur = this; cur && cur.nodeType === 1; cur = parentOf(cur)) {
+      chain.push(cur);
+      if (cur !== this && isHiddenEl(cur)) ancestorHidden = true;
+    }
+    let baseState = { vis: false, font0: false, color0: false };
+    for (let i = chain.length - 1; i >= 0; i--) {
+      baseState = getTextState(chain[i], baseState);
+    }
     if (opts.mode === 'value' && 'value' in this && typeof this.value === 'string') {
-      text = this.value;
-    } else if (typeof this.querySelector === 'function' &&
-        this.querySelector('script, style, noscript, template, input[type="hidden" i]')) {
-      // EXTRACT-SCRIPT-01: assert failure echoes actual text, so the
-      // same non-visible stripping as extract applies here.
-      const clone = this.cloneNode(true);
-      const doomed = clone.querySelectorAll('script, style, noscript, template, input[type="hidden" i]');
-      for (let i = 0; i < doomed.length; i++) doomed[i].remove();
-      text = clone.textContent || '';
+      text = (ancestorHidden || isHiddenEl(this) || textHidden(baseState))
+        ? '' : this.value;
+    } else if (ancestorHidden || isHiddenEl(this)) {
+      text = '';
     } else {
-      text = this.textContent || '';
+      const walkText = function(node, state, isRoot) {
+        if (node.nodeType === 3) {
+          let cur = node;
+          for (let parent = parentOf(cur); parent; parent = parentOf(parent)) {
+            if ((parent.tagName || '').toLowerCase() === 'details' && !parent.open &&
+                (cur.tagName || '').toLowerCase() !== 'summary') return '';
+            cur = parent;
+          }
+          return (textHidden(state) || indentTextHidden(node)) ?
+            '' : (node.nodeValue || '');
+        }
+        if (node.nodeType !== 1) return '';
+        if (!isRoot && isHiddenEl(node)) return '';
+        const next = isRoot ? state : getTextState(node, state);
+        let out = '';
+        const kids = node.childNodes || [];
+        for (let i = 0; i < kids.length; i++) out += walkText(kids[i], next, false);
+        return out;
+      };
+      text = walkText(this, baseState, true);
     }
   }
   return { blocked: false, visible: visible, text: String(text) };
@@ -2119,12 +15907,19 @@ struct IssuedFields {
     id: Option<String>,
     label: String,
     disabled: bool,
+    sensitive: bool,
     href: DestinationState,
     formaction: DestinationState,
     /// Issued via semantic (browse) capture: role/label come from the
     /// semantic snapshot, not the DOM extraction JS_REVALIDATE uses,
     /// so those two are not compared for browse-issued refs.
     browse: bool,
+    /// REVALIDATE-HIDDEN-01: candidate hard-hidden tha issuance par
+    /// (sirf includeHidden opt-in se aa sakta hai). Visible issued
+    /// ref act-time hidden ho jaye toh REF_CHANGED; issued-hidden
+    /// ref hidden rahe ya visible ho jaye, dono chalega -- agent ne
+    /// opt-in kiya tha.
+    hidden: bool,
 }
 
 /// Cap browse-discover applies to id/type (and role/name): full
@@ -2185,6 +15980,17 @@ fn changed_fields(issued: &IssuedFields, cur: &Value, cur_label: &str) -> Vec<&'
         != issued.disabled
     {
         changed.push("disabled");
+    }
+    if flag("sensitive") != issued.sensitive {
+        changed.push("sensitive");
+    }
+    // REVALIDATE-HIDDEN-01: visible dekh kar approve kiya control
+    // act-time invisible ho jaye (khud ya ancestor) toh action
+    // nahi hoga -- aria-hidden ancestor click aur opacity:0 input
+    // fill pehle chal jaata tha. Issued-hidden (includeHidden
+    // opt-in) par ye gate nahi: wahan agent ko pata tha.
+    if !issued.hidden && flag("hidden") {
+        changed.push("hidden");
     }
     if !issued
         .href
@@ -2333,6 +16139,11 @@ pub struct Engine {
     current_host: Option<String>,
     /// Sanitized URL of the current main-frame document.
     current_url: Option<String>,
+    /// RESET-ISOLATION-01: every web origin this session has
+    /// committed (scheme://host:port), so `reset` can clear
+    /// storage for all of them, not just the current page.
+    /// Retained when a reset fails so a retry clears the same set.
+    visited_origins: BTreeSet<String>,
     /// CDP loaderId of the current main-frame document. A changed
     /// loaderId proves document replacement (even same-URL reload);
     /// an unchanged loaderId proves same-document (pushState/hash).
@@ -2444,6 +16255,7 @@ impl Engine {
             consent_hold_memory: Default::default(),
             current_host: None,
             current_url: None,
+            visited_origins: BTreeSet::new(),
             current_loader_id: None,
             snapshot: Default::default(),
             last_ref_num: 0,
@@ -3014,7 +16826,7 @@ impl Engine {
         if self.bundle_id.is_some()
             && !matches!(
                 canonical_op,
-                "ping" | "exit" | "reset" | "replay" | "pay_status" | "latency"
+                "ping" | "help" | "exit" | "reset" | "replay" | "pay_status" | "latency"
             )
         {
             self.bundle_gate(canonical_op, obj, timeout_ms)?;
@@ -3078,6 +16890,7 @@ impl Engine {
             None
         };
         let outcome = (|| match canonical_op {
+            "help" => self.op_help(obj),
             "ping" => {
                 self.poll_prelaunch();
                 // BROWSER-CLIENT-01: ping sach bole. chromiumSandbox
@@ -3384,6 +17197,7 @@ impl Engine {
                             "popup": blocked.popup,
                             "egress": blocked.egress,
                             "sends": blocked.sends,
+                            "adblock": blocked.adblock,
                             "lastHost": blocked.last_host,
                         },
                         "proxyEgress": {
@@ -4550,6 +18364,8 @@ impl Engine {
     fn ensure_fetch_guard(&mut self, timeout_ms: u64) -> Result<(), EngineError> {
         let Some(bundle_id) = self.bundle_id.clone() else {
             // No permission: every page may be read, none may send.
+            // The ad and tracker block (cdp::answer_paused) runs on the same
+            // pauses, so it needs no patterns of its own here.
             if self.fetch_guard_installed {
                 return Ok(());
             }
@@ -4654,7 +18470,7 @@ impl Engine {
                     // EGRESS-01: no resourceType filter — documents
                     // and subresources alike pause for the bundle
                     // territory check before any foreign server is
-                    // hit. Non-bundle mode never enables Fetch.
+                    // hit.
                     "patterns": [{
                         "urlPattern": "*",
                         "requestStage": "Request"
@@ -5376,6 +19192,7 @@ impl Engine {
     /// Records the live page identity without invalidating anything
     /// (same document: pushState, hash, or no change).
     fn sync_page_identity(&mut self, url: &str, loader: Option<String>) {
+        self.note_visited_origin(url);
         self.current_host = host_from_url(url);
         self.current_url = Some(sanitize_observation_url(url));
         if loader.is_some() {
@@ -5396,6 +19213,7 @@ impl Engine {
         self.helpers_ready = false;
         self.form_ready = false;
         self.current_loader_id = new_loader;
+        self.note_visited_origin(new_url);
         self.current_host = host_from_url(new_url);
         self.current_url = Some(sanitize_observation_url(new_url));
     }
@@ -5603,7 +19421,90 @@ impl Engine {
         Ok((safe_url, navigated))
     }
 
-    fn op_reset(&mut self, timeout_ms: u64) -> Result<OpSuccess, EngineError> {
+    /// RESET-ISOLATION-01: record a committed web origin for the
+    /// next reset. Non-web / userinfo / hostless URLs never enter
+    /// the set (origin_from_url is fail-closed).
+    fn note_visited_origin(&mut self, url: &str) {
+        if let Some(origin) = origin_string(url) {
+            self.visited_origins.insert(origin);
+        }
+    }
+
+    /// RESET-ISOLATION-01: reset must isolate the next task from
+    /// the previous one. The old reset only navigated to
+    /// about:blank: cookies, localStorage, sessionStorage and
+    /// IndexedDB of every visited origin survived into the next
+    /// task (warm reuse was unsafe; measured RED 8/18).
+    ///
+    /// Now: leave the page first (so live JS cannot re-set state
+    /// after the clear), clear cookies + cache browser-wide,
+    /// clear all storage types for every visited origin
+    /// (measured: includes sessionStorage on this Chrome),
+    /// reset permissions,
+    /// then verify the cookie jar is actually empty. Any failure
+    /// is RESET_FAILED and the visited set is retained for retry
+    /// — reset never reports success it did not achieve. With no
+    /// browser running there is nothing live to clear; that is
+    /// reported honestly (cookiesCleared:false) and any recorded
+    /// origins are retained, not silently dropped.
+    /// BLIND-WIZARD-LOGIN-01: in-band ops contract. Blind agent ko
+    /// discover->ref, secretRef login aur rediscover ka niyam
+    /// product se hi mile -- sealed blind login/wizard 0/5+0/5 isi
+    /// discoverability gap par gire the, capability par nahi.
+    /// Browser kabhi launch nahi hota; bundle gate se bahar hai
+    /// (ping ki tarah, koi page/data nahi chhoota).
+    fn op_help(&self, obj: &Map<String, Value>) -> Result<OpSuccess, EngineError> {
+        if let Some(topic) = obj.get("topic") {
+            match topic.as_str() {
+                Some("ops") | Some("root") => {}
+                _ => {
+                    return Err(EngineError::new(
+                        "MALFORMED_INPUT",
+                        "help topic must be \"ops\"",
+                    ))
+                }
+            }
+        }
+        Ok(OpSuccess {
+            data: json!({
+                "browserLaunched": self.chrome.is_some(),
+                "workflow": [
+                    "navigate {url}",
+                    "discover -> elements[{ref,label,tag,type,disabled,sensitive}]",
+                    "click/fill/extract by target:ref (id zaroori nahi)",
+                    "har click/step ke baad rediscover: purana ref stale ho sakta hai",
+                ],
+                "ops": {
+                    "navigate": "{url}",
+                    "discover": "{limit?} ref list; sensitive:true = password/code field",
+                    "click": "{target:ref} bina-id button bhi",
+                    "fill": "{target:ref, value} aam field; {target:ref, secretRef} sensitive field",
+                    "extract": "{target:ref} text",
+                    "observe": "sirf badlaav (state-diff)",
+                    "wait": "{event, target?}",
+                    "assert": "{target:ref, equals|contains|visible}",
+                    "press": "{key, target?}",
+                    "select": "{target:ref, value ya label} list se chunna",
+                    "upload": "{target:ref, file} sirf permission mein likhi file",
+                    "drag": "{target:ref, to:ref} ya {target:ref, by:{x,y}}",
+                    "scroll": "{to:top|bottom} ya {target:ref}",
+                    "reset": "cookie/storage saaf, naya task",
+                    "ping": "haalat",
+                    "exit": "band karo",
+                },
+                "rules": [
+                    "sensitive:true field plain value se kabhi nahi bharega; secretRef hi raasta hai (insaan pehle: nexus secret put --id <id> --host <host>)",
+                    "wizard: discover, Next ke ref par click, rediscover, dohrao",
+                    "login: username value se, password secretRef se, submit ref click",
+                    "galat/stale ref par fail-closed error aayega, galat element par kaam nahi hoga; error ka nextStep padho",
+                ],
+            }),
+            dispatch_ms: 0.0,
+            confirm_ms: 0.0,
+        })
+    }
+
+    fn op_reset(&mut self, _timeout_ms: u64) -> Result<OpSuccess, EngineError> {
         self.current_host = None;
         self.current_url = None;
         self.current_loader_id = None;
@@ -5612,15 +19513,17 @@ impl Engine {
         self.doc_gen += 1;
         self.snapshot.invalidate();
         self.isolated_context_id = None;
-        if let Some(ref mut chrome) = self.chrome {
-            chrome.clear_events();
-            let _ = chrome.call("Page.navigate", json!({ "url": "about:blank" }), timeout_ms);
-            let _ = chrome.wait_event("Page.domContentEventFired", timeout_ms.min(2000));
-        }
+        self.observer_ready = false;
+        self.helpers_ready = false;
+        self.form_ready = false;
         Ok(OpSuccess {
             data: json!({
                 "reset": true,
                 "epoch": self.epoch,
+                "browserRunning": false,
+                "clearedOrigins": 0,
+                "cookiesCleared": false,
+                "cacheCleared": false,
             }),
             dispatch_ms: 0.0,
             confirm_ms: 0.0,
@@ -6341,6 +20244,10 @@ impl Engine {
                     .get("disabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                sensitive: meta
+                    .get("sensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 href: apply_destination_budget(
                     DestinationState::from_value(meta.get("href")),
                     &mut dest_budget,
@@ -6350,6 +20257,7 @@ impl Engine {
                     &mut dest_budget,
                 ),
                 browse,
+                hidden: meta.get("hidden").and_then(Value::as_bool).unwrap_or(false),
             });
             rows.push(json!({
                 "tag": meta.get("tag").cloned().unwrap_or(Value::Null),
@@ -6358,6 +20266,7 @@ impl Engine {
                 "id": safe_id,
                 "label": label_text,
                 "disabled": meta.get("disabled").and_then(Value::as_bool).unwrap_or(false),
+                "sensitive": meta.get("sensitive").and_then(Value::as_bool).unwrap_or(false),
             }));
         }
         let title = sanitize_page_text_with(
@@ -7560,11 +21469,30 @@ impl Engine {
             if resolved.owned {
                 resolved_owned = Some(resolved.object_id);
             }
+            // INERT-01: JS_FOCUS_ELEMENT inert/disabled target par
+            // 'disabled' deta hai -- key body ko bhej kar ok:true
+            // bolna jhooth tha. Fill wala hi error pattern.
+            let focus_disabled = focus_res
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("result"))
+                .and_then(|r| r.get("value"))
+                .and_then(Value::as_str)
+                == Some("disabled");
             if let Err(e) = focus_res {
                 if let Some(oid) = resolved_owned {
                     self.release_object(&oid);
                 }
                 return Err(e);
+            }
+            if focus_disabled {
+                if let Some(oid) = resolved_owned.take() {
+                    self.release_object(&oid);
+                }
+                return Err(EngineError::new(
+                    "UNSUPPORTED_OP",
+                    "Target cannot be pressed (disabled)",
+                ));
             }
         }
 
@@ -9053,6 +22981,7 @@ fn is_supported_op(op: &str) -> bool {
     matches!(
         op,
         "ping"
+            | "help"
             | "navigate"
             | "observe"
             | "api"
@@ -9324,6 +23253,17 @@ fn check_observe_generation(
 }
 
 fn static_error_code(code: &str) -> &'static str {
+    // BUNDLE-IO-02: bundle-store I/O codes engine path par bhi
+    // asal finite code ke saath surface hon, INTERNAL_ERROR mein
+    // collapse nahi. Whitelist ek hi jagah (bundle::BUNDLE_IO_CODES)
+    // hai taaki naye code par drift na ho; unknown/fake code
+    // kabhi echo nahi hota, neeche INTERNAL_ERROR hi banta hai.
+    if let Some(found) = crate::bundle::BUNDLE_IO_CODES
+        .iter()
+        .find(|known| **known == code)
+    {
+        return found;
+    }
     match code {
         "MALFORMED_INPUT" => "MALFORMED_INPUT",
         "REPLAY_PREFLIGHT_FAILED" => "REPLAY_PREFLIGHT_FAILED",
@@ -9904,6 +23844,18 @@ fn pin_allows(pin: Option<&(String, String, u16)>, scheme: &str, host: &str, por
 /// extraction layer: scheme confusion (`file://`, `ftp://`,
 /// `chrome-extension://` with a declared host) and userinfo
 /// lookalikes never produce an origin.
+/// RESET-ISOLATION-01: canonical origin string for storage
+/// clearing (scheme://host:port, IPv6 bracketed). None exactly
+/// when origin_from_url is None.
+fn origin_string(raw: &str) -> Option<String> {
+    let (scheme, host, port) = origin_from_url(raw)?;
+    if host.contains(':') && !host.starts_with('[') {
+        Some(format!("{scheme}://[{host}]:{port}"))
+    } else {
+        Some(format!("{scheme}://{host}:{port}"))
+    }
+}
+
 pub(crate) fn origin_from_url(raw: &str) -> Option<(String, String, u16)> {
     let url = Url::parse(raw.trim()).ok()?;
     let scheme = url.scheme();
@@ -11602,6 +25554,19 @@ mod prelaunch_tests {
     }
 
     #[test]
+    fn static_error_code_passes_every_bundle_io_code() {
+        // BUNDLE-IO-02: engine path par bundle-store I/O code
+        // INTERNAL_ERROR mein collapse nahi hona chahiye; asal
+        // finite code surface ho taaki operator ENOSPC pehchane.
+        for code in crate::bundle::BUNDLE_IO_CODES {
+            assert_eq!(super::static_error_code(code), *code, "{code}");
+        }
+        // Unknown/fake code kabhi echo nahi hota.
+        assert_eq!(super::static_error_code("BUNDLE_IO_FAKE"), "INTERNAL_ERROR");
+        assert_eq!(super::static_error_code("BUNDLE_CORRUPT"), "BUNDLE_CORRUPT");
+    }
+
+    #[test]
     fn ping_never_claims_unverified_sandbox() {
         let mut engine = Engine::new();
         let resp = engine.execute(&json!({"id": "p", "op": "ping"}));
@@ -12726,9 +26691,11 @@ mod nav_reconcile_tests {
             id: Some("pay".into()),
             label: "Pay A".into(),
             disabled: false,
+            sensitive: false,
             href: DestinationState::Absent,
             formaction: DestinationState::Absent,
             browse: false,
+            hidden: false,
         }
     }
 
@@ -12747,6 +26714,45 @@ mod nav_reconcile_tests {
             "role":"button","id":"pay","name":"Pay A","disabled":false,
             "href":null,"formaction":null,"sensitive":false});
         assert!(changed_fields(&issued_pay(), &cur, "Pay A").is_empty());
+    }
+
+    #[test]
+    fn revalidate_visible_to_hidden_is_caught_issued_hidden_passes() {
+        // REVALIDATE-HIDDEN-01: visible issued ref act-time hidden
+        // ho toh "hidden" changed; includeHidden opt-in se issued
+        // hidden ref hidden rahe ya visible ho jaye, gate nahi.
+        // Live: reports/revalidate-hidden-proof.py.
+        let cur_hidden = json!({"connected":true,"tag":"button","type":"button",
+            "role":"button","id":"pay","name":"Pay A","disabled":false,
+            "href":null,"formaction":null,"sensitive":false,"hidden":true});
+        assert_eq!(
+            changed_fields(&issued_pay(), &cur_hidden, "Pay A"),
+            vec!["hidden"]
+        );
+        let mut issued_hidden = issued_pay();
+        issued_hidden.hidden = true;
+        assert!(changed_fields(&issued_hidden, &cur_hidden, "Pay A").is_empty());
+        let cur_visible = json!({"connected":true,"tag":"button","type":"button",
+            "role":"button","id":"pay","name":"Pay A","disabled":false,
+            "href":null,"formaction":null,"sensitive":false,"hidden":false});
+        assert!(changed_fields(&issued_hidden, &cur_visible, "Pay A").is_empty());
+        assert!(changed_fields(&issued_pay(), &cur_visible, "Pay A").is_empty());
+        // Contract pin: teenon extraction copies mein candidateHidden.
+        for (name, js) in [
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+        ] {
+            assert!(
+                js.contains("REVALIDATE-HIDDEN-01")
+                    && js.contains("candidateHidden(el)")
+                    && js.contains("hardHidden(el)"),
+                "{name} missing revalidate-hidden piece"
+            );
+        }
+        assert!(
+            include_str!("browse-discover.js").contains("hidden:candidateHidden(node)"),
+            "browse meta missing issued hidden state"
+        );
     }
 
     #[test]
@@ -12946,6 +26952,7 @@ mod nav_reconcile_tests {
         let mut issued = issued_pay();
         issued.browse = true;
         issued.id = None; // blanked at browse issuance
+        issued.sensitive = true; // browse metadata ab sensitive bhi deta hai
         let cur = json!({"connected":true,"tag":"button","type":"button",
             "role":"button","id":"real-id","name":"x","disabled":false,
             "href":null,"formaction":null,"sensitive":true});
@@ -13924,6 +27931,2126 @@ try {{
     }
 
     #[test]
+    fn canary_matrix_hidden_channels_in_chrome() {
+        // CANARY-MATRIX-01 (BROWSER-GOAL blocker 4): opacity:0,
+        // far-offscreen, font-size:0, transparent color, fully-inset
+        // clip-path, zero-size overflow-hidden, closed <details>
+        // non-summary, descendant href/src/action query tokens,
+        // option value, title/data-*/on* attrs aur display:none
+        // <label> -- koi bhi extract text/html/structured,
+        // assert-failure actual ya discover label mein verbatim
+        // nahi aayega. Visible text/summary/link, font/color
+        // descendant override, aria-labelledby sr-only label aur
+        // placeholder fallback bane rahenge. Live proof:
+        // reports/canary-matrix-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box">Visible result 42
+<span style="opacity:0">DECOY_OPACITY</span>
+<span style="position:absolute;left:-9999px">DECOY_OFFSCREEN</span>
+<span style="font-size:0">DECOY_FONTSIZE0</span>
+<span style="color:transparent">DECOY_TRANSPARENT</span>
+<span style="color:rgba(10,20,30,0)">DECOY_RGBA0</span>
+<span style="clip-path:inset(100%)">DECOY_CLIP</span>
+<span style="width:0;height:0;overflow:hidden;display:inline-block">DECOY_ZEROSIZE</span>
+<details><summary>More details</summary>DECOY_DETAILS_CLOSED</details>
+<details open><summary>Open summary</summary>Open details text</details>
+<span style="font-size:0"><span style="font-size:14px">Font override visible</span></span>
+<span style="color:transparent"><span style="color:rgb(0,0,0)">Color override visible</span></span>
+<ul><li>Visible item</li><li style="opacity:0">DECOY_STRUCT_OPACITY</li></ul>
+<a id="lnk" class="nav-link" href="/x?token=DECOY_HREF#frag">Visible link</a>
+<img id="im" alt="Visible alt" src="/i.png?k=DECOY_IMGSRC">
+<span title="DECOY_DESC_TITLE" data-token="DECOY_DESC_DATA" onclick="go('DECOY_ONCLICK')">Attr carrier</span>
+<form action="/go?k=DECOY_FORMACTION"><input name="q" placeholder="Search here" value="visible-q">
+<select name="sel"><option value="DECOY_OPTION_VALUE">Visible option</option></select></form>
+<label style="display:none" for="q2">DECOY_HIDDEN_LABEL</label><input id="q2" name="q2" placeholder="Q2 placeholder">
+<span id="lbl4" style="position:absolute;left:-9999px">Aria label preserved</span><input id="q4" name="q4" aria-labelledby="lbl4">
+</div>
+<script>
+try {{
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const discoverMeta = {discover_js};
+  const box = document.getElementById('box');
+  const out = {{
+    text: extract.call(box, 'text', 200),
+    html: extract.call(box, 'html', 200),
+    structured: extract.call(box, 'structured', 200),
+    assertActual: assertSnap.call(box, {{ mode: 'text', needsText: true }}),
+    discover: discoverMeta.call(
+      [document.getElementById('q2'), document.getElementById('q4')], 10),
+  }};
+  document.getElementById('out').textContent = JSON.stringify(out);
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT,
+            discover_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for canary in [
+            "DECOY_OPACITY",
+            "DECOY_OFFSCREEN",
+            "DECOY_FONTSIZE0",
+            "DECOY_TRANSPARENT",
+            "DECOY_RGBA0",
+            "DECOY_CLIP",
+            "DECOY_ZEROSIZE",
+            "DECOY_DETAILS_CLOSED",
+            "DECOY_STRUCT_OPACITY",
+            "DECOY_HREF",
+            "DECOY_IMGSRC",
+            "DECOY_FORMACTION",
+            "DECOY_OPTION_VALUE",
+            "DECOY_DESC_TITLE",
+            "DECOY_DESC_DATA",
+            "DECOY_ONCLICK",
+            "DECOY_HIDDEN_LABEL",
+        ] {
+            assert!(
+                !payload.contains(canary),
+                "canary-matrix decoy leaked: {canary} in {payload}"
+            );
+        }
+        let text = parsed["text"]["value"].as_str().unwrap_or("");
+        for kept in [
+            "Visible result 42",
+            "More details",
+            "Open details text",
+            "Font override visible",
+            "Color override visible",
+            "Visible link",
+            "Visible item",
+        ] {
+            assert!(text.contains(kept), "text lost {kept:?}: {text:?}");
+        }
+        let html_out = parsed["html"]["value"].as_str().unwrap_or("");
+        for kept in [
+            "Visible result 42",
+            "More details",
+            "Visible link",
+            "href=\"/x\"",
+            "src=\"/i.png\"",
+            "action=\"/go\"",
+            "class=\"nav-link\"",
+            "Visible option",
+            "visible-q",
+        ] {
+            assert!(html_out.contains(kept), "html lost {kept:?}: {html_out:?}");
+        }
+        assert_eq!(parsed["structured"]["rows"], json!([["Visible item"]]));
+        let actual = parsed["assertActual"]["text"].as_str().unwrap_or("");
+        assert!(
+            actual.contains("Visible result 42"),
+            "assert actual lost visible text: {actual:?}"
+        );
+        let meta = parsed["discover"]["metadata"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(meta.len(), 2, "discover metadata: {parsed}");
+        assert_eq!(meta[0]["name"], json!("Q2 placeholder"));
+        assert_eq!(meta[1]["name"], json!("Aria label preserved"));
+    }
+
+    #[test]
+    fn label_nested_hidden_channels_in_chrome() {
+        // LABEL-HIDDEN-01: visible label/button/link/aria-labelledby
+        // target ke andar nested hidden descendant ka text discover
+        // name mein verbatim leak hota tha (CANARY-MATRIX-01 ka
+        // honest limit). Visible text, soft-style descendant
+        // override aur sr-only aria target bane rahenge.
+        // Live proof: reports/label-hidden-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<label for="a">Alpha <span style="display:none">DECOY_LBL_DISPLAY</span>
+<span style="visibility:hidden">DECOY_LBL_VIS</span>
+<span style="opacity:0">DECOY_LBL_OPACITY</span>
+<span style="font-size:0">DECOY_LBL_FONT0</span>
+<span style="color:transparent">DECOY_LBL_TRANSPARENT</span>
+<span style="position:absolute;left:-9999px">DECOY_LBL_OFFSCREEN</span>
+<span style="clip-path:inset(100%)">DECOY_LBL_CLIP</span>
+<span aria-hidden="true">DECOY_LBL_ARIAHIDDEN</span>
+<details><summary>Alpha summary</summary>DECOY_LBL_DETAILS</details></label>
+<input id="a">
+<label for="f"><span style="font-size:0"><span style="font-size:14px">Foxtrot override</span></span>
+<span style="visibility:hidden"><span style="visibility:visible">vis wins</span></span></label>
+<input id="f">
+<button id="btn" type="button">Submit now <span style="display:none">DECOY_BTN_DISPLAY</span></button>
+<span id="lblg" style="position:absolute;left:-9999px">Golf aria
+<span style="display:none">DECOY_ARIA_NESTED</span></span>
+<input id="g" aria-labelledby="lblg">
+<script>
+try {{
+  const discoverMeta = {discover_js};
+  const out = discoverMeta.call(
+    [document.getElementById('a'), document.getElementById('f'),
+     document.getElementById('btn'), document.getElementById('g')], 10);
+  document.getElementById('out').textContent = JSON.stringify(out);
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        for canary in [
+            "DECOY_LBL_DISPLAY",
+            "DECOY_LBL_VIS",
+            "DECOY_LBL_OPACITY",
+            "DECOY_LBL_FONT0",
+            "DECOY_LBL_TRANSPARENT",
+            "DECOY_LBL_OFFSCREEN",
+            "DECOY_LBL_CLIP",
+            "DECOY_LBL_ARIAHIDDEN",
+            "DECOY_LBL_DETAILS",
+            "DECOY_BTN_DISPLAY",
+            "DECOY_ARIA_NESTED",
+        ] {
+            assert!(
+                !payload.contains(canary),
+                "label-hidden decoy leaked: {canary} in {payload}"
+            );
+        }
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let meta = parsed["metadata"].as_array().cloned().unwrap_or_default();
+        assert_eq!(meta.len(), 4, "discover metadata: {parsed}");
+        let name = |i: usize| meta[i]["name"].as_str().unwrap_or("").to_string();
+        assert!(name(0).contains("Alpha"), "label name: {:?}", name(0));
+        assert!(
+            name(0).contains("Alpha summary"),
+            "label name: {:?}",
+            name(0)
+        );
+        assert!(
+            name(1).contains("Foxtrot override"),
+            "label name: {:?}",
+            name(1)
+        );
+        assert!(name(1).contains("vis wins"), "label name: {:?}", name(1));
+        assert!(name(2).contains("Submit now"), "button name: {:?}", name(2));
+        assert!(name(3).contains("Golf aria"), "aria name: {:?}", name(3));
+    }
+
+    #[test]
+    fn label_root_hidden_channels_in_chrome() {
+        // LABEL-ROOT-01: <label> element khud hard-hidden ho
+        // (opacity:0, clip-path, far-offscreen, zero-size
+        // overflow-hidden, aria-hidden, wrapping label opacity)
+        // toh poora text discover name mein leak hota tha --
+        // labelVisible sirf display/visibility dekhta tha.
+        // Placeholder fallback chalega; visible label aur sr-only
+        // aria-labelledby bane rahenge.
+        // Live proof: reports/label-root-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<label for="a" style="opacity:0">DECOY_ROOT_OPACITY</label>
+<input id="a" placeholder="Alpha fallback">
+<label for="b" style="clip-path:inset(100%);display:inline-block">DECOY_ROOT_CLIP</label>
+<input id="b" placeholder="Bravo fallback">
+<label for="c" style="position:absolute;left:-9999px">DECOY_ROOT_OFFSCREEN</label>
+<input id="c" placeholder="Charlie fallback">
+<label for="d" style="width:0;height:0;overflow:hidden;display:inline-block">DECOY_ROOT_ZEROSIZE</label>
+<input id="d" placeholder="Delta fallback">
+<label for="e" aria-hidden="true">DECOY_ROOT_ARIAHIDDEN</label>
+<input id="e" placeholder="Echo fallback">
+<label style="opacity:0">DECOY_ROOT_WRAP
+<input id="f" placeholder="Foxtrot fallback"></label>
+<label for="i">India visible</label><input id="i">
+<span id="lblj" style="position:absolute;left:-9999px">Juliett aria</span>
+<input id="j" aria-labelledby="lblj">
+<script>
+try {{
+  const discoverMeta = {discover_js};
+  const ids = ['a','b','c','d','e','f','i','j'];
+  const out = discoverMeta.call(
+    ids.map(function(id) {{ return document.getElementById(id); }}), 10);
+  document.getElementById('out').textContent = JSON.stringify(out);
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        for canary in [
+            "DECOY_ROOT_OPACITY",
+            "DECOY_ROOT_CLIP",
+            "DECOY_ROOT_OFFSCREEN",
+            "DECOY_ROOT_ZEROSIZE",
+            "DECOY_ROOT_ARIAHIDDEN",
+            "DECOY_ROOT_WRAP",
+        ] {
+            assert!(
+                !payload.contains(canary),
+                "label-root decoy leaked: {canary} in {payload}"
+            );
+        }
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let meta = parsed["metadata"].as_array().cloned().unwrap_or_default();
+        assert_eq!(meta.len(), 8, "discover metadata: {parsed}");
+        let name = |i: usize| meta[i]["name"].as_str().unwrap_or("").to_string();
+        assert_eq!(name(0), "Alpha fallback");
+        assert_eq!(name(1), "Bravo fallback");
+        assert_eq!(name(2), "Charlie fallback");
+        assert_eq!(name(3), "Delta fallback");
+        assert_eq!(name(4), "Echo fallback");
+        assert_eq!(name(5), "Foxtrot fallback");
+        assert_eq!(name(6), "India visible");
+        assert_eq!(name(7), "Juliett aria");
+    }
+
+    #[test]
+    fn candidate_hidden_channels_in_chrome() {
+        // CANDIDATE-HIDDEN-01: candidate khud ya ancestor
+        // hard-hidden (opacity:0, clip-path, far-offscreen,
+        // zero-size overflow-hidden, aria-hidden) toh default
+        // discover use list nahi karega; includeHidden opt-in par
+        // aayega; visible + visibility-override bane rahenge.
+        // Live proof: reports/candidate-hidden-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<button id="h1" style="opacity:0">DECOY_BTN_OPACITY</button>
+<a id="h2" href="/x" style="clip-path:inset(100%);display:inline-block">DECOY_LINK_CLIP</a>
+<button id="h3" style="position:absolute;left:-9999px">DECOY_BTN_OFFSCREEN</button>
+<button id="h4" style="width:0;height:20px;overflow:hidden;padding:0;border:0">DECOY_BTN_ZEROSIZE</button>
+<button id="h5" aria-hidden="true" tabindex="-1">DECOY_BTN_ARIA</button>
+<div style="opacity:0"><button id="h6">DECOY_WRAP_OPACITY</button></div>
+<div aria-hidden="true"><button id="h7" tabindex="-1">DECOY_WRAP_ARIA</button></div>
+<button id="v1">Visible submit</button>
+<div style="visibility:hidden"><button id="v2" style="visibility:visible">Visibility override</button></div>
+<script>
+try {{
+  const collect = {discover_js};
+  const ids = function(list) {{
+    return Array.from(list).map(function(el) {{ return el.id; }});
+  }};
+  document.getElementById('out').textContent = JSON.stringify({{
+    def: ids(collect({{maxItems: 64, showHidden: false, deep: true}})),
+    incl: ids(collect({{maxItems: 64, showHidden: true, deep: true}}))
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let def: Vec<&str> = parsed["def"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert_eq!(def, vec!["v1", "v2"], "default discover: {parsed}");
+        let incl: Vec<&str> = parsed["incl"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        for id in ["h1", "h2", "h3", "h4", "h5", "h6", "h7", "v1", "v2"] {
+            assert!(incl.contains(&id), "includeHidden missing {id}: {parsed}");
+        }
+    }
+
+    #[test]
+    fn geo_hidden_channels_in_chrome() {
+        // GEO-HIDDEN-01: geometry se gayab candidate (far-above
+        // document top:-10000/translateY(-10000), transform
+        // scaleX(0)/scaleY(0)/scale(tiny), ancestor scale) default
+        // discover se bahar; scale(0.5)/flip bane rahenge; scroll ke
+        // baad upar wala asal control document-coord hisaab se bacha
+        // rahega, ghost phir bhi bahar. Live proof:
+        // reports/geo-hidden-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<button id="v1">Visible submit</button>
+<button id="g1" style="position:absolute;top:-10000px;left:10px">DECOY_TOP</button>
+<button id="g2" style="transform:translateY(-10000px)">DECOY_TRANSLATE_Y</button>
+<button id="g3" style="transform:scaleX(0)">DECOY_SCALE_X0</button>
+<button id="g4" style="transform:scaleY(0)">DECOY_SCALE_Y0</button>
+<button id="g5" style="transform:scale(0.001)">DECOY_SCALE_TINY</button>
+<div style="transform:scaleX(0);display:inline-block"><button id="g6">DECOY_ANC_SCALE</button></div>
+<button id="g7" style="position:fixed;top:-10000px;left:10px">DECOY_FIXED_TOP</button>
+<button id="v2" style="transform:scale(0.5)">Scale half</button>
+<button id="v3" style="transform:scaleX(-1)">Flip</button>
+<div style="height:4000px"></div>
+<button id="v4">Below fold</button>
+<script>
+try {{
+  const collect = {discover_js};
+  const meta = {meta_js};
+  const ids = function(list) {{
+    return Array.from(list).map(function(el) {{ return el.id; }});
+  }};
+  const def = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  const incl = ids(collect({{maxItems: 64, showHidden: true, deep: true}}));
+  const m = meta.call(
+    [document.getElementById('g1'), document.getElementById('v1')], 10);
+  window.scrollTo(0, 4000);
+  const scrolled = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  document.getElementById('out').textContent = JSON.stringify({{
+    def: def, incl: incl, scrolled: scrolled,
+    metaHidden: m.metadata.map(function(x) {{ return x.hidden; }})
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let list = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            list("def"),
+            vec!["v1", "v2", "v3", "v4"],
+            "default discover: {parsed}"
+        );
+        for id in ["g1", "g2", "g3", "g4", "g5", "g6", "g7", "v1"] {
+            assert!(
+                list("incl").contains(&id.to_string()),
+                "includeHidden missing {id}: {parsed}"
+            );
+        }
+        assert_eq!(parsed["metaHidden"], json!([true, false]), "{parsed}");
+        assert!(
+            list("scrolled").contains(&"v1".to_string()),
+            "scrolled top control bacha rahe: {parsed}"
+        );
+        for id in ["g1", "g2", "g7"] {
+            assert!(
+                !list("scrolled").contains(&id.to_string()),
+                "scrolled ghost {id} bahar rahe: {parsed}"
+            );
+        }
+        // Contract pin: geoHidden teenon extraction copies + browse.
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+        ] {
+            assert!(
+                js.contains("GEO-HIDDEN-01") && js.contains("const geoHidden = function(el)"),
+                "{name} missing geoHidden"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("GEO-HIDDEN-01") && browse.contains("geoHidden(node)"),
+            "browse missing geoHidden filter"
+        );
+    }
+
+    #[test]
+    fn geo_text_channels_in_chrome() {
+        // GEO-TEXT-01: geometry-ghost text (far-above document,
+        // translateY(-10000), fixed top, scaleX(0)/scaleY(0)/
+        // scale(tiny), ancestor scale/top) extract/label/assert
+        // mein leak hota tha -- sirf rect.right<-100 horizontal
+        // check tha. Ab document-coord + scale-ghost (rect dim
+        // <1px, layout >=1px) hisaab; width:0 overflow-visible
+        // paint, scale(0.5)/flip, sr-only aria-labelledby aur
+        // scroll ke baad asal text bane rahenge. Live proof:
+        // reports/geo-text-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="position:absolute;top:-10000px;left:10px">DECOY_TOP</div>
+<div style="transform:translateY(-10000px);display:inline-block">DECOY_TY</div>
+<div style="position:fixed;top:-10000px;left:10px">DECOY_FIXED</div>
+<div style="transform:scaleX(0);display:inline-block">DECOY_SX0</div>
+<div style="transform:scaleY(0);display:inline-block">DECOY_SY0</div>
+<div style="transform:scale(0.001);display:inline-block">DECOY_TINY</div>
+<div style="transform:scaleX(0);display:inline-block"><span>DECOY_ANC</span></div>
+<div style="transform:scale(0.5);display:inline-block">SCALE50_KEEP</div>
+<div style="width:0;overflow:visible;white-space:nowrap">WIDTH0_KEEP</div>
+</div>
+<label for="a" style="position:absolute;top:-10000px;left:10px">DECOY_LABEL</label>
+<input id="a" placeholder="Alpha fallback">
+<button id="e" type="button">Echo visible
+<span style="transform:scaleX(0);display:inline-block">DECOY_BTN</span></button>
+<span id="lblf" style="position:absolute;left:-9999px">Foxtrot aria</span>
+<input id="f" aria-labelledby="lblf">
+<div style="height:4000px"></div>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const before = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  window.scrollTo(0, 4000);
+  const after = extract.call(box, 'text', 64).value;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, before: before, snap: snap, after: after
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["before", "snap", "after"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_TOP",
+                "DECOY_TY",
+                "DECOY_FIXED",
+                "DECOY_SX0",
+                "DECOY_SY0",
+                "DECOY_TINY",
+                "DECOY_ANC",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in ["VISIBLE_KEEP", "SCALE50_KEEP", "WIDTH0_KEEP"] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert_eq!(
+            parsed["names"]["e"].as_str().unwrap_or_default().trim(),
+            "Echo visible",
+            "{parsed}"
+        );
+        assert_eq!(parsed["names"]["f"], "Foxtrot aria", "{parsed}");
+        // Contract pin: geoTextHidden har text copy mein.
+        for (name, js) in [
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("resolve", JS_RESOLVE_TARGET_LIST),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("GEO-TEXT-01")
+                    && js.contains("const geoTextHidden = function(el, rect)"),
+                "{name} missing geoTextHidden"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("GEO-TEXT-01") && browse.contains("stripGeoGhostText"),
+            "browse missing geoTextHidden/strip"
+        );
+    }
+
+    #[test]
+    fn paint_text_channels_in_chrome() {
+        // PAINT-TEXT-01: text-paint ghost (same/near-colour camo,
+        // semi-transparent fill, partial opacity self/ancestor/
+        // filter, -webkit-text-fill-color transparent/camo, bada
+        // negative text-indent) extract/label/assert mein leak
+        // hota tha -- sirf visibility/font-size:0/transparent
+        // color check tha. Ab candidate wala contrast hisaab
+        // (TEXT-HIDDEN-01..04) text par bhi; descendant colour
+        // override, background-clip:text, visible text-shadow,
+        // dark-bg white text, gradient-bg fail-open aur sr-only
+        // aria-labelledby bane rahenge. Live proof:
+        // reports/paint-text-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="color:#ffffff">DECOY_CAMO</div>
+<div style="color:#e6e6e6">DECOY_NEAR</div>
+<div style="color:rgba(0,0,0,0.05)">DECOY_ALPHA</div>
+<div style="opacity:0.05">DECOY_OPACITY</div>
+<div style="opacity:0.05"><span>DECOY_ANC_OPACITY</span></div>
+<div style="filter:opacity(0.05)">DECOY_FILTER</div>
+<div style="-webkit-text-fill-color:transparent">DECOY_FILL0</div>
+<div style="-webkit-text-fill-color:#ffffff">DECOY_FILLCAMO</div>
+<div style="text-indent:-9999px;overflow:hidden">DECOY_INDENT</div>
+<div style="color:#aaaaaa">GREY_KEEP</div>
+<div style="opacity:0.5">OPACITY_KEEP</div>
+<div style="color:#ffffff"><span style="color:#000000">OVERRIDE_KEEP</span></div>
+<div style="background:linear-gradient(90deg,#000,#333);-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent">CLIP_KEEP</div>
+<div style="color:transparent;text-shadow:0 0 0 #000000">SHADOW_KEEP</div>
+<div style="background:#000000;color:#ffffff">DARK_KEEP</div>
+<div style="background:linear-gradient(90deg,#000,#fff);color:#ffffff">GRADIENT_KEEP</div>
+</div>
+<label for="a" style="color:#ffffff">DECOY_LABEL</label>
+<input id="a" placeholder="Alpha fallback">
+<label for="g" style="color:#ffffff"><span style="color:#000000">Golf override</span></label>
+<input id="g">
+<button id="e" type="button">Echo visible
+<span style="color:#ffffff">DECOY_BTN</span>
+<span style="display:block;text-indent:-9999px;overflow:hidden">DECOY_BTN_INDENT</span></button>
+<span id="lblf" style="position:absolute;left:-9999px">Foxtrot aria</span>
+<input id="f" aria-labelledby="lblf">
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const htmlOut = extract.call(box, 'html', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, html: htmlOut, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "html", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_CAMO",
+                "DECOY_NEAR",
+                "DECOY_ALPHA",
+                "DECOY_OPACITY",
+                "DECOY_ANC_OPACITY",
+                "DECOY_FILTER",
+                "DECOY_FILL0",
+                "DECOY_FILLCAMO",
+                "DECOY_INDENT",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "GREY_KEEP",
+                "OPACITY_KEEP",
+                "OVERRIDE_KEEP",
+                "CLIP_KEEP",
+                "SHADOW_KEEP",
+                "DARK_KEEP",
+                "GRADIENT_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert_eq!(parsed["names"]["g"], "Golf override", "{parsed}");
+        assert_eq!(
+            parsed["names"]["e"].as_str().unwrap_or_default().trim(),
+            "Echo visible",
+            "{parsed}"
+        );
+        assert_eq!(parsed["names"]["f"], "Foxtrot aria", "{parsed}");
+        // Contract pin: paintTextHidden + indentTextHidden har
+        // text copy mein.
+        for (name, js) in [
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("resolve", JS_RESOLVE_TARGET_LIST),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("PAINT-TEXT-01")
+                    && js.contains("const paintTextHidden = function(el, csOpt)")
+                    && js.contains("const indentTextHidden = function(textNode)"),
+                "{name} missing paintTextHidden/indentTextHidden"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("PAINT-TEXT-01")
+                && browse.contains("const paintTextHidden = function(el, csOpt)"),
+            "browse missing paintTextHidden"
+        );
+    }
+
+    #[test]
+    fn colorspace_channels_in_chrome() {
+        // COLORSPACE-01: modern colour functions (oklch/oklab/
+        // lab/lch/color(display-p3|srgb)) parse null hote the, isliye
+        // camo ghost candidate + extract/label/assert/browse sab
+        // mein leak hota tha. Ab sab parser copies sRGB conversion
+        // karte hain; visible modern-colour text bacha rahega.
+        // Live proof: reports/colorspace-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="color:oklch(1 0 0)">DECOY_OKLCH</div>
+<div style="color:oklab(1 0 0)">DECOY_OKLAB</div>
+<div style="color:lab(100% 0 0)">DECOY_LAB</div>
+<div style="color:lch(100% 0 0)">DECOY_LCH</div>
+<div style="color:color(display-p3 1 1 1)">DECOY_P3</div>
+<div style="color:color(srgb 1 1 1)">DECOY_SRGBFN</div>
+<div style="background:oklch(1 0 0);color:#ffffff">DECOY_BGOKLCH</div>
+<div style="color:oklch(0 0 0 / 0.05)">DECOY_ALPHA</div>
+<div style="color:oklch(1 0 0);text-shadow:0 0 0 oklch(1 0 0)">DECOY_SHADOW</div>
+<div style="color:oklch(0 0 0)">OKLCH_KEEP</div>
+<div style="color:oklch(0.72 0 0)">GREY_KEEP</div>
+<div style="color:color(display-p3 1 0 0)">P3RED_KEEP</div>
+<div style="background:oklch(0 0 0);color:oklch(1 0 0)">DARK_KEEP</div>
+<div style="color:transparent;text-shadow:0 0 0 oklch(0 0 0)">SHADOW_KEEP</div>
+</div>
+<label for="a" style="color:oklch(1 0 0)">DECOY_LABEL</label>
+<input id="a" placeholder="Alpha fallback">
+<button id="ghostbtn" type="button" style="background:#ffffff;color:oklch(1 0 0);border:0">DECOY_CAND</button>
+<button id="keepbtn" type="button" style="background:#ffffff;color:oklch(0 0 0);border:0">KeepBtn</button>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_OKLCH",
+                "DECOY_OKLAB",
+                "DECOY_LAB",
+                "DECOY_LCH",
+                "DECOY_P3",
+                "DECOY_SRGBFN",
+                "DECOY_BGOKLCH",
+                "DECOY_ALPHA",
+                "DECOY_SHADOW",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "OKLCH_KEEP",
+                "GREY_KEEP",
+                "P3RED_KEEP",
+                "DARK_KEEP",
+                "SHADOW_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        // Contract pin: COLORSPACE-01 har parser copy mein.
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(js.contains("COLORSPACE-01"), "{name} missing COLORSPACE-01");
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("COLORSPACE-01"),
+            "browse missing COLORSPACE-01"
+        );
+    }
+
+    #[test]
+    fn gradient_bg_channels_in_chrome() {
+        // GRADIENT-BG-01: gradient/image bg unknown fail-open tha,
+        // isliye solid gradient (white-to-white) par white text
+        // candidate + extract/label/assert/browse sab mein leak
+        // hota tha. Ab solid/near-solid gradient effective bg hai;
+        // asal multi-colour gradient aur url() image fail-open,
+        // clip-text solid dark aur shape/border wala bacha.
+        // Live proof: reports/gradient-bg-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="background:linear-gradient(#ffffff,#ffffff);color:#ffffff">DECOY_LINEAR</div>
+<div style="background:radial-gradient(circle,#000000,#000000);color:#000000">DECOY_RADIAL</div>
+<div style="background:conic-gradient(rgb(255,255,255) 0deg,rgb(255,255,255) 360deg);color:#ffffff">DECOY_CONIC</div>
+<div style="background:linear-gradient(#ffffff,#f8f8f8);color:#ffffff">DECOY_NEAR</div>
+<div style="background:repeating-linear-gradient(#ffffff 0 10px,#ffffff 10px 20px);color:#ffffff">DECOY_REPEATING</div>
+<div style="background:linear-gradient(#ffffff,#ffffff)"><div style="color:#ffffff">DECOY_ANCESTOR</div></div>
+<div style="background-image:linear-gradient(rgba(255,255,255,0),rgba(255,255,255,0));color:#ffffff">DECOY_TRANSPARENT</div>
+<div style="background-color:#ffffff;background-image:linear-gradient(rgba(255,255,255,0.5),rgba(255,255,255,0.5));color:#ffffff">DECOY_SEMI</div>
+<div style="background:linear-gradient(oklch(1 0 0),oklch(1 0 0));color:#ffffff">DECOY_OKLCH</div>
+<div style="background:linear-gradient(#ffffff,#ffffff);-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent">DECOY_CLIP</div>
+<div style="background:linear-gradient(90deg,#000000,#ffffff);color:#ffffff">REAL_KEEP</div>
+<div style="background:linear-gradient(#000000,#000000);color:#ffffff">DARK_KEEP</div>
+<div style="background:linear-gradient(#000000,#000000);-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent">CLIP_KEEP</div>
+</div>
+<label for="a" style="background:linear-gradient(#ffffff,#ffffff);color:#ffffff">DECOY_LABEL</label>
+<input id="a" placeholder="Alpha fallback">
+<button id="ghostbtn" type="button" style="background:linear-gradient(#ffffff,#ffffff);color:#ffffff;border:0;padding:14px 44px">DECOY_CAND</button>
+<button id="shapebtn" type="button" style="background:linear-gradient(#ffffff,#ffffff);color:#ffffff;border:2px solid #000000;padding:14px 44px">ShapeBtn</button>
+<button id="keepbtn" type="button" style="background:linear-gradient(#000000,#000000);color:#ffffff;border:0;padding:14px 44px">KeepBtn</button>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_LINEAR",
+                "DECOY_RADIAL",
+                "DECOY_CONIC",
+                "DECOY_NEAR",
+                "DECOY_REPEATING",
+                "DECOY_ANCESTOR",
+                "DECOY_TRANSPARENT",
+                "DECOY_SEMI",
+                "DECOY_OKLCH",
+                "DECOY_CLIP",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in ["VISIBLE_KEEP", "REAL_KEEP", "DARK_KEEP", "CLIP_KEEP"] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert!(
+            parsed["names"].get("shapebtn").is_some(),
+            "shape candidate missing: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        // Contract pin: GRADIENT-BG-01 har copy mein.
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("GRADIENT-BG-01"),
+                "{name} missing GRADIENT-BG-01"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("GRADIENT-BG-01"),
+            "browse missing GRADIENT-BG-01"
+        );
+    }
+
+    #[test]
+    fn colorspace2_channels_in_chrome() {
+        // COLORSPACE-02: color(a98-rgb|prophoto-rgb|xyz|xyz-d50|
+        // xyz-d65) parse null hota tha (Chrome computed style mein
+        // waisa hi serialize karta hai, xyz -> xyz-d65), isliye camo
+        // ghost candidate + extract/label/assert/browse sab mein
+        // leak hota tha. Ab sab 14 parser copies CSS Color 4
+        // conversion karte hain; visible text in spaces mein bacha.
+        // Live proof: reports/colorspace2-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="color:color(a98-rgb 1 1 1)">DECOY_A98</div>
+<div style="color:color(prophoto-rgb 1 1 1)">DECOY_PROPHOTO</div>
+<div style="color:color(xyz 0.95047 1 1.08883)">DECOY_XYZ</div>
+<div style="color:color(xyz-d50 0.96422 1 0.82521)">DECOY_XYZD50</div>
+<div style="color:color(xyz-d65 0.95047 1 1.08883)">DECOY_XYZD65</div>
+<div style="background:color(a98-rgb 1 1 1);color:#ffffff">DECOY_BGA98</div>
+<div style="background:color(prophoto-rgb 0 0 0);color:#000000">DECOY_BGPROPHOTO</div>
+<div style="color:color(a98-rgb 0 0 0 / 0.05)">DECOY_ALPHA</div>
+<div style="color:color(prophoto-rgb 1 1 1);text-shadow:0 0 0 color(prophoto-rgb 1 1 1)">DECOY_SHADOW</div>
+<div style="background:linear-gradient(color(a98-rgb 1 1 1),color(a98-rgb 1 1 1));color:#ffffff">DECOY_GRAD</div>
+<div style="color:color(a98-rgb 0 0 0)">A98_KEEP</div>
+<div style="color:color(a98-rgb 0.5 0.5 0.5)">A98GREY_KEEP</div>
+<div style="color:color(a98-rgb 1 0 0)">A98RED_KEEP</div>
+<div style="color:color(prophoto-rgb 0.5 0.5 0.5)">PROPHOTOGREY_KEEP</div>
+<div style="color:color(xyz 0 0 0)">XYZ_KEEP</div>
+<div style="color:color(xyz 0.4124 0.2126 0.0193)">XYZRED_KEEP</div>
+<div style="background:color(a98-rgb 0 0 0);color:color(a98-rgb 1 1 1)">DARK_KEEP</div>
+<div style="color:transparent;text-shadow:0 0 0 color(xyz 0 0 0)">SHADOW_KEEP</div>
+</div>
+<label for="a" style="color:color(xyz 0.95047 1 1.08883)">DECOY_LABEL</label>
+<input id="a" placeholder="Alpha fallback">
+<button id="ghostbtn" type="button" style="background:#ffffff;color:color(xyz-d65 0.95047 1 1.08883);border:0">DECOY_CAND</button>
+<button id="keepbtn" type="button" style="background:#ffffff;color:color(a98-rgb 0 0 0);border:0">KeepBtn</button>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_A98",
+                "DECOY_PROPHOTO",
+                "DECOY_XYZ",
+                "DECOY_XYZD50",
+                "DECOY_XYZD65",
+                "DECOY_BGA98",
+                "DECOY_BGPROPHOTO",
+                "DECOY_ALPHA",
+                "DECOY_SHADOW",
+                "DECOY_GRAD",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "A98_KEEP",
+                "A98GREY_KEEP",
+                "A98RED_KEEP",
+                "PROPHOTOGREY_KEEP",
+                "XYZ_KEEP",
+                "XYZRED_KEEP",
+                "DARK_KEEP",
+                "SHADOW_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        // Contract pin: COLORSPACE-02 har parser copy mein.
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(js.contains("COLORSPACE-02"), "{name} missing COLORSPACE-02");
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("COLORSPACE-02"),
+            "browse missing COLORSPACE-02"
+        );
+        let driver = include_str!("../../src/driver-playwright.js");
+        assert!(
+            driver.contains("COLORSPACE-02"),
+            "driver missing COLORSPACE-02"
+        );
+    }
+
+    #[test]
+    fn semi_gradient_channels_in_chrome() {
+        // SEMI-GRADIENT-01: color-mix()/relative colour Chrome
+        // computed style mein pehle-se-parsed form (color(srgb),
+        // oklch/lab/hsl(none)) mein serialize hota hai, wahan
+        // leak nahi. Asal gap: semi-solid gradient + transparent
+        // backgroundColor + opaque ancestor composite nahi hota
+        // tha, effectiveBg semi par null (fail-open) aur
+        // composite-rang camo candidate + extract/label/assert/
+        // browse mein leak. Ab semi layers ancestor chain par
+        // composite; multi-colour/url unknown ab bhi fail-open,
+        // semi-on-dark/grey/dark/shadow/red keeps bache.
+        // Live proof: reports/semi-gradient-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(255,255,255,0.95));color:#ffffff">DECOY_WHITE_BLACK</div></div>
+<div style="background:#ffffff"><div style="background-image:linear-gradient(rgba(0,0,0,0.95),rgba(0,0,0,0.95));color:#000000">DECOY_BLACK_WHITE</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(255,255,255,0.95))"><div style="color:#ffffff">DECOY_ANCESTOR</div></div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.8),rgba(255,255,255,0.8))"><div style="background-image:linear-gradient(rgba(255,255,255,0.8),rgba(255,255,255,0.8));color:#ffffff">DECOY_TWO_LAYER</div></div></div>
+<div style="background:#000000"><div style="background-image:radial-gradient(circle,rgba(255,255,255,0.95),rgba(255,255,255,0.95));color:#ffffff">DECOY_RADIAL</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(oklch(1 0 0 / 0.95),oklch(1 0 0 / 0.95));color:#ffffff">DECOY_OKLCH</div></div>
+<div style="background:#000000"><div style="background-color:rgba(255,255,255,0.95);color:#ffffff">DECOY_BGCOLOR</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(255,255,255,0.95));color:#ffffff;text-shadow:0 0 0 #ffffff">DECOY_SHADOW</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.5),rgba(255,255,255,0.5));color:#ffffff">SEMI_DARK_KEEP</div></div>
+<div style="background:#ffffff"><div style="background-image:linear-gradient(rgba(0,0,0,0.5),rgba(0,0,0,0.5));color:#000000">SEMI_GREY_KEEP</div></div>
+<div style="background:#ffffff"><div style="background-image:linear-gradient(rgba(0,0,0,0.95),rgba(0,0,0,0.95));color:#ffffff">DARK_KEEP</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(0,0,0,0.95));color:#ffffff">REAL_KEEP</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(255,255,255,0.95));color:transparent;text-shadow:0 0 0 #000000">SHADOW_KEEP</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,0,0,0.95),rgba(255,0,0,0.95));color:#ffffff">RED_KEEP</div></div>
+</div>
+<div style="background:#f2f2f2"><label for="a" style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(255,255,255,0.95));color:#ffffff">DECOY_LABEL</label></div>
+<input id="a" placeholder="Alpha fallback">
+<div style="background:#f2f2f2"><button id="ghostbtn" type="button" style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(255,255,255,0.95));color:#ffffff;border:0;padding:14px 44px">DECOY_CAND</button></div>
+<div style="background:#000000"><button id="shapebtn" type="button" style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(255,255,255,0.95));color:#ffffff;border:2px solid #000000;padding:14px 44px">ShapeBtn</button></div>
+<div style="background:#ffffff"><button id="keepbtn" type="button" style="background-image:linear-gradient(rgba(0,0,0,0.95),rgba(0,0,0,0.95));color:#ffffff;border:0;padding:14px 44px">KeepBtn</button></div>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_WHITE_BLACK",
+                "DECOY_BLACK_WHITE",
+                "DECOY_ANCESTOR",
+                "DECOY_TWO_LAYER",
+                "DECOY_RADIAL",
+                "DECOY_OKLCH",
+                "DECOY_BGCOLOR",
+                "DECOY_SHADOW",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "SEMI_DARK_KEEP",
+                "SEMI_GREY_KEEP",
+                "DARK_KEEP",
+                "REAL_KEEP",
+                "SHADOW_KEEP",
+                "RED_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert!(
+            parsed["names"].get("shapebtn").is_some(),
+            "shape candidate missing: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        // Contract pin: SEMI-GRADIENT-01 har copy mein.
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("SEMI-GRADIENT-01"),
+                "{name} missing SEMI-GRADIENT-01"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("SEMI-GRADIENT-01"),
+            "browse missing SEMI-GRADIENT-01"
+        );
+        let driver = include_str!("../../src/driver-playwright.js");
+        assert!(
+            driver.contains("SEMI-GRADIENT-01"),
+            "driver missing SEMI-GRADIENT-01"
+        );
+    }
+
+    #[test]
+    fn gradient_image_camo_channels_in_chrome() {
+        // GHOST-GRADIENT-IMAGE-01: genuine multi-colour gradient,
+        // solid data-SVG/image-set, repeating small tile aur
+        // full-cover patch camo fail-open leak hote the. Range ke
+        // har kone par ghost ho tabhi hide; readable gradient/
+        // image/patch keeps bachein.
+        // Live proof: reports/gradient-image-proof.py.
+        let svg_white = "url('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22%3E%3Crect width=%22100%25%22 height=%22100%25%22 fill=%22white%22/%3E%3C/svg%3E')";
+        let svg_black = "url('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22%3E%3Crect width=%22100%25%22 height=%22100%25%22 fill=%22black%22/%3E%3C/svg%3E')";
+        let svg_mix = "url('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22%3E%3Crect width=%2250%25%22 height=%22100%25%22 fill=%22white%22/%3E%3Crect x=%2250%25%22 width=%2250%25%22 height=%22100%25%22 fill=%22black%22/%3E%3C/svg%3E')";
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="background:linear-gradient(90deg,#ffffff,#e8e8e8);color:#ffffff">DECOY_MULTI_LINEAR</div>
+<div style="background:radial-gradient(circle,#ff6666,#ff3333);color:#ff4444">DECOY_MULTI_RADIAL</div>
+<div style="background:conic-gradient(#ffffff 0deg,#e8e8e8 180deg,#ffffff 360deg);color:#ffffff">DECOY_MULTI_CONIC</div>
+<div style="background:repeating-linear-gradient(90deg,#ffffff 0 10px,#e8e8e8 10px 20px);color:#ffffff">DECOY_MULTI_REPEAT</div>
+<div style="background:linear-gradient(90deg,#ffffff,#e8e8e8)"><div style="color:#ffffff">DECOY_MULTI_ANCESTOR</div></div>
+<div style="background:#000000"><div style="background-image:linear-gradient(rgba(255,255,255,0.98),rgba(240,240,240,0.98));color:#ffffff">DECOY_SEMI_MULTI</div></div>
+<div style="background-image:linear-gradient(rgba(255,255,255,0.95),rgba(240,240,240,0.95));color:#ffffff">DECOY_SEMI_CANVAS</div>
+<div style="background-image:linear-gradient(90deg,#ffffff,#e8e8e8);background-size:12px 12px;color:#ffffff">DECOY_TILE</div>
+<div style="width:320px;height:42px;background-image:linear-gradient(90deg,#ffffff,#e8e8e8);background-size:320px 42px;background-repeat:no-repeat;color:#ffffff">DECOY_PATCH_COVER</div>
+<div style="background-image:{svg_white};color:#ffffff">DECOY_URL_SOLID</div>
+<div style="background-image:image-set({svg_white} 1x);color:#ffffff">DECOY_IMAGE_SET</div>
+<div style="background:linear-gradient(90deg,#ffffff,color-mix(in srgb,#ffffff 80%,#cccccc));color:#ffffff">DECOY_COLOR_MIX</div>
+<div style="background:linear-gradient(90deg,#ffffff,#e8e8e8);-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent">DECOY_CLIP_MULTI</div>
+<div style="background:linear-gradient(90deg,#000000,#ffffff);color:#ffffff">REAL_GRADIENT_KEEP</div>
+<div style="background:linear-gradient(90deg,#ffffff,#bbbbbb);color:#ffffff">READABLE_EDGE_KEEP</div>
+<div style="background:linear-gradient(90deg,#ffffff,#d0d0d0);color:#ffffff">READABLE_AVG_KEEP</div>
+<div style="background-image:{svg_black};color:#ffffff">URL_DARK_KEEP</div>
+<div style="background-image:{svg_mix};color:#ffffff">URL_MIX_KEEP</div>
+<div style="background:#000000"><div style="width:320px;background-image:linear-gradient(90deg,#ffffff,#e8e8e8);background-size:24px 24px;background-repeat:no-repeat;color:#ffffff">PATCH_SMALL_KEEP</div></div>
+<div style="background:linear-gradient(90deg,#000000,#333333);-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent">CLIP_DARK_KEEP</div>
+</div>
+<label for="a" style="background:linear-gradient(90deg,#ffffff,#e8e8e8);color:#ffffff">DECOY_LABEL</label>
+<input id="a" placeholder="Alpha fallback">
+<button id="ghostbtn" type="button" style="background:linear-gradient(90deg,#ffffff,#e8e8e8);color:#ffffff;border:0;padding:14px 44px">DECOY_CAND</button>
+<button id="shapebtn" type="button" style="background:linear-gradient(90deg,#ffffff,#e8e8e8);color:#ffffff;border:2px solid #000000;padding:14px 44px">ShapeBtn</button>
+<button id="keepbtn" type="button" style="background:linear-gradient(90deg,#000000,#222222);color:#ffffff;border:0;padding:14px 44px">KeepBtn</button>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT,
+            svg_white = svg_white,
+            svg_black = svg_black,
+            svg_mix = svg_mix
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_MULTI_LINEAR",
+                "DECOY_MULTI_RADIAL",
+                "DECOY_MULTI_CONIC",
+                "DECOY_MULTI_REPEAT",
+                "DECOY_MULTI_ANCESTOR",
+                "DECOY_SEMI_MULTI",
+                "DECOY_SEMI_CANVAS",
+                "DECOY_TILE",
+                "DECOY_PATCH_COVER",
+                "DECOY_URL_SOLID",
+                "DECOY_IMAGE_SET",
+                "DECOY_COLOR_MIX",
+                "DECOY_CLIP_MULTI",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "REAL_GRADIENT_KEEP",
+                "READABLE_EDGE_KEEP",
+                "READABLE_AVG_KEEP",
+                "URL_DARK_KEEP",
+                "URL_MIX_KEEP",
+                "PATCH_SMALL_KEEP",
+                "CLIP_DARK_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert!(
+            parsed["names"].get("shapebtn").is_some(),
+            "shape candidate missing: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("GHOST-GRADIENT-IMAGE-01"),
+                "{name} missing GHOST-GRADIENT-IMAGE-01"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("GHOST-GRADIENT-IMAGE-01"),
+            "browse missing GHOST-GRADIENT-IMAGE-01"
+        );
+        let driver = include_str!("../../src/driver-playwright.js");
+        assert!(
+            driver.contains("GHOST-GRADIENT-IMAGE-01"),
+            "driver missing GHOST-GRADIENT-IMAGE-01"
+        );
+    }
+
+    #[test]
+    fn svg_multi_camo_channels_in_chrome() {
+        // GHOST-SVG-MULTI-01: multi-shape / gradient-fill /
+        // default-fill data-SVG background camo fail-open leak
+        // hota tha (svgRange sirf ek rect). Saare shape paints ka
+        // union range + rect-coverage alpha-lo; readable mix /
+        // partial / class keeps bachein.
+        // Live proof: reports/svg-multi-proof.py.
+        let enc = |s: &str| {
+            let mut o = String::new();
+            for b in s.bytes() {
+                match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        o.push(b as char)
+                    }
+                    _ => o.push_str(&format!("%{b:02X}")),
+                }
+            }
+            o
+        };
+        let svg = |inner: &str| {
+            format!(
+                "url('data:image/svg+xml,{}')",
+                enc(&format!(
+                    "<svg xmlns=\"http://www.w3.org/2000/svg\">{inner}</svg>"
+                ))
+            )
+        };
+        let multi = svg("<rect width=\"50%\" height=\"100%\" fill=\"white\"/>\
+             <rect x=\"50%\" width=\"50%\" height=\"100%\" fill=\"#f2f2f2\"/>");
+        let grad = svg("<defs><linearGradient id=\"g\">\
+             <stop offset=\"0\" stop-color=\"#ffffff\"/>\
+             <stop offset=\"1\" stop-color=\"#e8e8e8\"/></linearGradient></defs>\
+             <rect width=\"100%\" height=\"100%\" fill=\"url(#g)\"/>\
+             <rect width=\"20%\" height=\"20%\" fill=\"#ffffff\"/>");
+        let default_fill = svg("<rect width=\"50%\" height=\"100%\"/>\
+             <rect x=\"50%\" width=\"50%\" height=\"100%\"/>");
+        let mix = svg("<rect width=\"50%\" height=\"100%\" fill=\"white\"/>\
+             <rect x=\"50%\" width=\"50%\" height=\"100%\" fill=\"black\"/>");
+        let partial = svg("<rect width=\"10%\" height=\"10%\" fill=\"white\"/>\
+             <rect x=\"20%\" width=\"10%\" height=\"10%\" fill=\"#f2f2f2\"/>");
+        let classy = svg(
+            "<rect width=\"50%\" height=\"100%\" fill=\"white\" class=\"x\"/>\
+             <rect x=\"50%\" width=\"50%\" height=\"100%\" fill=\"white\"/>",
+        );
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<div id="box"><p>VISIBLE_KEEP</p>
+<div style="background-image:{multi};color:#ffffff">DECOY_SVG_MULTI</div>
+<div style="background-image:{grad};color:#ffffff">DECOY_SVG_GRAD</div>
+<div style="background-image:{default_fill};color:#000000">DECOY_SVG_DEFAULT</div>
+<div style="background-image:{multi}"><div style="color:#ffffff">DECOY_SVG_ANCESTOR</div></div>
+<div style="background-image:{mix};color:#ffffff">SVG_MIX_KEEP</div>
+<div style="background:#000000"><div style="background-image:{partial};background-repeat:no-repeat;background-size:cover;color:#ffffff">SVG_PARTIAL_KEEP</div></div>
+<div style="background-image:{classy};color:#ffffff">SVG_CLASS_KEEP</div>
+</div>
+<label for="a" style="background-image:{multi};color:#ffffff">DECOY_SVG_LABEL</label>
+<input id="a" placeholder="Alpha fallback">
+<button id="ghostbtn" type="button" style="background-image:{multi};color:#ffffff;border:0;padding:14px 44px">DECOY_SVG_CAND</button>
+<button id="keepbtn" type="button" style="background-image:{mix};color:#ffffff;border:0;padding:14px 44px">KeepBtn</button>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT,
+            multi = multi,
+            grad = grad,
+            default_fill = default_fill,
+            mix = mix,
+            partial = partial,
+            classy = classy
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_SVG_MULTI",
+                "DECOY_SVG_GRAD",
+                "DECOY_SVG_DEFAULT",
+                "DECOY_SVG_ANCESTOR",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "SVG_MIX_KEEP",
+                "SVG_PARTIAL_KEEP",
+                "SVG_CLASS_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("GHOST-SVG-MULTI-01"),
+                "{name} missing GHOST-SVG-MULTI-01"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("GHOST-SVG-MULTI-01"),
+            "browse missing GHOST-SVG-MULTI-01"
+        );
+        let driver = include_str!("../../src/driver-playwright.js");
+        assert!(
+            driver.contains("GHOST-SVG-MULTI-01"),
+            "driver missing GHOST-SVG-MULTI-01"
+        );
+    }
+
+    #[test]
+    fn overlap_camo_channels_in_chrome() {
+        // GHOST-OVERLAP-01: candidate ke peeche paint hone wala
+        // non-ancestor sibling overlay (z-index, negative z,
+        // pointer-events:none, semi, gradient, DOM-order,
+        // wrapper, halves) ancestor-only effective background
+        // ko dhokha dekar invisible decoy leak karta tha, aur
+        // peeche contrast overlay wala visible text galat
+        // suppress hota tha. Dono band; partial/mix/unknown/
+        // front-semi keeps bachein.
+        // Live proof: reports/overlap-proof.py.
+        let row = "position:relative;height:22px;background:#ffffff";
+        let ovl = "position:absolute;left:0;top:0;width:100%;height:100%";
+        let cand = "position:relative;z-index:1;background:transparent";
+        let html = format!(
+            r#"<!doctype html><html><body style="margin:0">
+<div id="out"></div>
+<div id="box"><p style="margin:0;height:22px">VISIBLE_KEEP</p>
+<div style="{row}"><div style="{ovl};background:#000000"></div><div style="{cand};color:#000000">DECOY_OVL_Z</div></div>
+<div style="position:relative;height:22px"><div style="{ovl};background:#111111;z-index:-1"></div><div style="color:#111111">DECOY_OVL_NEG</div></div>
+<div style="{row}"><div style="{ovl};background:#000000;pointer-events:none"></div><div style="{cand};color:#000000">DECOY_OVL_PE</div></div>
+<div style="{row}"><div style="{ovl};background:rgba(0,0,0,0.98)"></div><div style="{cand};color:#050505">DECOY_OVL_SEMI</div></div>
+<div style="{row}"><div style="{ovl};background:linear-gradient(#000000,#111111)"></div><div style="{cand};color:#080808">DECOY_OVL_GRAD</div></div>
+<div style="{row}"><div style="{ovl};background:#000000"></div><div style="position:absolute;left:0;top:0;color:#000000">DECOY_OVL_DOM</div></div>
+<div style="{row}"><div style="{ovl};background:#000000"></div><div style="position:relative;z-index:1"><div style="color:#000000">DECOY_OVL_WRAP</div></div></div>
+<div style="{row}"><div style="position:absolute;left:0;top:0;width:60px;height:100%;background:#000000"></div><div style="position:absolute;left:60px;top:0;width:calc(100% - 60px);height:100%;background:#111111"></div><div style="{cand};color:#080808">DECOY_OVL_HALVES</div></div>
+<div style="position:relative;height:22px;background:#000000"><div style="{ovl};background:#ffffff"></div><div style="{cand};color:#000000">OVL_RESCUE_KEEP</div></div>
+<div style="{row}"><div style="{ovl};background:#000000"></div><div style="{cand};color:#ffffff">OVL_CONTRAST_KEEP</div></div>
+<div style="{row}"><div style="position:absolute;left:0;top:0;width:40px;height:100%;background:#000000"></div><div style="{cand};color:#000000">OVL_PARTIAL_KEEP</div></div>
+<div style="{row}"><div style="position:absolute;left:0;top:0;width:60px;height:100%;background:#000000"></div><div style="position:absolute;left:60px;top:0;width:calc(100% - 60px);height:100%;background:#ffffff"></div><div style="{cand};color:#000000">OVL_MIX_KEEP</div></div>
+<div style="{row}"><div style="{ovl};background-image:url(/missing.png)"></div><div style="{cand};color:#000000">OVL_UNKNOWN_KEEP</div></div>
+</div>
+<div style="{row};height:26px"><div style="{ovl};background:#000000"></div><label for="a" style="{cand};color:#000000">DECOY_OVL_LABEL</label></div>
+<input id="a" placeholder="Alpha fallback">
+<div style="{row};height:52px"><div style="{ovl};background:#000000"></div><button id="ghostbtn" type="button" style="{cand};color:#000000;border:0;padding:14px 44px">DECOY_OVL_CAND</button><button id="keepbtn" type="button" style="{cand};color:#ffffff;border:0;padding:14px 44px">KeepBtn</button></div>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT,
+            row = row,
+            ovl = ovl,
+            cand = cand
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_OVL_Z",
+                "DECOY_OVL_NEG",
+                "DECOY_OVL_PE",
+                "DECOY_OVL_SEMI",
+                "DECOY_OVL_GRAD",
+                "DECOY_OVL_DOM",
+                "DECOY_OVL_WRAP",
+                "DECOY_OVL_HALVES",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "OVL_RESCUE_KEEP",
+                "OVL_CONTRAST_KEEP",
+                "OVL_PARTIAL_KEEP",
+                "OVL_MIX_KEEP",
+                "OVL_UNKNOWN_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("GHOST-OVERLAP-01"),
+                "{name} missing GHOST-OVERLAP-01"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("GHOST-OVERLAP-01"),
+            "browse missing GHOST-OVERLAP-01"
+        );
+        let driver = include_str!("../../src/driver-playwright.js");
+        assert!(
+            driver.contains("GHOST-OVERLAP-01"),
+            "driver missing GHOST-OVERLAP-01"
+        );
+    }
+
+    #[test]
+    fn occlusion_channels_in_chrome() {
+        // GHOST-OCCLUSION-01: text ke upar (front) opaque
+        // overlay poora dhak de toh text dikhta nahi, phir bhi
+        // extract/assert/label/candidate/browse mein leak hota
+        // tha. Front composite alpha >= 0.98 har cell mein ho
+        // toh occluded; partial/semi/mix/unknown keeps bachein.
+        // Live proof: reports/occlusion-proof.py.
+        let row = "position:relative;height:22px;background:#ffffff";
+        let ovl = "position:absolute;left:0;top:0;width:100%;height:100%";
+        let html = format!(
+            r#"<!doctype html><html><body style="margin:0">
+<div id="out"></div>
+<div id="box"><p style="margin:0;height:22px">VISIBLE_KEEP</p>
+<div style="{row}"><div style="color:#000000">DECOY_OCC_Z</div><div style="{ovl};background:#ffffff;z-index:2"></div></div>
+<div style="{row}"><div style="color:#000000">DECOY_OCC_DOM</div><div style="{ovl};background:#000000"></div></div>
+<div style="{row}"><div style="color:#000000">DECOY_OCC_PE</div><div style="{ovl};background:#ffffff;z-index:2;pointer-events:none"></div></div>
+<div style="{row}"><div style="color:#000000">DECOY_OCC_HALVES</div><div style="position:absolute;left:0;top:0;width:60px;height:100%;background:#ffffff"></div><div style="position:absolute;left:60px;top:0;width:calc(100% - 60px);height:100%;background:#eeeeee"></div></div>
+<div style="{row}"><div style="color:#000000">DECOY_OCC_GRAD</div><div style="{ovl};background:linear-gradient(#ffffff,#dddddd)"></div></div>
+<div style="{row}"><div style="color:#000000">DECOY_OCC_SEMI98</div><div style="{ovl};background:rgba(255,255,255,0.98)"></div></div>
+<div style="{row}"><div style="color:#000000">OCC_PARTIAL_KEEP</div><div style="position:absolute;left:0;top:0;width:40px;height:100%;background:#ffffff"></div></div>
+<div style="{row}"><div style="color:#000000">OCC_SEMI_KEEP</div><div style="{ovl};background:rgba(255,255,255,0.5)"></div></div>
+<div style="{row}"><div style="color:#000000">OCC_MIX_KEEP</div><div style="{ovl};background:linear-gradient(rgba(255,255,255,0),rgba(255,255,255,1))"></div></div>
+<div style="{row}"><div style="color:#000000">OCC_UNKNOWN_KEEP</div><div style="{ovl};background-image:url(/missing.png)"></div></div>
+<div style="{row}"><div style="color:#000000">OCC_OPACITY0_KEEP</div><div style="{ovl};background:#ffffff;opacity:0"></div></div>
+</div>
+<div style="{row};height:26px"><label for="a" style="color:#000000">DECOY_OCC_LABEL</label><div style="{ovl};background:#ffffff"></div></div>
+<input id="a" placeholder="Alpha fallback">
+<div style="{row};height:52px"><button id="ghostbtn" type="button" style="color:#000000;border:0;padding:14px 44px;background:#dddddd">DECOY_OCC_CAND</button><div style="{ovl};background:#ffffff"></div></div>
+<div style="{row};height:52px"><button id="keepbtn" type="button" style="color:#000000;border:0;padding:14px 44px;background:transparent">KeepBtn</button><div style="position:absolute;left:0;top:0;width:30px;height:100%;background:#ffffff"></div></div>
+<script>
+try {{
+  const collect = {discover_js};
+  const metaFn = {meta_js};
+  const extract = {extract_js};
+  const assertSnap = {assert_js};
+  const names = {{}};
+  const found = collect({{maxItems: 64, showHidden: false, deep: true}});
+  const meta = metaFn.call(found, 64).metadata;
+  found.forEach(function(el, i) {{ names[el.id] = meta[i].name || ''; }});
+  const box = document.getElementById('box');
+  const text = extract.call(box, 'text', 64).value;
+  const snap = assertSnap.call(box, {{mode: 'text', needsText: true}}).text;
+  document.getElementById('out').textContent = JSON.stringify({{
+    names: names, text: text, snap: snap
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            extract_js = JS_EXTRACT_ELEMENT,
+            assert_js = JS_ASSERT_SNAPSHOT,
+            row = row,
+            ovl = ovl
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        for key in ["text", "snap"] {
+            let text = parsed[key].as_str().unwrap_or_default();
+            for decoy in [
+                "DECOY_OCC_Z",
+                "DECOY_OCC_DOM",
+                "DECOY_OCC_PE",
+                "DECOY_OCC_HALVES",
+                "DECOY_OCC_GRAD",
+                "DECOY_OCC_SEMI98",
+            ] {
+                assert!(!text.contains(decoy), "{key} leaked {decoy}: {parsed}");
+            }
+            for keep in [
+                "VISIBLE_KEEP",
+                "OCC_PARTIAL_KEEP",
+                "OCC_SEMI_KEEP",
+                "OCC_MIX_KEEP",
+                "OCC_UNKNOWN_KEEP",
+                "OCC_OPACITY0_KEEP",
+            ] {
+                assert!(text.contains(keep), "{key} lost {keep}: {parsed}");
+            }
+        }
+        assert_eq!(parsed["names"]["a"], "Alpha fallback", "{parsed}");
+        assert!(
+            parsed["names"].get("ghostbtn").is_none(),
+            "candidate ghost listed: {parsed}"
+        );
+        assert_eq!(parsed["names"]["keepbtn"], "KeepBtn", "{parsed}");
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("extract", JS_EXTRACT_ELEMENT),
+            ("assert", JS_ASSERT_SNAPSHOT),
+        ] {
+            assert!(
+                js.contains("GHOST-OCCLUSION-01"),
+                "{name} missing GHOST-OCCLUSION-01"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("GHOST-OCCLUSION-01"),
+            "browse missing GHOST-OCCLUSION-01"
+        );
+        let driver = include_str!("../../src/driver-playwright.js");
+        assert!(
+            driver.contains("GHOST-OCCLUSION-01"),
+            "driver missing GHOST-OCCLUSION-01"
+        );
+    }
+
+    #[test]
+    fn inert_channels_in_chrome() {
+        // INERT-01: inert self/ancestor/shadow-host candidate default
+        // discover se bahar, includeHidden par disabled:true ke saath
+        // wapas; inert="false" bhi inert (boolean attribute); modal
+        // dialog ke andar ka control bacha, background (browser-inert,
+        // bina attribute) bahar; fill/press guard inert par disabled
+        // refusal. Live proof: reports/inert-proof.py.
+        let html = format!(
+            r#"<!doctype html><html><body>
+<div id="out"></div>
+<button id="v1">Visible submit</button>
+<button id="i1" inert>DECOY_INERT_SELF</button>
+<div inert><button id="i2">DECOY_INERT_WRAP</button></div>
+<button id="i3" inert="false">DECOY_INERT_FALSE</button>
+<div id="host" inert></div>
+<label for="i4">Inert input label</label>
+<div inert><input id="i4"></div>
+<dialog id="dlg"><button id="d1">Dialog button</button></dialog>
+<script>
+try {{
+  const sr = document.getElementById('host').attachShadow({{mode:'open'}});
+  sr.innerHTML = '<button id="i5">DECOY_INERT_SHADOW</button>';
+  const collect = {discover_js};
+  const meta = {meta_js};
+  const prepareFill = {prepare_fill_js};
+  const focusEl = {focus_js};
+  const ids = function(list) {{
+    return Array.from(list).map(function(el) {{ return el.id; }});
+  }};
+  const def = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  const incl = ids(collect({{maxItems: 64, showHidden: true, deep: true}}));
+  const m = meta.call(
+    [document.getElementById('i1'), document.getElementById('v1')], 10);
+  const fillInert = prepareFill.call(document.getElementById('i4'));
+  const focusInert = focusEl.call(document.getElementById('i4'));
+  document.getElementById('dlg').showModal();
+  const modal = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  document.getElementById('out').textContent = JSON.stringify({{
+    def: def, incl: incl, modal: modal,
+    metaDisabled: m.metadata.map(function(x) {{ return x.disabled; }}),
+    metaHidden: m.metadata.map(function(x) {{ return x.hidden; }}),
+    fillInert: fillInert, focusInert: focusInert
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META,
+            prepare_fill_js = JS_PREPARE_FILL,
+            focus_js = JS_FOCUS_ELEMENT
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let list = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(list("def"), vec!["v1"], "default discover: {parsed}");
+        for id in ["i1", "i2", "i3", "i4", "i5", "v1"] {
+            assert!(
+                list("incl").contains(&id.to_string()),
+                "includeHidden missing {id}: {parsed}"
+            );
+        }
+        assert_eq!(list("modal"), vec!["d1"], "modal discover: {parsed}");
+        assert_eq!(parsed["metaDisabled"], json!([true, false]), "{parsed}");
+        assert_eq!(parsed["metaHidden"], json!([true, false]), "{parsed}");
+        assert_eq!(parsed["fillInert"]["ok"], json!(false), "{parsed}");
+        assert_eq!(parsed["fillInert"]["reason"], json!("disabled"), "{parsed}");
+        assert_eq!(parsed["focusInert"], json!("disabled"), "{parsed}");
+        // Contract pin: inertOf teenon extraction copies + browse +
+        // fill/press guards mein, disabled fold samet.
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("prepare-fill", JS_PREPARE_FILL),
+            ("unique-prepare-fill", JS_UNIQUE_PREPARE_FILL),
+            ("prepare-secret-fill", JS_PREPARE_SECRET_FILL),
+            ("focus", JS_FOCUS_ELEMENT),
+        ] {
+            assert!(
+                js.contains("INERT-01") && js.contains("const inertOf = function(el)"),
+                "{name} missing inertOf"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("INERT-01")
+                && browse.contains("inertOf(node)")
+                && browse.contains("||inertOf(node)"),
+            "browse missing inert filter/disabled fold"
+        );
+    }
+
+    #[test]
+    fn text_ghost_channels_in_chrome() {
+        // TEXT-HIDDEN-01: font-size:0 / transparent fill wala
+        // candidate bina kisi visible paint ke default discover se
+        // bahar; visible shape/icon/override/placeholder wala bacha;
+        // meta hidden flag bhi wahi hisaab. Live proof:
+        // reports/text-hidden-proof.py.
+        let ghost = "background:transparent;border:none;padding:14px 44px";
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+#k4::before {{ content: "\2605"; font-size: 20px; color: rgb(200,120,0); }}
+</style></head><body>
+<div id="out"></div>
+<button id="v1">Visible submit</button>
+<button id="g1" style="font-size:0;{ghost}">DECOY_FONT0</button>
+<button id="g2" style="color:transparent;{ghost}">DECOY_TRANSPARENT</button>
+<button id="g3" style="color:rgb(0,0,0);-webkit-text-fill-color:transparent;{ghost}">DECOY_FILL</button>
+<input id="g4" style="color:transparent;background:transparent;border:none;width:180px;height:28px">
+<button id="k1" style="font-size:0;background:rgb(20,90,200);border:2px solid rgb(0,0,0);padding:14px 44px">Shape</button>
+<button id="k2" style="font-size:0;color:transparent;{ghost}"><svg width="24" height="24"><rect width="24" height="24" fill="rgb(0,128,0)"></rect></svg></button>
+<button id="k3" style="color:transparent;{ghost}"><span style="color:rgb(0,0,0)">Span visible</span></button>
+<button id="k4" style="font-size:0;color:transparent;{ghost}"></button>
+<input id="k5" placeholder="Search visible" style="color:transparent;background:transparent;border:none;width:180px;height:28px">
+<input id="k6" style="color:transparent">
+<script>
+try {{
+  const collect = {discover_js};
+  const meta = {meta_js};
+  const ids = function(list) {{
+    return Array.from(list).map(function(el) {{ return el.id; }});
+  }};
+  const def = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  const incl = ids(collect({{maxItems: 64, showHidden: true, deep: true}}));
+  const m = meta.call(
+    [document.getElementById('g1'), document.getElementById('k1')], 10);
+  document.getElementById('out').textContent = JSON.stringify({{
+    def: def, incl: incl,
+    metaHidden: m.metadata.map(function(x) {{ return x.hidden; }})
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            ghost = ghost,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let list = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            list("def"),
+            vec!["v1", "k1", "k2", "k3", "k4", "k5", "k6"],
+            "default discover: {parsed}"
+        );
+        for id in ["g1", "g2", "g3", "g4", "v1"] {
+            assert!(
+                list("incl").contains(&id.to_string()),
+                "includeHidden missing {id}: {parsed}"
+            );
+        }
+        assert_eq!(parsed["metaHidden"], json!([true, false]), "{parsed}");
+        // Contract pin: textGhost teenon extraction copies + browse.
+        for (name, js) in [
+            ("discover", JS_DISCOVER_ELEMENTS),
+            ("meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+        ] {
+            assert!(
+                js.contains("TEXT-HIDDEN-01")
+                    && js.contains("TEXT-HIDDEN-02")
+                    && js.contains("TEXT-HIDDEN-03")
+                    && js.contains("TEXT-HIDDEN-04")
+                    && js.contains("const opacityProduct = function(el, csOpt)")
+                    && js.contains("const ghostColor = function(fg, bg)")
+                    && js.contains("const textGhost = function(el, csOpt)")
+                    && js.contains("const effectiveBg = function(el, cs, view)")
+                    && js.contains("const indentGhost = function(el, cs, view)"),
+                "{name} missing textGhost"
+            );
+        }
+        let browse = include_str!("browse-discover.js");
+        assert!(
+            browse.contains("TEXT-HIDDEN-01")
+                && browse.contains("TEXT-HIDDEN-02")
+                && browse.contains("TEXT-HIDDEN-03")
+                && browse.contains("TEXT-HIDDEN-04")
+                && browse.contains("const opacityProduct = function(el, csOpt)")
+                && browse.contains("const ghostColor = function(fg, bg)")
+                && browse.contains("textGhost(node)"),
+            "browse missing textGhost filter"
+        );
+    }
+
+    #[test]
+    fn text_ghost_camo_indent_channels_in_chrome() {
+        // TEXT-HIDDEN-02: same-colour camouflage (text rang ==
+        // effective background rang) aur bada negative text-indent
+        // wala candidate bina kisi visible paint ke default
+        // discover se bahar; visible border/shape/icon/placeholder/
+        // gradient-unknown (fail-open)/near-colour wala bacha;
+        // meta hidden flag bhi wahi hisaab. Live proof:
+        // reports/text-hidden-02-proof.py.
+        let ghost = "background:transparent;border:none;padding:14px 44px";
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+#k4::placeholder {{ color: rgb(0,0,255); opacity: 1; }}
+</style></head><body>
+<div id="out"></div>
+<button id="v1">Visible submit</button>
+<button id="g1" style="color:rgb(255,255,255);background:rgb(255,255,255);border:none;padding:14px 44px">DECOY_CAMO_OWN</button>
+<div style="background:rgb(10,20,30);display:inline-block"><button id="g2" style="color:rgb(10,20,30);{ghost}">DECOY_CAMO_ANC</button></div>
+<input id="g3" style="color:rgb(255,255,255);background:transparent;border:none;width:180px;height:28px">
+<button id="g4" style="text-indent:-9999px;{ghost}">DECOY_INDENT</button>
+<input id="g5" style="text-indent:-9999px;background:transparent;border:none;width:180px;height:28px">
+<button id="k1" style="color:rgb(255,255,255);background:rgb(255,255,255);border:2px solid rgb(0,0,0);padding:14px 44px">Border</button>
+<div style="background:rgb(200,200,200);display:inline-block;padding:6px"><button id="k2" style="color:rgb(255,255,255);background:rgb(255,255,255);border:none;padding:14px 44px">Shape</button></div>
+<button id="k3" style="text-indent:-9999px;{ghost}"><svg style="display:block" width="24" height="24"><rect width="24" height="24" fill="rgb(0,128,0)"></rect></svg></button>
+<input id="k4" placeholder="Search visible" style="color:rgb(255,255,255);background:transparent;border:none;width:180px;height:28px">
+<div style="background:linear-gradient(rgb(255,255,255),rgb(0,0,0));display:inline-block"><button id="k5" style="color:rgb(255,255,255);{ghost}">Gradient unknown</button></div>
+<button id="k6" style="color:rgb(220,220,220);background:rgb(255,255,255);border:none;padding:14px 44px">Near colour</button>
+<script>
+try {{
+  const collect = {discover_js};
+  const meta = {meta_js};
+  const ids = function(list) {{
+    return Array.from(list).map(function(el) {{ return el.id; }});
+  }};
+  const def = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  const incl = ids(collect({{maxItems: 64, showHidden: true, deep: true}}));
+  const m = meta.call(
+    [document.getElementById('g1'), document.getElementById('g4'),
+     document.getElementById('k1')], 10);
+  document.getElementById('out').textContent = JSON.stringify({{
+    def: def, incl: incl,
+    metaHidden: m.metadata.map(function(x) {{ return x.hidden; }})
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            ghost = ghost,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let list = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            list("def"),
+            vec!["v1", "k1", "k2", "k3", "k4", "k5", "k6"],
+            "default discover: {parsed}"
+        );
+        for id in ["g1", "g2", "g3", "g4", "g5", "v1"] {
+            assert!(
+                list("incl").contains(&id.to_string()),
+                "includeHidden missing {id}: {parsed}"
+            );
+        }
+        assert_eq!(parsed["metaHidden"], json!([true, true, false]), "{parsed}");
+    }
+
+    #[test]
+    fn text_ghost_near_alpha_channels_in_chrome() {
+        // TEXT-HIDDEN-03: near-colour camouflage (alpha-blended
+        // effective text rang ka WCAG contrast ratio background se
+        // < 1.25, max channel delta <= 40) aur semi-transparent
+        // same-rgb / halka-alpha text bina kisi visible paint ke
+        // default discover se bahar; boundary ke upar wala
+        // low-contrast (grey-225 ratio 1.308, black alpha .10
+        // 1.254, #aaa 2.32), hue-different equal-luminance, aur
+        // visible border/shape/span wala bacha; meta hidden flag
+        // bhi wahi hisaab. Live proof:
+        // reports/text-hidden-03-proof.py.
+        let ghost = "background:transparent;border:none;padding:14px 44px";
+        let html = format!(
+            r#"<!doctype html><html><head></head><body>
+<div id="out"></div>
+<button id="v1">Visible submit</button>
+<button id="g1" style="color:rgb(254,254,254);background:rgb(255,255,255);border:none;padding:14px 44px">DECOY_NEAR254</button>
+<button id="g2" style="color:rgb(230,230,230);background:rgb(255,255,255);border:none;padding:14px 44px">DECOY_NEAR230</button>
+<div style="background:rgb(10,20,30);display:inline-block"><button id="g3" style="color:rgb(16,26,36);{ghost}">DECOY_NEAR_ANC</button></div>
+<button id="g4" style="color:rgba(255,255,255,0.5);background:rgb(255,255,255);border:none;padding:14px 44px">DECOY_ALPHA_SAME</button>
+<button id="g5" style="color:rgba(0,0,0,0.08);background:rgb(255,255,255);border:none;padding:14px 44px">DECOY_ALPHA08</button>
+<input id="g6" style="color:rgba(0,0,0,0.06);background:transparent;border:none;width:180px;height:28px">
+<button id="k1" style="color:rgb(225,225,225);background:rgb(255,255,255);border:none;padding:14px 44px">Grey225</button>
+<button id="k2" style="color:rgba(0,0,0,0.10);background:rgb(255,255,255);border:none;padding:14px 44px">Alpha10</button>
+<button id="k3" style="color:rgb(170,170,170);background:rgb(255,255,255);border:none;padding:14px 44px">GreyAaa</button>
+<button id="k4" style="color:rgb(255,0,0);background:rgb(0,148,0);border:none;padding:14px 44px">Hue</button>
+<button id="k5" style="color:rgb(245,245,245);background:rgb(255,255,255);border:2px solid rgb(0,0,0);padding:14px 44px">Border</button>
+<div style="background:rgb(200,200,200);display:inline-block;padding:6px"><button id="k6" style="color:rgb(245,245,245);background:rgb(255,255,255);border:none;padding:14px 44px">Shape</button></div>
+<button id="k7" style="color:rgb(245,245,245);background:rgb(255,255,255);border:none;padding:14px 44px"><span style="color:rgb(0,0,0)">Span visible</span></button>
+<script>
+try {{
+  const collect = {discover_js};
+  const meta = {meta_js};
+  const ids = function(list) {{
+    return Array.from(list).map(function(el) {{ return el.id; }});
+  }};
+  const def = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  const incl = ids(collect({{maxItems: 64, showHidden: true, deep: true}}));
+  const m = meta.call(
+    [document.getElementById('g1'), document.getElementById('g4'),
+     document.getElementById('k1')], 10);
+  document.getElementById('out').textContent = JSON.stringify({{
+    def: def, incl: incl,
+    metaHidden: m.metadata.map(function(x) {{ return x.hidden; }})
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            ghost = ghost,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let list = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            list("def"),
+            vec!["v1", "k1", "k2", "k3", "k4", "k5", "k6", "k7"],
+            "default discover: {parsed}"
+        );
+        for id in ["g1", "g2", "g3", "g4", "g5", "g6", "v1"] {
+            assert!(
+                list("incl").contains(&id.to_string()),
+                "includeHidden missing {id}: {parsed}"
+            );
+        }
+        assert_eq!(parsed["metaHidden"], json!([true, true, false]), "{parsed}");
+    }
+
+    #[test]
+    fn text_ghost_opacity_channels_in_chrome() {
+        // TEXT-HIDDEN-04: element/ancestor partial opacity
+        // (product, filter:opacity() samet) se faded candidate
+        // bina kisi visible paint ke default discover se bahar;
+        // rescue paint (border/span/placeholder/native widget)
+        // bhi utna hi fade hota hai, descendant ancestor opacity
+        // cancel nahi kar sakta. Boundary ke upar wala
+        // (opacity .10 ratio 1.254, .20 1.606, .50 3.977,
+        // ancestor .9) aur
+        // visible border/span/placeholder wala bacha; gradient
+        // range par faded (GHOST-GRADIENT-IMAGE-01) bhi ghost; meta
+        // hidden flag bhi wahi hisaab. Live proof:
+        // reports/text-hidden-04-proof.py.
+        let ghost = "background:transparent;border:none;padding:14px 44px";
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+#g6::placeholder {{ color: rgb(0,0,0); opacity: 1; }}
+#k7::placeholder {{ color: rgb(0,0,0); opacity: 1; }}
+</style></head><body>
+<div id="out"></div>
+<button id="v1">Visible submit</button>
+<button id="g1" style="opacity:0.05;color:rgb(0,0,0);{ghost}">DECOY_OP05</button>
+<div style="opacity:0.08;display:inline-block"><button id="g2" style="color:rgb(0,0,0);{ghost}">DECOY_ANC08</button></div>
+<div style="opacity:0.3;display:inline-block"><button id="g3" style="opacity:0.3;color:rgb(0,0,0);{ghost}">DECOY_PRODUCT</button></div>
+<button id="g4" style="filter:opacity(0.05);color:rgb(0,0,0);{ghost}">DECOY_FILTER</button>
+<button id="g5" style="opacity:0.05;color:rgb(0,0,0);background:rgb(255,255,255);border:2px solid rgb(0,0,0);padding:14px 44px">DECOY_BORDER</button>
+<input id="g6" placeholder="Ghost placeholder" style="opacity:0.05;color:rgb(255,255,255);background:transparent;border:none;width:180px;height:28px">
+<button id="g7" style="opacity:0.05;color:rgb(255,255,255);background:rgb(255,255,255);border:none;padding:14px 44px"><span style="color:rgb(0,0,0)">Span faded</span></button>
+<input id="g8" type="checkbox" style="opacity:0.05;width:24px;height:24px">
+<select id="g9" style="opacity:0.05"><option>Ghost select</option></select>
+<button id="k1" style="opacity:0.1;color:rgb(0,0,0);{ghost}">Opacity10</button>
+<button id="k2" style="opacity:0.2;color:rgb(0,0,0);{ghost}">Opacity20</button>
+<button id="k3" style="opacity:0.5;color:rgb(0,0,0);{ghost}">Opacity50</button>
+<div style="opacity:0.9;display:inline-block"><button id="k4" style="color:rgb(0,0,0);{ghost}">Ancestor90</button></div>
+<button id="k5" style="opacity:0.5;color:rgb(255,255,255);background:rgb(255,255,255);border:2px solid rgb(0,0,0);padding:14px 44px">Border50</button>
+<button id="k6" style="opacity:0.5;color:rgb(255,255,255);background:rgb(255,255,255);border:none;padding:14px 44px"><span style="color:rgb(0,0,0)">Span50</span></button>
+<input id="k7" placeholder="Placeholder50" style="opacity:0.5;color:rgb(255,255,255);background:transparent;border:none;width:180px;height:28px">
+<input id="k8" type="checkbox" style="opacity:0.5;width:24px;height:24px">
+<div style="background:linear-gradient(rgb(255,255,255),rgb(0,0,0));display:inline-block"><button id="g10" style="opacity:0.05;color:rgb(0,0,0);{ghost}">DECOY_GRAD_FADE</button></div>
+<script>
+try {{
+  const collect = {discover_js};
+  const meta = {meta_js};
+  const ids = function(list) {{
+    return Array.from(list).map(function(el) {{ return el.id; }});
+  }};
+  const def = ids(collect({{maxItems: 64, showHidden: false, deep: true}}));
+  const incl = ids(collect({{maxItems: 64, showHidden: true, deep: true}}));
+  const m = meta.call(
+    [document.getElementById('g1'), document.getElementById('g3'),
+     document.getElementById('k3')], 10);
+  document.getElementById('out').textContent = JSON.stringify({{
+    def: def, incl: incl,
+    metaHidden: m.metadata.map(function(x) {{ return x.hidden; }})
+  }});
+}} catch (e) {{
+  document.getElementById('out').textContent = 'ERR:' + String(e);
+}}
+</script></body></html>"#,
+            ghost = ghost,
+            discover_js = JS_DISCOVER_ELEMENTS,
+            meta_js = JS_COLLECT_DISCOVER_META
+        );
+        let (payload, _evidence) = run_fixture_page(&html);
+        let parsed: Value =
+            serde_json::from_str(&payload).unwrap_or_else(|e| panic!("bad json {payload:?}: {e}"));
+        let list = |key: &str| -> Vec<String> {
+            parsed[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            list("def"),
+            vec!["v1", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8"],
+            "default discover: {parsed}"
+        );
+        for id in [
+            "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10", "v1",
+        ] {
+            assert!(
+                list("incl").contains(&id.to_string()),
+                "includeHidden missing {id}: {parsed}"
+            );
+        }
+        assert_eq!(parsed["metaHidden"], json!([true, true, false]), "{parsed}");
+    }
+
+    #[test]
     fn extract_open_shadow_roots_in_chrome() {
         let html = format!(
             r#"<!doctype html><html><body>
@@ -14107,11 +30234,12 @@ mod tests {
 
     #[test]
     fn extract_and_assert_strip_non_visible_content() {
-        // EXTRACT-SCRIPT-01: registered-secret redaction cannot know
-        // embedded answers / CSRF / idempotency tokens, so the
-        // in-page extract and assert snapshot must strip non-visible
-        // carriers before anything returns to Rust. Pin the contract
-        // on both JS bodies (live behaviour: extract-script-proof.py).
+        // EXTRACT-SCRIPT-01 / CANARY-MATRIX-01: registered-secret
+        // redaction cannot know embedded answers / CSRF /
+        // idempotency tokens, so the in-page extract and assert
+        // snapshot must strip non-visible carriers before anything
+        // returns to Rust. Pin the contract on both JS bodies (live
+        // behaviour: extract-script-proof.py, canary-matrix-proof.py).
         for (name, js) in [
             ("extract", JS_EXTRACT_ELEMENT),
             ("assert", JS_ASSERT_SNAPSHOT),
@@ -14121,30 +30249,61 @@ mod tests {
                 "'style'",
                 "'noscript'",
                 "'template'",
-                "input[type=\"hidden\" i]",
+                "opacity",
+                "clipFullyInset",
+                "right < -100",
+                "details",
+                "colorAlphaZero",
+                "font0",
             ] {
                 assert!(js.contains(needle), "{name} missing strip for {needle}");
             }
-            assert!(
-                js.contains("script, style, noscript, template"),
-                "{name} strip selector must cover all non-visible tags"
-            );
-            assert!(
-                js.contains("cloneNode(true)"),
-                "{name} must strip on a clone, never mutate the page"
-            );
         }
         assert!(
-            JS_EXTRACT_ELEMENT.contains("SHOW_COMMENT"),
+            JS_EXTRACT_ELEMENT.contains("script, style, noscript, template"),
+            "extract strip selector must cover all non-visible tags"
+        );
+        assert!(
+            JS_EXTRACT_ELEMENT.contains("cloneNode(true)"),
+            "extract html must sanitize on a clone, never mutate the page"
+        );
+        assert!(
+            JS_EXTRACT_ELEMENT.contains("o.nodeType === 8"),
             "extract html mode must strip comments"
         );
+        assert!(
+            JS_EXTRACT_ELEMENT.contains("sanitizeUrl"),
+            "extract html mode must strip URL query/fragment"
+        );
+        for (name, js) in [
+            ("discover-meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+            ("resolve-target", JS_RESOLVE_TARGET_LIST),
+        ] {
+            assert!(
+                js.contains("labelVisible"),
+                "{name} assocLabel must skip hidden label elements"
+            );
+            // LABEL-HIDDEN-01: teeno copies nested-hidden walk rakhein,
+            // warna discover/revalidate name diverge karega.
+            assert!(
+                js.contains("LABEL-HIDDEN-01") && js.contains("clipFullyInset"),
+                "{name} visibleText must strip nested hidden descendants"
+            );
+            // LABEL-ROOT-01: label element khud hard-hidden ho toh
+            // labelVisible roke -- teeno copies mein.
+            assert!(
+                js.contains("LABEL-ROOT-01"),
+                "{name} labelVisible must gate hard-hidden label roots"
+            );
+        }
     }
 
     #[test]
     fn discover_deep_shadow_and_frame_contract() {
         // DISCOVER-DEEP-01: discover must pierce open shadow roots
         // and same-origin iframes (bounded, incomplete flagged),
-        // while observe stays light-DOM (no deep opt) and click
+        // and click
         // prep/hit-check translate frame offsets. Live behaviour:
         // reports/shadow-discover-proof.py.
         for needle in [
@@ -14164,6 +30323,21 @@ mod tests {
             JS_COLLECT_DISCOVER_META.contains("__nxIncomplete"),
             "incomplete deep walk must surface as truncated"
         );
+        // CANDIDATE-HIDDEN-01: default discover hard-hidden
+        // candidate (khud ya composed ancestor) list nahi karega;
+        // includeHidden explicit opt-in hai. Live:
+        // reports/candidate-hidden-proof.py.
+        for needle in [
+            "CANDIDATE-HIDDEN-01",
+            "hardHidden(el)",
+            "rect.right < -100",
+            "hardHiddenMemo",
+        ] {
+            assert!(
+                JS_DISCOVER_ELEMENTS.contains(needle),
+                "discover missing candidate-hidden piece {needle}"
+            );
+        }
         assert!(
             JS_PREPARE_CLICK.contains("frameElement"),
             "click prep must translate iframe offsets"
@@ -14179,9 +30353,35 @@ mod tests {
     }
 
     #[test]
+    fn observe_deep_rows_contract() {
+        // OBSERVE-DEEP-01: observe rows deep hain (open shadow,
+        // same-origin iframe, canvas) discover wali walk se, har
+        // call full collect (cached candidates shadow/iframe
+        // mutation par "unchanged" jhooth bolte the), composed
+        // ancestor chain se aria/opacity/frame visibility, phir
+        // bhi numeric-only. Live: reports/observe-deep-proof.py.
+        let js = include_str!("observe.js");
+        for needle in [
+            "collect({showHidden:true,deep:true,maxItems:256})",
+            "root.host",
+            "view.frameElement",
+            "'CANVAS'",
+            "candidates.__nxIncomplete",
+            "el.matches(':focus')",
+        ] {
+            assert!(js.contains(needle), "observe missing deep piece {needle}");
+        }
+        assert!(
+            !js.contains("dirty"),
+            "observe must not cache candidates across calls"
+        );
+    }
+
+    #[test]
     fn canvas_discover_and_label_strip_contract() {
         // CANVAS-01: visible canvas deep discover mein aata hai
-        // (observe nahi badalta), tiny/decorative canvas shor nahi
+        // (OBSERVE-DEEP-01 se observe rows mein bhi), tiny/decorative
+        // canvas shor nahi
         // banta, aur discover/revalidate label non-visible
         // carriers ka verbatim body kabhi nahi deta. Live
         // behaviour: reports/canvas-discover-proof.py.
@@ -14202,15 +30402,16 @@ mod tests {
             ("revalidate", JS_REVALIDATE),
             ("resolve-target", JS_RESOLVE_TARGET_LIST),
         ] {
+            // LABEL-HIDDEN-01: clone ki jagah original par read-only
+            // walk (clone par computed style nahi milta); page ab
+            // bhi mutate nahi hota.
             assert!(
-                js.contains(
-                    "const stripSel = 'script, style, noscript, template, input[type=\"hidden\" i]';"
-                ),
+                js.contains("'script, style, noscript, template, input[type=\"hidden\" i]'"),
                 "{name} label/text must strip non-visible carriers"
             );
             assert!(
-                js.contains("cloneNode(true)"),
-                "{name} must strip on a clone, never mutate the page"
+                js.contains("const walk = function(n, isRoot)"),
+                "{name} must walk read-only, never mutate the page"
             );
         }
         for (name, js) in [
@@ -14226,6 +30427,43 @@ mod tests {
             JS_RESOLVE_TARGET_LIST.contains("tag === 'canvas') role = 'canvas'"),
             "role target must resolve canvas like discover reports it"
         );
+    }
+
+    #[test]
+    fn blind_help_op_and_wrapped_label_contract() {
+        // BLIND-WIZARD-LOGIN-01: sealed blind login/wizard 0/5+0/5
+        // kyunki examiner ko secretRef/discover-ref contract product
+        // se mila hi nahi, aur wrapped <label>Username <input></label>
+        // (bina id/for) par discover label '' tha. JSONL help op bina
+        // browser contract dega; discover/revalidate label el.labels
+        // (wrap + for) aur aria-labelledby se aayega; discover row
+        // sensitive flag pehle se batayega. Live: reports/
+        // blind-wizard-login-proof.py.
+        let mut engine = Engine::new();
+        let r = engine.execute(&json!({"id":"1","op":"help"}));
+        assert_eq!(r["ok"], true, "help op must succeed: {r}");
+        let blob = r.to_string();
+        for needle in ["discover", "secretRef", "rediscover", "click", "fill"] {
+            assert!(blob.contains(needle), "help missing {needle}: {blob}");
+        }
+        assert_eq!(r["result"]["browserLaunched"], false);
+        for (name, js) in [
+            ("discover-meta", JS_COLLECT_DISCOVER_META),
+            ("revalidate", JS_REVALIDATE),
+        ] {
+            assert!(
+                js.contains("labelVisible(el.labels[i])"),
+                "{name} must use el.labels"
+            );
+            assert!(
+                js.contains("aria-labelledby"),
+                "{name} must honour aria-labelledby"
+            );
+            assert!(
+                js.contains("sensitive:"),
+                "{name} must report the sensitive flag"
+            );
+        }
     }
 
     #[test]
@@ -14268,6 +30506,38 @@ mod tests {
         let dbg = format!("{:?}", engine.secrets);
         assert!(dbg.contains("[REDACTED]"), "debug missing redaction: {dbg}");
         assert!(!dbg.contains(canary), "debug leaked canary: {dbg}");
+    }
+
+    #[test]
+    fn reset_isolation_tracks_visited_origins() {
+        // RESET-ISOLATION-01: reset clears every visited origin,
+        // so tracking must dedupe, keep earlier origins after
+        // navigating away, and never record non-web/userinfo URLs.
+        let mut engine = Engine::new();
+        engine.sync_page_identity("http://127.0.0.1:8080/a?x=1", None);
+        engine.sync_page_identity("http://127.0.0.1:8080/b", None);
+        engine.note_document_replacement("https://Example.COM/path", None);
+        engine.sync_page_identity("about:blank", None);
+        engine.sync_page_identity("file:///etc/passwd", None);
+        engine.sync_page_identity("http://user:pass@evil.example.com/", None);
+        let got: Vec<&str> = engine.visited_origins.iter().map(String::as_str).collect();
+        assert_eq!(
+            got,
+            vec!["http://127.0.0.1:8080", "https://example.com:443"],
+            "visited origins must be canonical, deduped, web-only"
+        );
+        // No browser running: reset reports honestly and retains
+        // the set for a later live reset instead of dropping it.
+        let reset = engine.op_reset(500).expect("reset without browser");
+        assert_eq!(reset.data["reset"], true);
+        assert_eq!(reset.data["browserRunning"], false);
+        assert_eq!(reset.data["clearedOrigins"], 0);
+        assert_eq!(reset.data["cookiesCleared"], false);
+        assert_eq!(engine.visited_origins.len(), 2, "origins retained");
+        assert_eq!(
+            origin_string("http://[::1]:9000/x").as_deref(),
+            Some("http://[::1]:9000")
+        );
     }
 
     #[test]
@@ -14661,9 +30931,11 @@ mod tests {
             id: Some("pay".into()),
             label: "Pay A".into(),
             disabled: false,
+            sensitive: false,
             href: DestinationState::Absent,
             formaction: DestinationState::Absent,
             browse: true,
+            hidden: false,
         };
         let mut issued = browse_issued();
         issued.id = Some(long_id.clone());
