@@ -1,0 +1,876 @@
+//! Typed strict MCP face for the swarm research ledger (SWARM-01 / RESEARCH-01).
+//!
+//! Design:
+//! - Reuses `ledger.rs` (canonical scope keys, evidence binding, HMAC hash
+//!   chain, exclusive `flock` CAS) and `research.rs` (priority-ordered,
+//!   byte-budgeted digest and ready gate) directly — zero duplicated business
+//!   logic and zero separate lock files.
+//! - Exposed only when the launcher explicitly passes `--research` with `--mcp`.
+//!   Write tools require a launcher-fixed `--research-agent <id>`; no tool
+//!   schema accepts `agent`, `path`, `grant`, `bundle`, `op`, or `id`.
+//! - Every read/digest/status result is strictly bounded by item limits and
+//!   byte budgets so an agent cannot pull an unbounded ledger into context.
+
+use crate::ledger::{self, ClaimError, Ledger, NoteKind};
+use crate::research;
+use serde_json::{json, Map, Value};
+use std::path::Path;
+
+pub const DEFAULT_READ_LIMIT: usize = 50;
+pub const MAX_READ_LIMIT: usize = 200;
+pub const DEFAULT_READ_BUDGET_BYTES: usize = 16 * 1024;
+pub const MAX_READ_BUDGET_BYTES: usize = 256 * 1024;
+pub const MIN_BUDGET_BYTES: usize = 256;
+pub const DEFAULT_DIGEST_BUDGET_BYTES: usize = 4096;
+pub const MAX_DIGEST_BUDGET_BYTES: usize = 64 * 1024;
+pub const DEFAULT_STATUS_BUDGET_BYTES: usize = 4096;
+pub const MAX_STATUS_BUDGET_BYTES: usize = 64 * 1024;
+pub const MAX_ACTIVE_CLAIMS_RETURNED: usize = 32;
+
+/// Launcher-supplied research MCP configuration.
+#[derive(Debug, Clone)]
+pub struct ResearchConfig {
+    /// Fixed agent identity for write tools. `None` = read-only research mode.
+    pub agent: Option<String>,
+}
+
+pub(crate) type Prop = (&'static str, &'static str, &'static str);
+
+pub(crate) struct ResearchTool {
+    pub name: &'static str,
+    pub write: bool,
+    pub description: &'static str,
+    pub props: &'static [Prop],
+    pub required: &'static [&'static str],
+}
+
+pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
+    ResearchTool {
+        name: "nexus_research_claim",
+        write: true,
+        description: "Atomically claim a canonical URL+question scope with a lease under the \
+                      launcher-fixed research agent. Returns claimed:false with holder info on \
+                      collision.",
+        props: &[
+            ("scope", "string", "http(s) URL to claim"),
+            ("question", "string", "Optional research question"),
+            (
+                "leaseSecs",
+                "integer",
+                "Lease duration in seconds (1..=86400, default 900)",
+            ),
+        ],
+        required: &["scope"],
+    },
+    ResearchTool {
+        name: "nexus_research_release",
+        write: true,
+        description: "Release a scope claimed by the launcher-fixed research agent.",
+        props: &[
+            ("scope", "string", "http(s) URL of the claimed scope"),
+            ("question", "string", "Optional research question"),
+        ],
+        required: &["scope"],
+    },
+    ResearchTool {
+        name: "nexus_research_note",
+        write: true,
+        description: "Append a worker note (FAIL, OBSERVED, or RESULT) under the launcher-fixed \
+                      agent. Use nexus_research_fact for FACT notes.",
+        props: &[
+            ("kind", "string", "FAIL | OBSERVED | RESULT"),
+            ("scope", "string", "http(s) URL scope"),
+            ("question", "string", "Optional research question"),
+            ("text", "string", "Optional note text (max 512 bytes)"),
+            (
+                "citationUrl",
+                "string",
+                "Optional citation URL (must be paired with extractHash and bound)",
+            ),
+            (
+                "extractHash",
+                "string",
+                "Optional 64-hex SHA-256 of a recorded extract",
+            ),
+        ],
+        required: &["kind", "scope"],
+    },
+    ResearchTool {
+        name: "nexus_research_fact",
+        write: true,
+        description: "Append an evidence-bound FACT note under the launcher-fixed agent. \
+                      Requires text plus citationUrl and extractHash matching a recorded extract.",
+        props: &[
+            ("scope", "string", "http(s) URL scope"),
+            ("question", "string", "Optional research question"),
+            ("text", "string", "Non-empty fact claim (max 512 bytes)"),
+            ("citationUrl", "string", "Public http(s) citation URL"),
+            (
+                "extractHash",
+                "string",
+                "64-hex SHA-256 of the recorded extract",
+            ),
+        ],
+        required: &["scope", "text", "citationUrl", "extractHash"],
+    },
+    ResearchTool {
+        name: "nexus_research_corroborate",
+        write: true,
+        description: "Corroborate another agent's FACT with independent bound evidence (different \
+                      agent, different registrable host, different extract hash).",
+        props: &[
+            ("targetSeq", "integer", "Sequence number of the target FACT"),
+            (
+                "citationUrl",
+                "string",
+                "Independent public http(s) citation URL",
+            ),
+            (
+                "extractHash",
+                "string",
+                "64-hex SHA-256 of the recorded extract",
+            ),
+            ("text", "string", "Optional note text (max 512 bytes)"),
+        ],
+        required: &["targetSeq", "citationUrl", "extractHash"],
+    },
+    ResearchTool {
+        name: "nexus_research_dispute",
+        write: true,
+        description:
+            "Dispute a FACT with a mandatory reason (optional paired bound counter-evidence).",
+        props: &[
+            ("targetSeq", "integer", "Sequence number of the target FACT"),
+            ("text", "string", "Non-empty dispute reason (max 512 bytes)"),
+            (
+                "citationUrl",
+                "string",
+                "Optional counter-evidence URL (paired with extractHash)",
+            ),
+            (
+                "extractHash",
+                "string",
+                "Optional 64-hex SHA-256 counter-evidence hash",
+            ),
+        ],
+        required: &["targetSeq", "text"],
+    },
+    ResearchTool {
+        name: "nexus_research_read",
+        write: false,
+        description: "Read a bounded slice of ledger notes (delta since a seq cursor, or search \
+                      by query). Returns lastSeq of the last returned note so paging never skips.",
+        props: &[
+            (
+                "since",
+                "integer",
+                "Return notes with seq > since (default 0)",
+            ),
+            (
+                "query",
+                "string",
+                "Optional non-empty case-insensitive search query",
+            ),
+            (
+                "limit",
+                "integer",
+                "Max notes to return (1..=200, default 50)",
+            ),
+            (
+                "budgetBytes",
+                "integer",
+                "Serialized result byte cap (256..=262144, default 16384)",
+            ),
+        ],
+        required: &[],
+    },
+    ResearchTool {
+        name: "nexus_research_digest",
+        write: false,
+        description: "Return the byte-budgeted priority-ordered frontier digest (disputed, \
+                      unverified, unconfirmed, corroborated) and ready gate.",
+        props: &[(
+            "budgetBytes",
+            "integer",
+            "Serialized digest byte cap (256..=65536, default 4096)",
+        )],
+        required: &[],
+    },
+    ResearchTool {
+        name: "nexus_research_status",
+        write: false,
+        description:
+            "Return a compact, bounded research readiness and coordination status snapshot \
+                      (counts, ready gate, bounded active claims, launcher mode).",
+        props: &[(
+            "budgetBytes",
+            "integer",
+            "Serialized status byte cap (256..=65536, default 4096)",
+        )],
+        required: &[],
+    },
+];
+
+pub(crate) fn find_tool(name: &str) -> Option<&'static ResearchTool> {
+    RESEARCH_TOOLS.iter().find(|t| t.name == name)
+}
+
+pub(crate) fn visible_tools(cfg: &ResearchConfig) -> impl Iterator<Item = &'static ResearchTool> {
+    let can_write = cfg.agent.is_some();
+    RESEARCH_TOOLS.iter().filter(move |t| !t.write || can_write)
+}
+
+pub(crate) fn tool_json(t: &ResearchTool) -> Value {
+    let mut props = Map::new();
+    for (name, ty, desc) in t.props {
+        let mut p = Map::new();
+        p.insert("type".into(), json!(ty));
+        p.insert("description".into(), json!(desc));
+        props.insert((*name).into(), Value::Object(p));
+    }
+    json!({
+        "name": t.name,
+        "description": t.description,
+        "inputSchema": {
+            "type": "object",
+            "properties": props,
+            "required": t.required,
+            "additionalProperties": false
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared business logic (called by BOTH `run_ledger_mode` and MCP dispatch)
+// ---------------------------------------------------------------------------
+
+pub(crate) type OpErr = (String, &'static str);
+
+fn resolve_scope(scope_url: &str, question: Option<&str>) -> Result<String, OpErr> {
+    ledger::scope_key(scope_url, question).map_err(|code| (code, "scope must be an http(s) URL"))
+}
+
+pub(crate) fn claim(
+    path: &Path,
+    agent: &str,
+    scope_url: &str,
+    question: Option<&str>,
+    lease_secs: u64,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let scope = resolve_scope(scope_url, question)?;
+    ledger::with_locked_ledger(path, |l| match l.claim(agent, &scope, lease_secs, now) {
+        Ok(note) => Ok((
+            json!({
+                "claimed": true,
+                "scope": scope,
+                "holder": agent,
+                "leaseExpiry": note.lease_expiry,
+                "seq": note.seq
+            }),
+            Some(note),
+        )),
+        Err(ClaimError::Conflict(conflict)) => Ok((
+            json!({
+                "claimed": false,
+                "scope": scope,
+                "holder": conflict.holder,
+                "leaseExpiry": conflict.lease_expiry
+            }),
+            None,
+        )),
+        Err(ClaimError::Invalid(code)) => Err(code),
+    })
+    .map_err(|code| match code.as_str() {
+        "LEDGER_INVALID" => (code, "Invalid agent id or lease duration (1..=86400)"),
+        _ => (code, "Ledger unreadable; refusing to reset it"),
+    })
+}
+
+pub(crate) fn release(
+    path: &Path,
+    agent: &str,
+    scope_url: &str,
+    question: Option<&str>,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let scope = resolve_scope(scope_url, question)?;
+    let seq = ledger::with_locked_ledger(path, |l| {
+        let note = l.release(agent, &scope, now)?;
+        Ok((note.seq, Some(note)))
+    })
+    .map_err(|code| (code, "Only the claim holder can release"))?;
+    Ok(json!({"released": true, "scope": scope, "seq": seq}))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn note(
+    path: &Path,
+    agent: &str,
+    kind_raw: &str,
+    scope_url: &str,
+    question: Option<&str>,
+    text: Option<&str>,
+    citation_url: Option<&str>,
+    extract_hash: Option<&str>,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let kind = NoteKind::parse(kind_raw).map_err(|code| {
+        (
+            code,
+            "kind must be FACT|FAIL|OBSERVED|RESULT (CORROBORATE/DISPUTE have their own commands)",
+        )
+    })?;
+    let scope = resolve_scope(scope_url, question)?;
+    let note = ledger::with_locked_ledger(path, |l| {
+        let note = l.note(kind, agent, &scope, text, citation_url, extract_hash, now)?;
+        Ok((note.clone(), Some(note)))
+    })
+    .map_err(|code| {
+        (
+            code,
+            "FACT needs --citation <url> and --hash <sha256> of an extract Nexus recorded (run extract first; LEDGER_EVIDENCE_UNBOUND means no recorded extract matches)",
+        )
+    })?;
+    Ok(json!({"note": note}))
+}
+
+pub(crate) fn corroborate(
+    path: &Path,
+    agent: &str,
+    target_seq: u64,
+    citation_url: Option<&str>,
+    extract_hash: Option<&str>,
+    text: Option<&str>,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let note = ledger::with_locked_ledger(path, |l| {
+        let note = l.corroborate(agent, target_seq, citation_url, extract_hash, text, now)?;
+        Ok((note.clone(), Some(note)))
+    })
+    .map_err(|code| {
+        (
+            code,
+            "Corroboration needs a different agent + independent-host evidence; dispute needs a reason",
+        )
+    })?;
+    Ok(json!({"note": note}))
+}
+
+pub(crate) fn dispute(
+    path: &Path,
+    agent: &str,
+    target_seq: u64,
+    text: Option<&str>,
+    citation_url: Option<&str>,
+    extract_hash: Option<&str>,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let note = ledger::with_locked_ledger(path, |l| {
+        let note = l.dispute(agent, target_seq, text, citation_url, extract_hash, now)?;
+        Ok((note.clone(), Some(note)))
+    })
+    .map_err(|code| {
+        (
+            code,
+            "Corroboration needs a different agent + independent-host evidence; dispute needs a reason",
+        )
+    })?;
+    Ok(json!({"note": note}))
+}
+
+pub(crate) fn digest_json(path: &Path, budget_bytes: usize, now: u64) -> Result<Value, OpErr> {
+    let l = ledger::load_ledger(path)
+        .map_err(|code| (code, "Ledger unreadable; refusing to reset it"))?;
+    let digest = research::digest(&l, now, budget_bytes);
+    serde_json::to_value(digest)
+        .map_err(|_| ("INTERNAL_ERROR".to_string(), "Failed to serialize digest"))
+}
+
+fn serialized_len(val: &Value) -> usize {
+    serde_json::to_string(val).map_or(usize::MAX, |s| s.len())
+}
+
+fn bounded_active_claims(l: &Ledger, now: u64, max_items: usize) -> (Vec<Value>, usize, bool) {
+    let all = l.active_claims(now);
+    let total = all.len();
+    let mut out = Vec::with_capacity(total.min(max_items));
+    for (scope, holder, expiry) in all.into_iter().take(max_items) {
+        out.push(json!({
+            "scope": scope,
+            "holder": holder,
+            "leaseExpiry": expiry
+        }));
+    }
+    let omitted = total - out.len();
+    (out, omitted, omitted > 0)
+}
+
+pub(crate) fn read(
+    path: &Path,
+    since: u64,
+    query: Option<&str>,
+    limit: usize,
+    budget_bytes: usize,
+    now: u64,
+) -> Result<Value, OpErr> {
+    if let Some(q) = query {
+        if q.trim().is_empty() {
+            return Err(("LEDGER_INVALID".to_string(), "query must be non-empty"));
+        }
+    }
+    let notes = ledger::load_notes(path)
+        .map_err(|code| (code, "Ledger unreadable; refusing to reset it"))?;
+    let l = Ledger::from_notes(notes);
+    let head = l.head_seq();
+    let matched = match query {
+        Some(q) => l.search(q),
+        None => l.delta(since),
+    };
+    let total = matched.len();
+    let (mut active_claims, mut claims_omitted, mut claims_truncated) =
+        bounded_active_claims(&l, now, MAX_ACTIVE_CLAIMS_RETURNED);
+
+    // Build payload starting empty, then admit activeClaims and notes up to budgetBytes.
+    let mut out_notes: Vec<Value> = Vec::new();
+    let build = |notes: &[Value],
+                 claims: &[Value],
+                 claims_omitted: usize,
+                 claims_truncated: bool|
+     -> Value {
+        let returned = notes.len();
+        let omitted = total.saturating_sub(returned);
+        let last_seq = notes
+            .last()
+            .and_then(|n| n.get("seq").and_then(Value::as_u64))
+            .unwrap_or_else(|| since.min(head));
+        json!({
+            "count": total,
+            "returned": returned,
+            "omitted": omitted,
+            "truncated": omitted > 0,
+            "lastSeq": last_seq,
+            "notes": notes,
+            "activeClaims": claims,
+            "claimsOmitted": claims_omitted,
+            "claimsTruncated": claims_truncated
+        })
+    };
+
+    // Fit active claims first (trimmed if budget is tight), leaving room for notes.
+    while !active_claims.is_empty()
+        && serialized_len(&build(
+            &[],
+            &active_claims,
+            claims_omitted,
+            claims_truncated,
+        )) > budget_bytes
+    {
+        active_claims.pop();
+        claims_omitted += 1;
+        claims_truncated = true;
+    }
+
+    for note in matched.into_iter().take(limit) {
+        let val = serde_json::to_value(note)
+            .map_err(|_| ("INTERNAL_ERROR".to_string(), "Failed to serialize note"))?;
+        out_notes.push(val);
+        if serialized_len(&build(
+            &out_notes,
+            &active_claims,
+            claims_omitted,
+            claims_truncated,
+        )) > budget_bytes
+        {
+            out_notes.pop();
+            break;
+        }
+    }
+
+    Ok(build(
+        &out_notes,
+        &active_claims,
+        claims_omitted,
+        claims_truncated,
+    ))
+}
+
+pub(crate) fn status(
+    path: &Path,
+    agent: Option<&str>,
+    budget_bytes: usize,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let l = ledger::load_ledger(path)
+        .map_err(|code| (code, "Ledger unreadable; refusing to reset it"))?;
+    let d = research::digest(&l, now, MIN_BUDGET_BYTES);
+    let head_seq = l.head_seq();
+    let note_count = l.notes().len();
+    let (mut active_claims, mut claims_omitted, mut claims_truncated) =
+        bounded_active_claims(&l, now, MAX_ACTIVE_CLAIMS_RETURNED);
+
+    let build = |claims: &[Value], claims_omitted: usize, claims_truncated: bool| -> Value {
+        json!({
+            "ready": d.ready,
+            "facts": d.facts,
+            "corroborated": d.corroborated,
+            "disputed": d.disputed,
+            "unverified": d.unverified,
+            "unconfirmed": d.unconfirmed,
+            "evidenceRegistryCorrupt": d.evidence_registry_corrupt,
+            "fails": d.fails,
+            "noteCount": note_count,
+            "headSeq": head_seq,
+            "activeClaimCount": d.active_claims,
+            "activeClaims": claims,
+            "claimsOmitted": claims_omitted,
+            "claimsTruncated": claims_truncated,
+            "readOnly": agent.is_none(),
+            "researchAgent": agent
+        })
+    };
+
+    while !active_claims.is_empty()
+        && serialized_len(&build(&active_claims, claims_omitted, claims_truncated)) > budget_bytes
+    {
+        active_claims.pop();
+        claims_omitted += 1;
+        claims_truncated = true;
+    }
+
+    Ok(build(&active_claims, claims_omitted, claims_truncated))
+}
+
+// ---------------------------------------------------------------------------
+// Strict MCP dispatch
+// ---------------------------------------------------------------------------
+
+fn opt_u64(args: &Map<String, Value>, key: &str, default: u64) -> Result<u64, OpErr> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_u64().ok_or_else(|| {
+            (
+                "LEDGER_INVALID".to_string(),
+                "Integer argument must be non-negative",
+            )
+        }),
+    }
+}
+
+fn opt_bounded_usize(
+    args: &Map<String, Value>,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, OpErr> {
+    let raw = opt_u64(args, key, default as u64)?;
+    let val = usize::try_from(raw).map_err(|_| {
+        (
+            "LEDGER_INVALID".to_string(),
+            "Numeric argument out of range",
+        )
+    })?;
+    if val < min || val > max {
+        return Err((
+            "LEDGER_INVALID".to_string(),
+            "Numeric argument out of range",
+        ));
+    }
+    Ok(val)
+}
+
+fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, OpErr> {
+    args.get(key).and_then(Value::as_str).ok_or_else(|| {
+        (
+            "LEDGER_INVALID".to_string(),
+            "Missing required string argument",
+        )
+    })
+}
+
+fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+/// Execute a validated `nexus_research_*` tool call. Returns a JSONL-shaped
+/// envelope matching every other tool in `mcp.rs`.
+pub(crate) fn dispatch(
+    cfg: &ResearchConfig,
+    tool: &ResearchTool,
+    args: &Map<String, Value>,
+    call_id: &str,
+) -> Value {
+    let path = ledger::ledger_path();
+    let now = crate::schedule::now_unix();
+    let res = dispatch_at(cfg, tool, args, &path, now);
+    match res {
+        Ok(result) => json!({
+            "ok": true,
+            "id": call_id,
+            "op": tool.name,
+            "result": result,
+            "modelCalls": 0
+        }),
+        Err((code, msg)) => crate::make_error_response(
+            Some(Value::String(call_id.to_string())),
+            Some(tool.name),
+            &code,
+            msg,
+            None,
+        ),
+    }
+}
+
+fn dispatch_at(
+    cfg: &ResearchConfig,
+    tool: &ResearchTool,
+    args: &Map<String, Value>,
+    path: &Path,
+    now: u64,
+) -> Result<Value, OpErr> {
+    if tool.write && cfg.agent.is_none() {
+        return Err((
+            "RESEARCH_AGENT_REQUIRED".to_string(),
+            "Research write tools require --research-agent <id> at launch",
+        ));
+    }
+    let agent = cfg.agent.as_deref().unwrap_or("");
+    match tool.name {
+        "nexus_research_claim" => {
+            let scope = req_str(args, "scope")?;
+            let question = opt_str(args, "question");
+            let lease_secs = opt_u64(args, "leaseSecs", ledger::DEFAULT_LEASE_SECS)?;
+            claim(path, agent, scope, question, lease_secs, now)
+        }
+        "nexus_research_release" => {
+            let scope = req_str(args, "scope")?;
+            let question = opt_str(args, "question");
+            release(path, agent, scope, question, now)
+        }
+        "nexus_research_note" => {
+            let kind_raw = req_str(args, "kind")?;
+            if !matches!(
+                kind_raw.to_ascii_uppercase().as_str(),
+                "FAIL" | "OBSERVED" | "RESULT"
+            ) {
+                return Err((
+                    "LEDGER_INVALID".to_string(),
+                    "kind must be FAIL|OBSERVED|RESULT (use nexus_research_fact for FACT)",
+                ));
+            }
+            note(
+                path,
+                agent,
+                kind_raw,
+                req_str(args, "scope")?,
+                opt_str(args, "question"),
+                opt_str(args, "text"),
+                opt_str(args, "citationUrl"),
+                opt_str(args, "extractHash"),
+                now,
+            )
+        }
+        "nexus_research_fact" => note(
+            path,
+            agent,
+            "FACT",
+            req_str(args, "scope")?,
+            opt_str(args, "question"),
+            Some(req_str(args, "text")?),
+            Some(req_str(args, "citationUrl")?),
+            Some(req_str(args, "extractHash")?),
+            now,
+        ),
+        "nexus_research_corroborate" => corroborate(
+            path,
+            agent,
+            opt_u64(args, "targetSeq", 0)?,
+            Some(req_str(args, "citationUrl")?),
+            Some(req_str(args, "extractHash")?),
+            opt_str(args, "text"),
+            now,
+        ),
+        "nexus_research_dispute" => dispute(
+            path,
+            agent,
+            opt_u64(args, "targetSeq", 0)?,
+            Some(req_str(args, "text")?),
+            opt_str(args, "citationUrl"),
+            opt_str(args, "extractHash"),
+            now,
+        ),
+        "nexus_research_read" => {
+            let since = opt_u64(args, "since", 0)?;
+            let query = opt_str(args, "query");
+            let limit = opt_bounded_usize(args, "limit", DEFAULT_READ_LIMIT, 1, MAX_READ_LIMIT)?;
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                DEFAULT_READ_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                MAX_READ_BUDGET_BYTES,
+            )?;
+            read(path, since, query, limit, budget, now)
+        }
+        "nexus_research_digest" => {
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                DEFAULT_DIGEST_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                MAX_DIGEST_BUDGET_BYTES,
+            )?;
+            digest_json(path, budget, now)
+        }
+        "nexus_research_status" => {
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                DEFAULT_STATUS_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                MAX_STATUS_BUDGET_BYTES,
+            )?;
+            status(path, cfg.agent.as_deref(), budget, now)
+        }
+        _ => Err(("UNSUPPORTED_OP".to_string(), "Unknown tool")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schemas_never_expose_path_grant_or_agent() {
+        assert_eq!(RESEARCH_TOOLS.len(), 9);
+        for t in RESEARCH_TOOLS {
+            let j = tool_json(t);
+            let schema = &j["inputSchema"];
+            assert_eq!(schema["type"], "object");
+            assert_eq!(schema["additionalProperties"], false);
+            let props = schema["properties"].as_object().unwrap();
+            for bad in ["path", "ledgerPath", "grant", "bundle", "op", "id", "agent"] {
+                assert!(!props.contains_key(bad), "{} exposes {bad}", t.name);
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_read_pages_and_respects_byte_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        for i in 0..10 {
+            note(
+                &path,
+                "worker-1",
+                "OBSERVED",
+                &format!("https://s-{i}.example/p"),
+                None,
+                Some(&"x".repeat(120)),
+                None,
+                None,
+                100 + i,
+            )
+            .unwrap();
+        }
+        let r = read(&path, 0, None, 200, 600, 200).unwrap();
+        let len = serialized_len(&r);
+        assert!(len <= 600, "got {len} bytes");
+        assert!(r["truncated"].as_bool().unwrap());
+        assert_eq!(
+            r["returned"].as_u64().unwrap() + r["omitted"].as_u64().unwrap(),
+            10
+        );
+        let cursor = r["lastSeq"].as_u64().unwrap();
+        assert_eq!(cursor, r["returned"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn status_and_read_only_refuse_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let ro = ResearchConfig { agent: None };
+        let claim_tool = find_tool("nexus_research_claim").unwrap();
+        let err = dispatch_at(
+            &ro,
+            claim_tool,
+            json!({"scope": "https://a.example/"}).as_object().unwrap(),
+            &path,
+            100,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "RESEARCH_AGENT_REQUIRED");
+        let st = status(&path, None, 4096, 100).unwrap();
+        assert_eq!(st["ready"], false);
+        assert_eq!(st["readOnly"], true);
+        assert_eq!(st["researchAgent"], Value::Null);
+    }
+
+    #[test]
+    fn bound_fact_and_corroboration_via_dispatch_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let reg = ledger::registry_path_for(&path);
+        let h1 =
+            ledger::record_extract(&reg, "https://a.example/x", "fact one", false, 10).unwrap();
+        let h2 =
+            ledger::record_extract(&reg, "https://b.example/y", "fact two", false, 11).unwrap();
+        let cfg_a = ResearchConfig {
+            agent: Some("alpha".into()),
+        };
+        let cfg_b = ResearchConfig {
+            agent: Some("beta".into()),
+        };
+        let fact_tool = find_tool("nexus_research_fact").unwrap();
+        let f = dispatch_at(
+            &cfg_a,
+            fact_tool,
+            json!({
+                "scope": "https://a.example/x",
+                "text": "water boils at 100C",
+                "citationUrl": "https://a.example/x",
+                "extractHash": h1
+            })
+            .as_object()
+            .unwrap(),
+            &path,
+            20,
+        )
+        .unwrap();
+        let seq = f["note"]["seq"].as_u64().unwrap();
+        let corr_tool = find_tool("nexus_research_corroborate").unwrap();
+        let err = dispatch_at(
+            &cfg_a,
+            corr_tool,
+            json!({
+                "targetSeq": seq,
+                "citationUrl": "https://b.example/y",
+                "extractHash": h2
+            })
+            .as_object()
+            .unwrap(),
+            &path,
+            21,
+        )
+        .unwrap_err();
+        assert_eq!(err.0, "RESEARCH_SELF_CORROBORATION");
+        dispatch_at(
+            &cfg_b,
+            corr_tool,
+            json!({
+                "targetSeq": seq,
+                "citationUrl": "https://b.example/y",
+                "extractHash": h2
+            })
+            .as_object()
+            .unwrap(),
+            &path,
+            22,
+        )
+        .unwrap();
+        let d = digest_json(&path, 4096, 23).unwrap();
+        assert_eq!(d["ready"], true);
+        assert_eq!(d["corroborated"], 1);
+    }
+}

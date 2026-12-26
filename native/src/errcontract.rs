@@ -824,6 +824,57 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "fix_replay_preflight",
             "Fix details.invalidSteps; zero steps executed, then send the corrected replay.",
         ),
+        // Ledger & research MCP codes (SWARM-01 / RESEARCH-01).
+        "LEDGER_INVALID" | "RESEARCH_INVALID" => spec(
+            false,
+            "fix_input",
+            "Fix the invalid ledger or research argument and resend.",
+        ),
+        "LEDGER_NOT_HOLDER" => spec(
+            false,
+            "check_claim_holder",
+            "Only the current claim holder can release this scope.",
+        ),
+        "LEDGER_FACT_UNVERIFIED" => spec(
+            false,
+            "provide_bound_evidence",
+            "Provide a public http(s) citation URL and 64-hex extract SHA-256.",
+        ),
+        "LEDGER_EVIDENCE_UNBOUND" => spec(
+            false,
+            "extract_before_fact",
+            "Extract the cited public page through Nexus before citing it in a FACT or corroboration.",
+        ),
+        "LEDGER_CORRUPT" | "EXTRACT_REGISTRY_CORRUPT" => spec(
+            false,
+            "inspect_ledger_integrity",
+            "Ledger or extract registry failed integrity verification; do not reset it automatically.",
+        ),
+        "EXTRACT_NOT_RECORDABLE" => spec(
+            false,
+            "use_public_extract",
+            "Only non-empty extracts from public http(s) URLs can be recorded as evidence.",
+        ),
+        "RESEARCH_TARGET_INVALID" => spec(
+            false,
+            "check_target_seq",
+            "targetSeq must reference an existing FACT note.",
+        ),
+        "RESEARCH_SELF_CORROBORATION" | "RESEARCH_NOT_INDEPENDENT" => spec(
+            false,
+            "use_independent_source",
+            "Corroboration requires a different agent, registrable host, and extract hash.",
+        ),
+        "RESEARCH_DUPLICATE" => spec(
+            false,
+            "skip_duplicate_vote",
+            "This agent has already recorded that judgement for the target FACT.",
+        ),
+        "RESEARCH_AGENT_REQUIRED" => spec(
+            false,
+            "configure_launcher",
+            "Relaunch with --mcp --research --research-agent <id> to enable research writes.",
+        ),
         _ => return None,
     })
 }
@@ -1194,6 +1245,7 @@ mod tests {
             include_str!("deadline_sched_tests.rs"),
         ),
         ("mcp.rs", include_str!("mcp.rs")),
+        ("research_mcp.rs", include_str!("research_mcp.rs")),
         ("engine/warm_reset.rs", include_str!("engine/warm_reset.rs")),
         ("cdp/warm_context.rs", include_str!("cdp/warm_context.rs")),
         ("cpu_cost.rs", include_str!("cpu_cost.rs")),
