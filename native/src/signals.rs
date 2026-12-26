@@ -1227,6 +1227,7 @@ mod tests {
                     },
                     dedup_key: None,
                 }),
+                coverage: None,
                 prev: None,
                 mac: None,
             };

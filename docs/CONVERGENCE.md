@@ -7,7 +7,7 @@ authenticated swarm ledger (`ledger.jsonl`), unifying:
 - Section 8 structured signals and explicit evidence-bound dispute resolution
 
 The single decision function lives in
-[`native/src/convergence.rs`](file:///home/ubuntu/repos/nexus-convergence/native/src/convergence.rs)
+[`native/src/convergence.rs`](../native/src/convergence.rs)
 (`evaluate_from_facts`) and is reused directly by:
 - CLI: `nexus ledger digest [--budget-bytes <n>]`
 - MCP: `nexus_research_digest`
@@ -59,6 +59,7 @@ every gate passes and `blockers` is empty:
    - `MISSING_REQUIRED_EVIDENCE` (`HIGH`): active `MISSING_EVIDENCE` or `MISSING_CITATION`.
    - `STALE_EVIDENCE` (`HIGH`): active `STALE_FINDING`.
    - `UNRESOLVED_TASK` (`MEDIUM`): active `FOLLOW_UP`, `UNRESOLVED_QUESTION`, `KNOWLEDGE_GAP`, `CONTRADICTION`, or `SOURCE_CONFLICT`.
+   - **Protected expiry policy**: reading, listing, digesting, or advancing time never expires a signal. Explicit `EXPIRED` transitions are refused (`SIGNAL_TRANSITION_INVALID`) on write and ignored during history projection for `CRITICAL` signals, `MISSING_EVIDENCE`, `MISSING_CITATION`, and `HIGH` `CONTRADICTION` / `SOURCE_CONFLICT` signals—even after restart or with rationale/evidence attached—so all surfaces keep blocking until an evidence-backed `RESOLVED` transition. Non-critical `KNOWLEDGE_GAP`, `FOLLOW_UP`, `UNRESOLVED_QUESTION`, and `STALE_FINDING` signals, plus `LOW`/`MEDIUM` `CONTRADICTION`/`SOURCE_CONFLICT` signals, retain explicit reasoned `EXPIRED` support.
 
 ## Backward Compatibility & Bounded Output
 
