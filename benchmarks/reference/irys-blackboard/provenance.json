@@ -1,0 +1,51 @@
+{
+  "reference_name": "irys-blackboard",
+  "repository_url": "https://github.com/dl1683/irys-stateful-swarms.git",
+  "source_subdir": "packages/blackboard-mcp",
+  "pinned_commit_sha": "df4904836f9132288ecc110192798d59ab00f943",
+  "package_name": "@iqidis/blackboard-mcp",
+  "package_json_version": "0.2.4",
+  "package_lock_version_field": "0.2.0",
+  "mcp_server_reported_version": "0.2.0",
+  "mcp_server_name": "blackboard",
+  "lockfile_version": 3,
+  "tracked_file_count": 29,
+  "source_extraction": "git archive from pinned HEAD (df4904836f9132288ecc110192798d59ab00f943:packages/blackboard-mcp)",
+  "source_repo_required_arg": "--source-repo",
+  "license": "MIT",
+  "license_file": "LICENSE.upstream.txt",
+  "license_copyright": "Copyright (c) 2026 Devansh",
+  "vendored": false,
+  "runtime": {
+    "node": "v24.22.3",
+    "npm": "10.8.3",
+    "required_node_major": 24
+  },
+  "install_command": "npm ci --ignore-scripts --prefer-offline --no-audit --no-fund",
+  "build_command": "npm run build",
+  "upstream_test_command": "npm test",
+  "tool_count": 14,
+  "tools": [
+    "bb_create",
+    "bb_add_document",
+    "bb_add_entries",
+    "bb_add_signal",
+    "bb_get_state",
+    "bb_mark_read",
+    "bb_search",
+    "bb_convergence",
+    "bb_synthesis",
+    "bb_iterate",
+    "bb_snapshot",
+    "bb_list",
+    "bb_diagram",
+    "bb_export"
+  ],
+  "normalization": {
+    "blackboard_id": "<BB_ID>",
+    "project_dir": "<PROJECT_DIR>",
+    "iso_timestamp": "<ISO_TIMESTAMP>",
+    "filename_timestamp": "<FILE_TIMESTAMP>"
+  },
+  "synthetic_data_only": true
+}
