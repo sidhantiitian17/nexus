@@ -297,6 +297,18 @@ printf '%s\n' '{"id":"1","op":"ping"}' '{"id":"2","op":"exit"}' | ./bin/nexus --
 ./bin/nexus --sandbox-probe
 ```
 
+### 6. Project-Scoped Memory (Experimental)
+
+Explicit opt-in, operator-root SQLite memory (`nexus memory`; entries are
+always marked `unverified_memory`). See [docs/irys/memory.md](docs/irys/memory.md)
+for scope, verification logs, and limits.
+
+```bash
+./bin/nexus memory init --root /tmp/mem-demo --project demo
+./bin/nexus memory add --root /tmp/mem-demo --project demo --scope arch --kind decision --content "Use SQLite WAL"
+./bin/nexus memory search --root /tmp/mem-demo --project demo --query WAL
+```
+
 ## Tests & Benchmarks
 
 - **Native offline unit tests (`scripts/native-test.sh`):**

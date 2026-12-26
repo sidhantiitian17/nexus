@@ -32,6 +32,7 @@ mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch
 mod mandate;
 mod mcp;
+mod memory;
 mod module;
 mod ocr;
 #[allow(dead_code)] // OUTBOX-01 transactional outbox, not yet wired into dispatch
@@ -121,6 +122,7 @@ enum Mode {
     Trust,
     Tatkal,
     Avatar,
+    Memory,
     Help,
     Version,
 }
@@ -174,6 +176,7 @@ struct CliOpts {
     trust_args: Vec<String>,
     tatkal_args: Vec<String>,
     avatar_args: Vec<String>,
+    memory_args: Vec<String>,
     avatar_hud: bool,
     bundle_id: Option<String>,
     bundle_origin: Option<String>,
@@ -628,6 +631,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut trust_args: Vec<String> = Vec::new();
     let mut tatkal_args: Vec<String> = Vec::new();
     let mut avatar_args: Vec<String> = Vec::new();
+    let mut memory_args: Vec<String> = Vec::new();
     let mut bundle_id: Option<String> = None;
     let mut bundle_origin: Option<String> = None;
     let mut worker_grant: Option<String> = None;
@@ -787,6 +791,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "avatar" if mode.is_none() => {
                 mode = Some(Mode::Avatar);
                 avatar_args = args[i + 1..].to_vec();
+                break;
+            }
+            "memory" if mode.is_none() => {
+                mode = Some(Mode::Memory);
+                memory_args = args[i + 1..].to_vec();
                 break;
             }
             "--allow-non-loopback" => {
@@ -1366,6 +1375,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         trust_args,
         tatkal_args,
         avatar_args,
+        memory_args,
         avatar_hud,
         bundle_id,
         bundle_origin,
@@ -4718,6 +4728,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
         Mode::Trust => Some(("trust", &opts.trust_args)),
         Mode::Tatkal => Some(("tatkal", &opts.tatkal_args)),
         Mode::Avatar => Some(("avatar", &opts.avatar_args)),
+        Mode::Memory => Some(("memory", &opts.memory_args)),
         _ => None,
     }
 }
@@ -7447,6 +7458,7 @@ fn main() -> ExitCode {
         Mode::Trust => run_trust_mode(&opts.trust_args),
         Mode::Tatkal => run_tatkal_mode(&opts.tatkal_args),
         Mode::Avatar => avatar::run_avatar_mode(&opts.avatar_args),
+        Mode::Memory => memory::run_memory_mode(&opts.memory_args),
         Mode::Replay | Mode::Jsonl | Mode::Interactive => {
             let term_flag = Arc::new(AtomicBool::new(false));
             let _ = flag::register(SIGINT, Arc::clone(&term_flag));
