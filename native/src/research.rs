@@ -75,13 +75,28 @@ pub struct Digest {
     pub omitted: usize,
     pub truncated: bool,
     pub items: Vec<FactStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub convergence: Option<crate::convergence::DigestConvergence>,
 }
 
-/// Byte-budgeted frontier digest. The serialized JSON of the returned
-/// digest is <= `budget_bytes` whenever the budget can hold the counts
-/// envelope at all; items are admitted disputed-first so truncation
-/// drops corroborated facts, never problems.
-pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
+/// Evaluated RESEARCH-01 fact/claim counters shared with `convergence.rs`
+/// so validation runs once and zero logic is duplicated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FactEval {
+    pub facts: usize,
+    pub corroborated: usize,
+    pub disputed: usize,
+    pub resolved_disputes: usize,
+    pub unverified: usize,
+    pub unconfirmed: usize,
+    pub evidence_registry_corrupt: bool,
+    pub active_claims: usize,
+    pub fails: usize,
+}
+
+/// Independently evaluate all FACT, CORROBORATE, DISPUTE, RESOLVE_DISPUTE,
+/// and active claim state from the authenticated ledger.
+pub(crate) fn evaluate_facts(ledger: &Ledger, now: u64) -> (FactEval, Vec<FactStatus>) {
     // Counted corroborations are re-validated here, not trusted from
     // admission: bound to a recorded extract, different agent
     // (case-insensitive), different registrable host, different
@@ -190,8 +205,6 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
     let unconfirmed = items.iter().filter(|i| i.status == "UNCONFIRMED").count();
     let corroborated = facts - disputed - unverified - unconfirmed;
     let active_claims = ledger.active_claims(now).len();
-    let ready =
-        facts > 0 && disputed == 0 && unverified == 0 && unconfirmed == 0 && active_claims == 0;
     // Problems first: truncation must drop settled facts, never disputes.
     let rank = |status: &str| match status {
         "DISPUTED" => 0,
@@ -200,8 +213,7 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
         _ => 3,
     };
     items.sort_by_key(|i| (rank(&i.status), i.seq));
-    let mut digest = Digest {
-        ready,
+    let eval = FactEval {
         facts,
         corroborated,
         disputed,
@@ -211,10 +223,67 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
         evidence_registry_corrupt: ledger.registry_corrupt(),
         active_claims,
         fails,
+    };
+    (eval, items)
+}
+
+/// Byte-budgeted frontier digest. The serialized JSON of the returned
+/// digest is <= `budget_bytes` whenever the budget can hold the counts
+/// envelope at all; items are admitted disputed-first so truncation
+/// drops corroborated facts, never problems. `ready` is always derived
+/// from `convergence::evaluate_from_facts` (single decision source).
+pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
+    let (eval, items) = evaluate_facts(ledger, now);
+    let decision = crate::convergence::evaluate_from_facts(ledger, &eval);
+    let full_conv = crate::convergence::digest_summary(&decision);
+    let ready = decision.converged;
+    let facts = eval.facts;
+    let mut conv_slot = full_conv
+        .as_ref()
+        .map(|c| crate::convergence::DigestConvergence {
+            converged: c.converged,
+            blocker_count: c.blocker_count,
+            blockers: Vec::new(),
+            blockers_omitted: c.blocker_count,
+            truncated: c.blocker_count > 0,
+        });
+    let mut digest = Digest {
+        ready,
+        facts,
+        corroborated: eval.corroborated,
+        disputed: eval.disputed,
+        resolved_disputes: eval.resolved_disputes,
+        unverified: eval.unverified,
+        unconfirmed: eval.unconfirmed,
+        evidence_registry_corrupt: eval.evidence_registry_corrupt,
+        active_claims: eval.active_claims,
+        fails: eval.fails,
         omitted: facts,
         truncated: facts > 0,
         items: Vec::new(),
+        convergence: conv_slot.clone(),
     };
+    // Admit bounded convergence blockers only if they fit the budget.
+    if let (Some(full), Some(ref mut slot)) = (&full_conv, &mut conv_slot) {
+        for b in &full.blockers {
+            slot.blockers.push(b.clone());
+            slot.blockers_omitted = full.blocker_count.saturating_sub(slot.blockers.len());
+            slot.truncated = slot.blockers_omitted > 0;
+            digest.convergence = Some(slot.clone());
+            if serde_json::to_string(&digest).map_or(usize::MAX, |j| j.len()) > budget_bytes {
+                slot.blockers.pop();
+                slot.blockers_omitted = full.blocker_count.saturating_sub(slot.blockers.len());
+                slot.truncated = slot.blockers_omitted > 0;
+                digest.convergence = Some(slot.clone());
+                break;
+            }
+        }
+        // If even the compact convergence envelope exceeds a tiny budget, drop it
+        // while keeping `ready` exact.
+        if serde_json::to_string(&digest).map_or(usize::MAX, |j| j.len()) > budget_bytes {
+            digest.convergence = None;
+        }
+    }
     for item in items {
         digest.items.push(item);
         digest.omitted -= 1;
@@ -519,6 +588,7 @@ mod tests {
             dispute_seq: None,
             corroboration_seq: None,
             signal: None,
+            coverage: None,
             prev: None,
             mac: None,
         }
