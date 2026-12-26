@@ -532,6 +532,7 @@ pub fn create(
                 source_refs: source_refs.clone(),
                 dedup_key: Some(dedup_key.clone()),
             }),
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -656,6 +657,7 @@ pub fn update(
                 source_refs: source_refs.clone(),
                 dedup_key: None,
             }),
+            coverage: None,
             prev: None,
             mac: None,
         };
