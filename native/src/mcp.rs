@@ -701,6 +701,7 @@ pub struct Server<F> {
     exec: F,
     initialized: bool,
     seq: u64,
+    research: Option<crate::research_mcp::ResearchConfig>,
 }
 
 impl<F: FnMut(&Value) -> Value> Server<F> {
@@ -709,7 +710,13 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
             exec,
             initialized: false,
             seq: 0,
+            research: None,
         }
+    }
+
+    pub fn with_research(mut self, research: Option<crate::research_mcp::ResearchConfig>) -> Self {
+        self.research = research;
+        self
     }
 
     pub fn handle_line(&mut self, line: &[u8]) -> Option<Value> {
@@ -802,10 +809,15 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
                 "SESSION_NOT_INITIALIZED",
                 "Send initialize first",
             )),
-            "tools/list" => Some(rpc_result(
-                reply_id,
-                json!({"tools": TOOLS.iter().map(tool_json).collect::<Vec<_>>()}),
-            )),
+            "tools/list" => {
+                let mut tools: Vec<Value> = TOOLS.iter().map(tool_json).collect();
+                if let Some(cfg) = &self.research {
+                    tools.extend(
+                        crate::research_mcp::visible_tools(cfg).map(crate::research_mcp::tool_json),
+                    );
+                }
+                Some(rpc_result(reply_id, json!({"tools": tools})))
+            }
             "tools/call" => Some(self.call(reply_id, params)),
             _ => Some(rpc_error(
                 reply_id,
@@ -831,6 +843,34 @@ impl<F: FnMut(&Value) -> Value> Server<F> {
         };
         if HUMAN_ONLY.contains(&name) {
             return rpc_result(id, tool_result(&human_only_reply(name)));
+        }
+        if let Some(rtool) = crate::research_mcp::find_tool(name) {
+            let Some(cfg) = &self.research else {
+                let reply =
+                    crate::make_error_response(None, None, "UNSUPPORTED_OP", "Unknown tool", None);
+                return rpc_result(id, tool_result(&reply));
+            };
+            if rtool.write && cfg.agent.is_none() {
+                self.seq += 1;
+                let call_id = format!("mcp-{}", self.seq);
+                let reply = crate::research_mcp::dispatch(cfg, rtool, &args, &call_id);
+                return rpc_result(id, tool_result(&reply));
+            }
+            for (k, v) in &args {
+                let Some((_, ty, _)) = rtool.props.iter().find(|(n, _, _)| n == k) else {
+                    return bad("Unknown argument for this tool");
+                };
+                if !type_ok(ty, v) {
+                    return bad(&format!("Argument \"{k}\" must be of type {ty}"));
+                }
+            }
+            if let Some(missing) = rtool.required.iter().find(|r| !args.contains_key(**r)) {
+                return bad(&format!("Missing required argument \"{missing}\""));
+            }
+            self.seq += 1;
+            let call_id = format!("mcp-{}", self.seq);
+            let reply = crate::research_mcp::dispatch(cfg, rtool, &args, &call_id);
+            return rpc_result(id, tool_result(&reply));
         }
         let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
             let reply =
@@ -1039,12 +1079,17 @@ impl Read for PollStdin<'_> {
 
 /// `nexus --mcp`: serve MCP on stdio. Chrome starts lazily on the
 /// first browser tool; initialize/tools/list/ping never launch it.
-pub fn run(engine: &mut crate::engine::Engine, stop: &AtomicBool) -> std::process::ExitCode {
+pub fn run(
+    engine: &mut crate::engine::Engine,
+    stop: &AtomicBool,
+    research: Option<crate::research_mcp::ResearchConfig>,
+) -> std::process::ExitCode {
     let mut recorder = crate::decision::Recorder::open_if_enabled(&crate::decision::decision_dir());
     let reader = io::BufReader::with_capacity(64 * 1024, PollStdin { stop });
     let mut out = io::stdout().lock();
     {
-        let mut server = Server::new(|cmd: &Value| step(engine, &mut recorder, stop, cmd));
+        let mut server = Server::new(|cmd: &Value| step(engine, &mut recorder, stop, cmd))
+            .with_research(research);
         serve(reader, &mut out, &mut server, stop);
     }
     let _ = engine.execute(&json!({"op": "exit"}));
