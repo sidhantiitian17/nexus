@@ -11,6 +11,7 @@
 //! - Every read/digest/status result is strictly bounded by item limits and
 //!   byte budgets so an agent cannot pull an unbounded ledger into context.
 
+use crate::coverage::{self, MarkReadRequest, RegisterDocRequest};
 use crate::ledger::{self, ClaimError, Ledger, NoteKind};
 use crate::research;
 use serde_json::{json, Map, Value};
@@ -26,6 +27,9 @@ pub const MAX_DIGEST_BUDGET_BYTES: usize = 64 * 1024;
 pub const DEFAULT_STATUS_BUDGET_BYTES: usize = 4096;
 pub const MAX_STATUS_BUDGET_BYTES: usize = 64 * 1024;
 pub const MAX_ACTIVE_CLAIMS_RETURNED: usize = 32;
+pub const DEFAULT_COVERAGE_LIMIT: usize = 20;
+pub const MAX_COVERAGE_LIMIT: usize = 100;
+pub const DEFAULT_SECTION_LIMIT: usize = 32;
 
 /// Launcher-supplied research MCP configuration.
 #[derive(Debug, Clone)]
@@ -209,6 +213,117 @@ pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
         )],
         required: &[],
     },
+    ResearchTool {
+        name: "nexus_research_doc_add",
+        write: true,
+        description: "Register or revise a document for coverage tracking under the launcher-fixed \
+                      agent. Computes a SHA-256 fingerprint and section IDs without persisting \
+                      raw document text. Modifying an existing document requires expectedRevision.",
+        props: &[
+            (
+                "name",
+                "string",
+                "Document name or logical identifier (max 256 bytes)",
+            ),
+            (
+                "sourceUrl",
+                "string",
+                "Optional http(s) URL used for stable ID and extract-binding verification",
+            ),
+            (
+                "text",
+                "string",
+                "Optional transient UTF-8 document text (hashed and discarded, never persisted)",
+            ),
+            (
+                "contentHash",
+                "string",
+                "Optional 64-hex SHA-256 fingerprint (required with textBytes when text is omitted)",
+            ),
+            (
+                "textBytes",
+                "integer",
+                "Optional UTF-8 byte length (required with contentHash when text is omitted)",
+            ),
+            (
+                "sections",
+                "array",
+                "Optional explicit section titles (duplicates rejected)",
+            ),
+            (
+                "required",
+                "boolean",
+                "Whether this document is required for readiness (default true)",
+            ),
+            (
+                "expectedRevision",
+                "integer",
+                "CAS revision (0 for new doc; current revision required for updates)",
+            ),
+        ],
+        required: &["name"],
+    },
+    ResearchTool {
+        name: "nexus_research_doc_mark_read",
+        write: true,
+        description: "Record self-reported reading progress for the launcher-fixed agent against \
+                      an explicit document revision (CAS). Unknown section IDs are rejected; \
+                      reading progress never marks evidence as verified.",
+        props: &[
+            ("docId", "string", "Stable document ID (doc_<16-hex>)"),
+            (
+                "expectedRevision",
+                "integer",
+                "Current document revision (CAS)",
+            ),
+            (
+                "sectionIds",
+                "array",
+                "Known section IDs (sec_...) read on this revision",
+            ),
+            (
+                "markAll",
+                "boolean",
+                "Explicitly mark all sections (or acknowledge 0-section doc) read (default false)",
+            ),
+        ],
+        required: &["docId", "expectedRevision"],
+    },
+    ResearchTool {
+        name: "nexus_research_coverage",
+        write: false,
+        description: "Return a bounded document coverage snapshot (summary, blockers, per-document \
+                      and per-agent reading progress, and separate extract verification status).",
+        props: &[
+            ("docId", "string", "Optional document ID filter"),
+            (
+                "requiredOnly",
+                "boolean",
+                "Return only required documents (default false)",
+            ),
+            (
+                "readerFilter",
+                "string",
+                "Optional agent ID filter for per-agent reading progress",
+            ),
+            (
+                "limit",
+                "integer",
+                "Max documents to return (1..=100, default 20)",
+            ),
+            (
+                "sectionLimit",
+                "integer",
+                "Max sections to return per document (0..=128, default 32)",
+            ),
+            (
+                "budgetBytes",
+                "integer",
+                "Serialized result byte cap (256..=262144, default 16384)",
+            ),
+        ],
+        required: &[],
+    },
 ];
 
 pub(crate) fn find_tool(name: &str) -> Option<&'static ResearchTool> {
@@ -225,6 +340,9 @@ pub(crate) fn tool_json(t: &ResearchTool) -> Value {
     for (name, ty, desc) in t.props {
         let mut p = Map::new();
         p.insert("type".into(), json!(ty));
+        if *ty == "array" {
+            p.insert("items".into(), json!({"type": "string"}));
+        }
         p.insert("description".into(), json!(desc));
         props.insert((*name).into(), Value::Object(p));
     }
@@ -541,9 +659,138 @@ pub(crate) fn status(
     Ok(build(&active_claims, claims_omitted, claims_truncated))
 }
 
+fn coverage_err_msg(code: &str) -> &'static str {
+    match code {
+        "COVERAGE_REVISION_CONFLICT" => {
+            "Document revision conflict (supply matching expectedRevision)"
+        }
+        "COVERAGE_UNKNOWN_SECTION" => "Unknown section ID for current document revision",
+        "COVERAGE_DUPLICATE_SECTION" => "Duplicate section identifier in sections list",
+        "COVERAGE_DOC_NOT_FOUND" => "Document ID not found in ledger",
+        "COVERAGE_INVALID" => "Invalid document coverage argument",
+        "LEDGER_INVALID" => "Invalid agent id or ledger argument",
+        _ => "Ledger unreadable; refusing to reset it",
+    }
+}
+
+pub(crate) fn doc_add(
+    path: &Path,
+    agent: &str,
+    req: RegisterDocRequest<'_>,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let out = ledger::with_locked_ledger(path, |l| {
+        let (note, outcome) = coverage::apply_register(l, agent, req, now)?;
+        Ok((outcome, note))
+    })
+    .map_err(|code| {
+        let msg = coverage_err_msg(&code);
+        (code, msg)
+    })?;
+    serde_json::to_value(out).map_err(|_| ("INTERNAL_ERROR".to_string(), "Failed to serialize"))
+}
+
+pub(crate) fn doc_mark_read(
+    path: &Path,
+    agent: &str,
+    req: MarkReadRequest<'_>,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let out = ledger::with_locked_ledger(path, |l| {
+        let (note, outcome) = coverage::apply_mark_read(l, agent, req, now)?;
+        Ok((outcome, Some(note)))
+    })
+    .map_err(|code| {
+        let msg = coverage_err_msg(&code);
+        (code, msg)
+    })?;
+    serde_json::to_value(out).map_err(|_| ("INTERNAL_ERROR".to_string(), "Failed to serialize"))
+}
+
+pub(crate) fn coverage_snapshot(
+    path: &Path,
+    doc_id: Option<&str>,
+    reader_filter: Option<&str>,
+    required_only: bool,
+    limit: usize,
+    section_limit: usize,
+    budget_bytes: usize,
+) -> Result<Value, OpErr> {
+    let l = ledger::load_ledger(path)
+        .map_err(|code| (code, "Ledger unreadable; refusing to reset it"))?;
+    let state = coverage::compute_coverage(&l);
+    Ok(coverage::bounded_snapshot(
+        &state,
+        doc_id,
+        reader_filter,
+        required_only,
+        limit,
+        section_limit,
+        budget_bytes,
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Strict MCP dispatch
 // ---------------------------------------------------------------------------
+
+fn opt_bool(args: &Map<String, Value>, key: &str, default: bool) -> Result<bool, OpErr> {
+    match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| ("COVERAGE_INVALID".to_string(), "Boolean argument invalid")),
+    }
+}
+
+fn opt_string_vec(args: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, OpErr> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => {
+            let arr = v.as_array().ok_or_else(|| {
+                (
+                    "COVERAGE_INVALID".to_string(),
+                    "Array argument must contain strings",
+                )
+            })?;
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    (
+                        "COVERAGE_INVALID".to_string(),
+                        "Array argument must contain only strings",
+                    )
+                })?;
+                out.push(s.to_string());
+            }
+            Ok(Some(out))
+        }
+    }
+}
+
+fn opt_u64_opt(args: &Map<String, Value>, key: &str) -> Result<Option<u64>, OpErr> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            (
+                "LEDGER_INVALID".to_string(),
+                "Integer argument must be non-negative",
+            )
+        }),
+    }
+}
+
+fn opt_usize_opt(args: &Map<String, Value>, key: &str) -> Result<Option<usize>, OpErr> {
+    match opt_u64_opt(args, key)? {
+        None => Ok(None),
+        Some(raw) => usize::try_from(raw).map(Some).map_err(|_| {
+            (
+                "COVERAGE_INVALID".to_string(),
+                "Numeric argument out of range",
+            )
+        }),
+    }
+}
 
 fn opt_u64(args: &Map<String, Value>, key: &str, default: u64) -> Result<u64, OpErr> {
     match args.get(key) {
@@ -733,6 +980,76 @@ fn dispatch_at(
             )?;
             status(path, cfg.agent.as_deref(), budget, now)
         }
+        "nexus_research_doc_add" => {
+            let sections = opt_string_vec(args, "sections")?;
+            let required = opt_bool(args, "required", true)?;
+            let expected_revision = opt_u64_opt(args, "expectedRevision")?;
+            let text_bytes = opt_usize_opt(args, "textBytes")?;
+            doc_add(
+                path,
+                agent,
+                RegisterDocRequest {
+                    name: req_str(args, "name")?,
+                    source_url: opt_str(args, "sourceUrl"),
+                    text: opt_str(args, "text"),
+                    content_hash: opt_str(args, "contentHash"),
+                    text_bytes,
+                    sections: sections.as_deref(),
+                    required,
+                    expected_revision,
+                },
+                now,
+            )
+        }
+        "nexus_research_doc_mark_read" => {
+            let section_ids = opt_string_vec(args, "sectionIds")?;
+            let mark_all = opt_bool(args, "markAll", false)?;
+            let expected_revision = opt_u64_opt(args, "expectedRevision")?.ok_or_else(|| {
+                (
+                    "COVERAGE_INVALID".to_string(),
+                    "expectedRevision is required",
+                )
+            })?;
+            doc_mark_read(
+                path,
+                agent,
+                MarkReadRequest {
+                    doc_id: req_str(args, "docId")?,
+                    expected_revision,
+                    section_ids: section_ids.as_deref(),
+                    mark_all,
+                },
+                now,
+            )
+        }
+        "nexus_research_coverage" => {
+            let required_only = opt_bool(args, "requiredOnly", false)?;
+            let limit =
+                opt_bounded_usize(args, "limit", DEFAULT_COVERAGE_LIMIT, 1, MAX_COVERAGE_LIMIT)?;
+            let section_limit = opt_bounded_usize(
+                args,
+                "sectionLimit",
+                DEFAULT_SECTION_LIMIT,
+                0,
+                coverage::MAX_SECTIONS_PER_DOC,
+            )?;
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                DEFAULT_READ_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                MAX_READ_BUDGET_BYTES,
+            )?;
+            coverage_snapshot(
+                path,
+                opt_str(args, "docId"),
+                opt_str(args, "readerFilter"),
+                required_only,
+                limit,
+                section_limit,
+                budget,
+            )
+        }
         _ => Err(("UNSUPPORTED_OP".to_string(), "Unknown tool")),
     }
 }
@@ -743,7 +1060,7 @@ mod tests {
 
     #[test]
     fn schemas_never_expose_path_grant_or_agent() {
-        assert_eq!(RESEARCH_TOOLS.len(), 9);
+        assert_eq!(RESEARCH_TOOLS.len(), 12);
         for t in RESEARCH_TOOLS {
             let j = tool_json(t);
             let schema = &j["inputSchema"];
