@@ -1,0 +1,630 @@
+{
+  "environment": {
+    "recorded_at_utc": "2026-12-26T19:08:18.935Z",
+    "node_version": "v24.22.3",
+    "platform": "linux",
+    "kernel_release": "6.8.0-1060-aws",
+    "arch": "x64",
+    "cpu_count": 2,
+    "cpu_model": "Intel(R) Xeon(R) Processor",
+    "total_memory_mib": 7932,
+    "runs_per_target": 5,
+    "percentile_method": "linear interpolation (type 7)",
+    "network_used": false,
+    "models_used": false,
+    "private_data_used": false,
+    "pinned_irys_sha": "df4904836f9132288ecc110192798d59ab00f943",
+    "command_template": "node benchmarks/compare/run-comparison.mjs --runs N [--nexus-baseline <BIN> --nexus-baseline-rev <REV>] [--nexus-mcp <BIN> --nexus-mcp-rev <REV>] [--candidate label=<NAME>,bin=<BIN>,rev=<REV>[,modes=cli|mcp]] --irys-source-repo <IRYS_SOURCE_REPO> --irys-offline"
+  },
+  "targets": [
+    {
+      "target_id": "nexus-baseline-cli",
+      "family": "nexus",
+      "label": "nexus-baseline",
+      "revision": "b7f1b6b-equivalent",
+      "binary_sha256": "a57755ad1a793480a9f1a48c3e4136151acde474aeb1c0f88a5cc0ecf69633b9",
+      "binary_bytes": 16535240,
+      "transport": "cli-per-command-cold-spawn",
+      "lifecycle": "cold-spawn-per-op",
+      "citation_enforcement": "hmac-chained-extract-sha256",
+      "synthetic_extract_seeding": true,
+      "runs_count": 5,
+      "metrics": {
+        "task_success_rate": 1,
+        "correct_citation_rate": "hmac-chained-extract-sha256",
+        "unsupported_claim_rate": 0,
+        "duplicate_claim_rejection_rate": 1,
+        "duplicate_signal_rejection_rate": null,
+        "duplicate_corrob_rejection_rate": 1,
+        "self_corrob_refusal_rate": 1,
+        "same_host_refusal_rate": 1,
+        "research_coverage_tracking": 0,
+        "contradiction_detection_rate": 1,
+        "empty_board_false_ready_rate": 0,
+        "blocked_board_false_ready_rate": 0,
+        "clean_board_ready_rate": 1,
+        "incorrect_readiness_rate": 0,
+        "recovery_after_interruption_rate": 1,
+        "token_consumption": null,
+        "model_calls": 0,
+        "cost_usd_per_task": 0,
+        "wall_ms": {
+          "count": 5,
+          "min": 237.227,
+          "max": 395.248,
+          "mean": 321.832,
+          "stdev": 57.373,
+          "p50": 326.381,
+          "p95": 384.623
+        },
+        "op_ms": {
+          "count": 85,
+          "min": 7.376,
+          "max": 45.927,
+          "mean": 18.035,
+          "stdev": 6.652,
+          "p50": 17.169,
+          "p95": 29.38
+        },
+        "payload_bytes": {
+          "count": 5,
+          "min": 7435,
+          "max": 7435,
+          "mean": 7435,
+          "stdev": 0,
+          "p50": 7435,
+          "p95": 7435
+        },
+        "primary_summary_bytes": {
+          "count": 5,
+          "min": 681,
+          "max": 681,
+          "mean": 681,
+          "stdev": 0,
+          "p50": 681,
+          "p95": 681
+        },
+        "disk_bytes": {
+          "count": 5,
+          "min": 3579,
+          "max": 3579,
+          "mean": 3579,
+          "stdev": 0,
+          "p50": 3579,
+          "p95": 3579
+        },
+        "peak_rss_kib_max": 6912
+      }
+    },
+    {
+      "target_id": "nexus-baseline-mcp",
+      "family": "nexus",
+      "label": "nexus-baseline",
+      "revision": "b7f1b6b-equivalent",
+      "binary_sha256": "a57755ad1a793480a9f1a48c3e4136151acde474aeb1c0f88a5cc0ecf69633b9",
+      "binary_bytes": 16535240,
+      "transport": "stdio-mcp",
+      "status": "UNSUPPORTED_BY_BINARY",
+      "mcp_security_probe": {
+        "supported": false,
+        "error": "Server exited early (code=2, signal=null)"
+      },
+      "runs_count": 0
+    },
+    {
+      "target_id": "nexus-mcp-cli",
+      "family": "nexus",
+      "label": "nexus-mcp",
+      "revision": "nexus-mcp-release",
+      "binary_sha256": "c8feba330f39e3893d502de9f30e86ea16ff32bebcbcc1ccbea907581cf929e4",
+      "binary_bytes": 16614200,
+      "transport": "cli-per-command-cold-spawn",
+      "lifecycle": "cold-spawn-per-op",
+      "citation_enforcement": "hmac-chained-extract-sha256",
+      "synthetic_extract_seeding": true,
+      "runs_count": 5,
+      "metrics": {
+        "task_success_rate": 1,
+        "correct_citation_rate": "hmac-chained-extract-sha256",
+        "unsupported_claim_rate": 0,
+        "duplicate_claim_rejection_rate": 1,
+        "duplicate_signal_rejection_rate": null,
+        "duplicate_corrob_rejection_rate": 1,
+        "self_corrob_refusal_rate": 1,
+        "same_host_refusal_rate": 1,
+        "research_coverage_tracking": 0,
+        "contradiction_detection_rate": 1,
+        "empty_board_false_ready_rate": 0,
+        "blocked_board_false_ready_rate": 0,
+        "clean_board_ready_rate": 1,
+        "incorrect_readiness_rate": 0,
+        "recovery_after_interruption_rate": 1,
+        "token_consumption": null,
+        "model_calls": 0,
+        "cost_usd_per_task": 0,
+        "wall_ms": {
+          "count": 5,
+          "min": 327.452,
+          "max": 472.941,
+          "mean": 386.116,
+          "stdev": 69.532,
+          "p50": 341.313,
+          "p95": 468.387
+        },
+        "op_ms": {
+          "count": 85,
+          "min": 9.838,
+          "max": 41.389,
+          "mean": 21.431,
+          "stdev": 7.374,
+          "p50": 20.064,
+          "p95": 33.134
+        },
+        "payload_bytes": {
+          "count": 5,
+          "min": 8288,
+          "max": 8288,
+          "mean": 8288,
+          "stdev": 0,
+          "p50": 8288,
+          "p95": 8288
+        },
+        "primary_summary_bytes": {
+          "count": 5,
+          "min": 681,
+          "max": 681,
+          "mean": 681,
+          "stdev": 0,
+          "p50": 681,
+          "p95": 681
+        },
+        "disk_bytes": {
+          "count": 5,
+          "min": 3579,
+          "max": 3579,
+          "mean": 3579,
+          "stdev": 0,
+          "p50": 3579,
+          "p95": 3579
+        },
+        "peak_rss_kib_max": 6912
+      }
+    },
+    {
+      "target_id": "nexus-mcp-mcp",
+      "family": "nexus",
+      "label": "nexus-mcp",
+      "revision": "nexus-mcp-release",
+      "binary_sha256": "c8feba330f39e3893d502de9f30e86ea16ff32bebcbcc1ccbea907581cf929e4",
+      "binary_bytes": 16614200,
+      "transport": "stdio-mcp-persistent-2writers-1reader",
+      "lifecycle": "persistent-stdio-session",
+      "citation_enforcement": "hmac-chained-extract-sha256",
+      "synthetic_extract_seeding": true,
+      "mcp_security_probe": {
+        "supported": true,
+        "default_research_tools": 0,
+        "read_only_total_tools": 51,
+        "read_only_research_tools": 3,
+        "read_write_total_tools": 57,
+        "read_write_research_tools": 9,
+        "ro_write_refused_code": "RESEARCH_AGENT_REQUIRED",
+        "spoofed_agent_rpc_code": -32602,
+        "consent_approve_refused_code": "CONSENT_HUMAN_ONLY"
+      },
+      "runs_count": 5,
+      "metrics": {
+        "task_success_rate": 1,
+        "correct_citation_rate": "hmac-chained-extract-sha256",
+        "unsupported_claim_rate": 0,
+        "duplicate_claim_rejection_rate": 1,
+        "duplicate_signal_rejection_rate": null,
+        "duplicate_corrob_rejection_rate": 1,
+        "self_corrob_refusal_rate": 1,
+        "same_host_refusal_rate": 1,
+        "research_coverage_tracking": 0,
+        "contradiction_detection_rate": 1,
+        "empty_board_false_ready_rate": 0,
+        "blocked_board_false_ready_rate": 0,
+        "clean_board_ready_rate": 1,
+        "incorrect_readiness_rate": 0,
+        "recovery_after_interruption_rate": 1,
+        "token_consumption": null,
+        "model_calls": 0,
+        "cost_usd_per_task": 0,
+        "wall_ms": {
+          "count": 5,
+          "min": 140.11,
+          "max": 233.076,
+          "mean": 193.766,
+          "stdev": 38.476,
+          "p50": 213.312,
+          "p95": 229.389
+        },
+        "op_ms": {
+          "count": 90,
+          "min": 0.153,
+          "max": 18.225,
+          "mean": 5.494,
+          "stdev": 3.78,
+          "p50": 4.866,
+          "p95": 13.035
+        },
+        "payload_bytes": {
+          "count": 5,
+          "min": 8755,
+          "max": 8755,
+          "mean": 8755,
+          "stdev": 0,
+          "p50": 8755,
+          "p95": 8755
+        },
+        "primary_summary_bytes": {
+          "count": 5,
+          "min": 702,
+          "max": 702,
+          "mean": 702,
+          "stdev": 0,
+          "p50": 702,
+          "p95": 702
+        },
+        "disk_bytes": {
+          "count": 5,
+          "min": 3579,
+          "max": 3579,
+          "mean": 3579,
+          "stdev": 0,
+          "p50": 3579,
+          "p95": 3579
+        },
+        "peak_rss_kib_max": 8072
+      }
+    },
+    {
+      "target_id": "irys-blackboard-mcp",
+      "family": "irys",
+      "label": "irys-blackboard-mcp",
+      "revision": "df4904836f9132288ecc110192798d59ab00f943",
+      "package_json_version": "0.2.4",
+      "package_lock_version_field": "0.2.0",
+      "transport": "stdio-mcp-persistent-1server",
+      "lifecycle": "persistent-stdio-session",
+      "citation_enforcement": "unverified-syntactic-locator",
+      "synthetic_extract_seeding": false,
+      "runs_count": 5,
+      "metrics": {
+        "task_success_rate": 1,
+        "correct_citation_rate": "unverified-syntactic-locator",
+        "unsupported_claim_rate": 1,
+        "duplicate_claim_rejection_rate": null,
+        "duplicate_signal_rejection_rate": 1,
+        "duplicate_corrob_rejection_rate": null,
+        "self_corrob_refusal_rate": 0,
+        "same_host_refusal_rate": 0,
+        "research_coverage_tracking": 1,
+        "contradiction_detection_rate": 1,
+        "empty_board_false_ready_rate": 1,
+        "blocked_board_false_ready_rate": 0,
+        "clean_board_ready_rate": 1,
+        "incorrect_readiness_rate": 0.333,
+        "recovery_after_interruption_rate": 1,
+        "token_consumption": null,
+        "model_calls": 0,
+        "cost_usd_per_task": 0,
+        "wall_ms": {
+          "count": 5,
+          "min": 2560.94,
+          "max": 2897.499,
+          "mean": 2738.861,
+          "stdev": 126.323,
+          "p50": 2770.057,
+          "p95": 2875.501
+        },
+        "op_ms": {
+          "count": 80,
+          "min": 0.893,
+          "max": 101.123,
+          "mean": 21.903,
+          "stdev": 24.698,
+          "p50": 11.405,
+          "p95": 81.542
+        },
+        "payload_bytes": {
+          "count": 5,
+          "min": 16713,
+          "max": 16713,
+          "mean": 16713,
+          "stdev": 0,
+          "p50": 16713,
+          "p95": 16713
+        },
+        "primary_summary_bytes": {
+          "count": 5,
+          "min": 1690,
+          "max": 1690,
+          "mean": 1690,
+          "stdev": 0,
+          "p50": 1690,
+          "p95": 1690
+        },
+        "disk_bytes": {
+          "count": 5,
+          "min": 9922,
+          "max": 9922,
+          "mean": 9922,
+          "stdev": 0,
+          "p50": 9922,
+          "p95": 9922
+        },
+        "peak_rss_kib_max": 90808
+      }
+    }
+  ],
+  "irys_python_component": {
+    "target_id": "irys-python-blackboard",
+    "kind": "component_only",
+    "transport": "in-process-python",
+    "pinned_commit_sha": "df4904836f9132288ecc110192798d59ab00f943",
+    "python_version": "3.12.16",
+    "runs_count": 5,
+    "dependency_probe": {
+      "full_swarm_executable_offline": false,
+      "missing_external_packages": [
+        "google.genai",
+        "anthropic",
+        "openai",
+        "pdfplumber",
+        "openpyxl",
+        "markitdown",
+        "docx",
+        "pptx",
+        "httpx",
+        "trafilatura",
+        "pandas",
+        "mcp",
+        "pytest"
+      ],
+      "requires_llm_provider": true,
+      "note": "Only src.swarm.blackboard.Blackboard (pure stdlib) is benchmarked here. src.swarm.convergence.check_convergence step 3, src.runner, src.bench, and src.mcp_server require external packages and/or live LLM providers."
+    },
+    "metrics": {
+      "wall_ms": {
+        "count": 5,
+        "min": 1.343,
+        "max": 12.943,
+        "mean": 9.978,
+        "stdev": 4.939,
+        "p50": 12.558,
+        "p95": 12.895
+      },
+      "op_ms": {
+        "count": 60,
+        "min": 0.001,
+        "max": 7.75,
+        "mean": 0.41,
+        "stdev": 1.374,
+        "p50": 0.019,
+        "p95": 2.517
+      },
+      "payload_bytes": {
+        "count": 5,
+        "min": 757,
+        "max": 757,
+        "mean": 757,
+        "stdev": 0,
+        "p50": 757,
+        "p95": 757
+      },
+      "disk_bytes": {
+        "count": 5,
+        "min": 5433,
+        "max": 5433,
+        "mean": 5433,
+        "stdev": 0,
+        "p50": 5433,
+        "p95": 5433
+      },
+      "peak_rss_kib_max": 20992,
+      "model_calls": 0,
+      "token_consumption": null,
+      "cost_usd_per_task": 0
+    },
+    "runs": [
+      {
+        "run": 1,
+        "wall_ms": 12.558,
+        "op_count": 12,
+        "op_latencies_ms": [
+          0.187,
+          0.007,
+          0.002,
+          0.042,
+          0.005,
+          0.035,
+          0.174,
+          0.581,
+          0.208,
+          0.012,
+          7.75,
+          0.267
+        ],
+        "payload_bytes": 757,
+        "disk_bytes": 5433,
+        "peak_rss_kib": 20992,
+        "probes": {
+          "task_completed": true,
+          "empty_ready": true,
+          "empty_blockers": [],
+          "blocked_ready": false,
+          "blocked_reasons": [
+            "critical_signal_open"
+          ],
+          "clean_ready": true,
+          "ungrounded_accepted": true,
+          "duplicate_signal_deduped": true,
+          "contradiction_detected": true,
+          "partial_coverage_tracked": true,
+          "restart_recovery_ok": true,
+          "snapshot_entries": 6,
+          "snapshot_signals": 3
+        }
+      },
+      {
+        "run": 2,
+        "wall_ms": 12.703,
+        "op_count": 12,
+        "op_latencies_ms": [
+          0.024,
+          0.003,
+          0.001,
+          0.042,
+          0.003,
+          0.018,
+          0.002,
+          0.027,
+          0.019,
+          0.005,
+          0.75,
+          2.421
+        ],
+        "payload_bytes": 757,
+        "disk_bytes": 5433,
+        "peak_rss_kib": 20992,
+        "probes": {
+          "task_completed": true,
+          "empty_ready": true,
+          "empty_blockers": [],
+          "blocked_ready": false,
+          "blocked_reasons": [
+            "critical_signal_open"
+          ],
+          "clean_ready": true,
+          "ungrounded_accepted": true,
+          "duplicate_signal_deduped": true,
+          "contradiction_detected": true,
+          "partial_coverage_tracked": true,
+          "restart_recovery_ok": true,
+          "snapshot_entries": 6,
+          "snapshot_signals": 3
+        }
+      },
+      {
+        "run": 3,
+        "wall_ms": 12.943,
+        "op_count": 12,
+        "op_latencies_ms": [
+          0.023,
+          0.003,
+          0.001,
+          0.022,
+          0.003,
+          0.017,
+          0.002,
+          0.026,
+          0.016,
+          0.005,
+          5.912,
+          0.249
+        ],
+        "payload_bytes": 757,
+        "disk_bytes": 5433,
+        "peak_rss_kib": 20992,
+        "probes": {
+          "task_completed": true,
+          "empty_ready": true,
+          "empty_blockers": [],
+          "blocked_ready": false,
+          "blocked_reasons": [
+            "critical_signal_open"
+          ],
+          "clean_ready": true,
+          "ungrounded_accepted": true,
+          "duplicate_signal_deduped": true,
+          "contradiction_detected": true,
+          "partial_coverage_tracked": true,
+          "restart_recovery_ok": true,
+          "snapshot_entries": 6,
+          "snapshot_signals": 3
+        }
+      },
+      {
+        "run": 4,
+        "wall_ms": 1.343,
+        "op_count": 12,
+        "op_latencies_ms": [
+          0.035,
+          0.003,
+          0.001,
+          0.021,
+          0.002,
+          0.019,
+          0.002,
+          0.027,
+          0.03,
+          0.005,
+          0.615,
+          0.156
+        ],
+        "payload_bytes": 757,
+        "disk_bytes": 5433,
+        "peak_rss_kib": 20992,
+        "probes": {
+          "task_completed": true,
+          "empty_ready": true,
+          "empty_blockers": [],
+          "blocked_ready": false,
+          "blocked_reasons": [
+            "critical_signal_open"
+          ],
+          "clean_ready": true,
+          "ungrounded_accepted": true,
+          "duplicate_signal_deduped": true,
+          "contradiction_detected": true,
+          "partial_coverage_tracked": true,
+          "restart_recovery_ok": true,
+          "snapshot_entries": 6,
+          "snapshot_signals": 3
+        }
+      },
+      {
+        "run": 5,
+        "wall_ms": 10.341,
+        "op_count": 12,
+        "op_latencies_ms": [
+          0.02,
+          0.003,
+          0.001,
+          0.023,
+          0.003,
+          0.015,
+          0.002,
+          0.026,
+          0.014,
+          0.005,
+          4.339,
+          0.349
+        ],
+        "payload_bytes": 757,
+        "disk_bytes": 5433,
+        "peak_rss_kib": 20992,
+        "probes": {
+          "task_completed": true,
+          "empty_ready": true,
+          "empty_blockers": [],
+          "blocked_ready": false,
+          "blocked_reasons": [
+            "critical_signal_open"
+          ],
+          "clean_ready": true,
+          "ungrounded_accepted": true,
+          "duplicate_signal_deduped": true,
+          "contradiction_detected": true,
+          "partial_coverage_tracked": true,
+          "restart_recovery_ok": true,
+          "snapshot_entries": 6,
+          "snapshot_signals": 3
+        }
+      }
+    ]
+  }
+}

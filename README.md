@@ -310,6 +310,13 @@ printf '%s\n' '{"id":"1","op":"ping"}' '{"id":"2","op":"exit"}' | ./bin/nexus --
   npm run bench:native
   ```
 
+- **Section 18 comparative benchmark harness (standalone, offline, deterministic):**
+  Compare Nexus baseline, `nexus-mcp`, follow-on candidate binaries, and pinned `@iqidis/blackboard-mcp` without production edits or model calls via `benchmarks/compare/run-comparison.mjs`.
+  - Report: [docs/irys/BENCHMARK_REPORT.md](docs/irys/BENCHMARK_REPORT.md)
+  - Performance comparison: [docs/irys/PERFORMANCE_COMPARISON.md](docs/irys/PERFORMANCE_COMPARISON.md)
+  - Reproducibility & candidate flags: [docs/irys/REPRODUCIBILITY.md](docs/irys/REPRODUCIBILITY.md)
+  - Raw metrics: `benchmarks/results/section18/`
+
 - **JS Playwright oracle tests & benchmarks (oracle only, not production):**
   - `npm run test:unit` — Node.js unit, protocol, and isolation tests.
   - `npm run test:e2e` — Node.js / Playwright oracle E2E tests (requires an environment where Chrome's native sandbox is permitted).
