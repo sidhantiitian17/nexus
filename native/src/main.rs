@@ -8,6 +8,7 @@ mod bundle;
 mod cdp;
 mod consent;
 mod consent_hold;
+mod context_pack;
 mod cpu_cost;
 mod deadline;
 mod deadline_sched;
@@ -100,6 +101,7 @@ enum Mode {
     Bridge,
     Schedule,
     Ledger,
+    Context,
     Bundle,
     ApiSpec,
     Pay,
@@ -153,6 +155,7 @@ struct CliOpts {
     trust_peers: Vec<std::net::IpAddr>,
     schedule_args: Vec<String>,
     ledger_args: Vec<String>,
+    context_args: Vec<String>,
     bundle_args: Vec<String>,
     apispec_args: Vec<String>,
     pay_args: Vec<String>,
@@ -366,6 +369,8 @@ Usage:
   nexus ledger corroborate --agent <id> --target <seq> --citation <url> --hash <sha256> [--text <t>]
   nexus ledger dispute --agent <id> --target <seq> --text <reason> [--citation <url> --hash <sha256>]
   nexus ledger digest [--budget-bytes <n>]   Frontier digest: disputed-first, ready gate
+  nexus context pack --query <q> (--manifest <m.json> | --file <p>...) [--root <dir>] [--budget-bytes <n>] [--budget-tokens <n>] [--max-spans <n>] [--format json|compact] [--intent answer|explore|find_all]   Deterministic source-bound context pack (no ML/network/ledger)
+  nexus context open --file <p> --start-byte <n> [--end-byte <m>] [--max-bytes <k>] [--expect-sha256 <64hex>]   Verify and read exact UTF-8 byte range
   nexus bundle declare --file <manifest.json>   Permission bundle: chunks mein declare, approval text print (optional observeFields: {fields, maxObserves, maxBytes} on exact origins)
   nexus bundle approve --id <id>                Tumhare sudo wale sign ko lagata hai; khud approve nahi karta
   nexus bundle check --id <id> --action <op> --site <host>
@@ -607,6 +612,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut mcp = false;
     let mut schedule_args: Vec<String> = Vec::new();
     let mut ledger_args: Vec<String> = Vec::new();
+    let mut context_args: Vec<String> = Vec::new();
     let mut apispec_args: Vec<String> = Vec::new();
     let mut bundle_args: Vec<String> = Vec::new();
     let mut pay_args: Vec<String> = Vec::new();
@@ -682,6 +688,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "ledger" if mode.is_none() => {
                 mode = Some(Mode::Ledger);
                 ledger_args = args[i + 1..].to_vec();
+                break;
+            }
+            "context" if mode.is_none() => {
+                mode = Some(Mode::Context);
+                context_args = args[i + 1..].to_vec();
                 break;
             }
             "bundle" if mode.is_none() => {
@@ -1345,6 +1356,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         params_seen,
         schedule_args,
         ledger_args,
+        context_args,
         bundle_args,
         apispec_args,
         pay_args,
@@ -4697,6 +4709,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
     match opts.mode {
         Mode::Schedule => Some(("schedule", &opts.schedule_args)),
         Mode::Ledger => Some(("ledger", &opts.ledger_args)),
+        Mode::Context => Some(("context", &opts.context_args)),
         Mode::Bundle => Some(("bundle", &opts.bundle_args)),
         Mode::ApiSpec => Some(("api-spec", &opts.apispec_args)),
         Mode::Pay => Some(("pay", &opts.pay_args)),
@@ -6208,6 +6221,33 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_context_mode(args: &[String]) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let cmd = match context_pack::parse_command(args) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            write_json_line(
+                &mut out,
+                &make_error_response(None, Some("context"), code, &msg, None),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match context_pack::execute(cmd) {
+        Ok(val) => {
+            write_json_line(&mut out, &val);
+            ExitCode::SUCCESS
+        }
+        Err((code, msg)) => {
+            write_json_line(
+                &mut out,
+                &make_error_response(None, Some("context"), code, &msg, None),
+            );
+            ExitCode::from(2)
+        }
+    }
+}
+
 fn run_apispec_mode(args: &[String]) -> ExitCode {
     let mut out = io::stdout().lock();
     let fail = |out: &mut dyn Write, msg: &str| -> ExitCode {
@@ -7391,6 +7431,7 @@ fn main() -> ExitCode {
         Mode::Bridge => run_bridge_mode(opts),
         Mode::Schedule => run_schedule_mode(&opts.schedule_args),
         Mode::Ledger => run_ledger_mode(&opts.ledger_args),
+        Mode::Context => run_context_mode(&opts.context_args),
         Mode::Bundle => run_bundle_mode(&opts.bundle_args),
         Mode::ApiSpec => run_apispec_mode(&opts.apispec_args),
         Mode::Pay => run_pay_mode(&opts.pay_args),
