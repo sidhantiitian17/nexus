@@ -74,8 +74,13 @@ recorded in the same decision step log when that is switched on).
   when the reply has `ok:false`. Protocol errors carry the Nexus error contract
   (`code`, `message`, `retryable`, `details.nextStep`) in `error.data`.
 - Opt-in research MCP (`--mcp --research [--research-agent <id>]`) also
-  exposes structured signals and safe explicit dispute resolution on the
-  authenticated swarm ledger; see [docs/SIGNALS.md](docs/SIGNALS.md).
+  exposes structured signals, explicit dispute resolution
+  ([docs/SIGNALS.md](docs/SIGNALS.md)), versioned per-agent document coverage
+  (`nexus_research_doc_add`, `nexus_research_doc_mark_read`,
+  `nexus_research_coverage`), and the unified Section 9 hard convergence gate
+  (`nexus_research_convergence`; see
+  [docs/CONVERGENCE.md](docs/CONVERGENCE.md)) on the authenticated swarm
+  ledger.
 - Input lines are capped at 1 MiB; an oversize line gets an error and the stream
   keeps going. Tool replies use the same 512 KiB cap as JSONL output: an
   oversize reply becomes `isError: true` with `OUTPUT_TOO_LARGE`, never a
