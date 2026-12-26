@@ -8,6 +8,7 @@ mod bundle;
 mod cdp;
 mod consent;
 mod consent_hold;
+mod coverage;
 mod cpu_cost;
 mod deadline;
 mod deadline_sched;

@@ -77,6 +77,11 @@ recorded in the same decision step log when that is switched on).
   keeps going. Tool replies use the same 512 KiB cap as JSONL output: an
   oversize reply becomes `isError: true` with `OUTPUT_TOO_LARGE`, never a
   truncated payload. Nothing but protocol messages is written to stdout.
+- Opt-in research document coverage (`--mcp --research`, with `--research-agent
+  <id>` required for writes) exposes `nexus_research_doc_add`,
+  `nexus_research_doc_mark_read`, and `nexus_research_coverage`; see
+  [docs/irys/DOCUMENT_COVERAGE.md](docs/irys/DOCUMENT_COVERAGE.md). Extended
+  signals and convergence beyond document readiness are not in this branch.
 
 ## Phase 4 controls
 

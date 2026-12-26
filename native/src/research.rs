@@ -490,6 +490,7 @@ mod tests {
             extract_hash: Some(hash.to_string()),
             lease_expiry: None,
             target_seq: target,
+            coverage: None,
             prev: None,
             mac: None,
         }

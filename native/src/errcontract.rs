@@ -875,6 +875,31 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "configure_launcher",
             "Relaunch with --mcp --research --research-agent <id> to enable research writes.",
         ),
+        "COVERAGE_INVALID" => spec(
+            false,
+            "fix_coverage_input",
+            "Fix the document coverage argument (name, contentHash+textBytes, sections, or markAll).",
+        ),
+        "COVERAGE_DUPLICATE_SECTION" => spec(
+            false,
+            "deduplicate_sections",
+            "Remove duplicate section identifiers from the sections array.",
+        ),
+        "COVERAGE_UNKNOWN_SECTION" => spec(
+            false,
+            "use_registered_section_id",
+            "Use section IDs returned when registering the current document revision.",
+        ),
+        "COVERAGE_DOC_NOT_FOUND" => spec(
+            false,
+            "register_document_first",
+            "Register the document with nexus_research_doc_add before marking sections read.",
+        ),
+        "COVERAGE_REVISION_CONFLICT" => spec(
+            true,
+            "refresh_coverage_and_retry",
+            "Reload current document revision via nexus_research_coverage and retry with matching expectedRevision.",
+        ),
         _ => return None,
     })
 }

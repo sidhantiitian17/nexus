@@ -22,12 +22,16 @@ const ALL_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_read",
     "nexus_research_digest",
     "nexus_research_status",
+    "nexus_research_doc_add",
+    "nexus_research_doc_mark_read",
+    "nexus_research_coverage",
 ];
 
 const READ_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_read",
     "nexus_research_digest",
     "nexus_research_status",
+    "nexus_research_coverage",
 ];
 
 const WRITE_RESEARCH_TOOLS: &[&str] = &[
@@ -37,6 +41,8 @@ const WRITE_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_fact",
     "nexus_research_corroborate",
     "nexus_research_dispute",
+    "nexus_research_doc_add",
+    "nexus_research_doc_mark_read",
 ];
 
 struct Kill(Child);

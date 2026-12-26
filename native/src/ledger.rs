@@ -55,6 +55,10 @@ pub enum NoteKind {
     Release,
     Corroborate,
     Dispute,
+    #[serde(rename = "DOC_REGISTER")]
+    DocRegister,
+    #[serde(rename = "DOC_READ")]
+    DocRead,
 }
 
 impl NoteKind {
@@ -69,6 +73,157 @@ impl NoteKind {
             "CORROBORATE" => Ok(Self::Corroborate),
             "DISPUTE" => Ok(Self::Dispute),
             _ => Err("LEDGER_INVALID".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionDef {
+    pub id: String,
+    pub title: String,
+}
+
+/// Strongly-typed Section 7 document coverage event stored in `Note::coverage`
+/// inside the existing authenticated append-only `ledger.jsonl` chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CoverageEvent {
+    #[serde(rename_all = "camelCase")]
+    Register {
+        doc_id: String,
+        canonical_key: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
+        revision: u64,
+        content_hash: String,
+        text_bytes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        char_count: Option<usize>,
+        empty: bool,
+        required: bool,
+        #[serde(default)]
+        sections: Vec<SectionDef>,
+    },
+    #[serde(rename_all = "camelCase")]
+    MarkRead {
+        doc_id: String,
+        revision: u64,
+        #[serde(default)]
+        section_ids: Vec<String>,
+        #[serde(default)]
+        mark_all: bool,
+    },
+}
+
+pub const MAX_DOC_NAME_BYTES: usize = 256;
+pub const MAX_SECTIONS_PER_DOC: usize = 128;
+pub const MAX_SECTION_ID_BYTES: usize = 64;
+pub const MAX_SECTION_LABEL_BYTES: usize = 160;
+
+fn coverage_has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+fn coverage_is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Structural integrity check for coverage events on ledger load/append so a
+/// corrupted or smuggled payload fails closed with `LEDGER_CORRUPT`.
+/// Kept in `ledger.rs` so standalone examples including `ledger.rs` stay
+/// self-contained.
+pub fn validate_coverage_note(note: &Note) -> Result<(), String> {
+    match note.kind {
+        NoteKind::DocRegister => {
+            if note.text.is_some()
+                || note.citation_url.is_some()
+                || note.extract_hash.is_some()
+                || note.lease_expiry.is_some()
+                || note.target_seq.is_some()
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            let Some(CoverageEvent::Register {
+                doc_id,
+                canonical_key,
+                name,
+                revision,
+                content_hash,
+                sections,
+                ..
+            }) = note.coverage.as_ref()
+            else {
+                return Err("LEDGER_CORRUPT".to_string());
+            };
+            let trimmed_name = name.trim();
+            if *revision == 0
+                || !doc_id.starts_with("doc_")
+                || canonical_key.is_empty()
+                || trimmed_name.is_empty()
+                || trimmed_name.len() > MAX_DOC_NAME_BYTES
+                || coverage_has_control_chars(trimmed_name)
+                || !coverage_is_hex64(content_hash)
+                || sections.len() > MAX_SECTIONS_PER_DOC
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            let mut seen = std::collections::HashSet::with_capacity(sections.len());
+            for s in sections {
+                if s.id.is_empty()
+                    || s.id.len() > MAX_SECTION_ID_BYTES
+                    || s.title.is_empty()
+                    || s.title.len() > MAX_SECTION_LABEL_BYTES
+                    || coverage_has_control_chars(&s.id)
+                    || coverage_has_control_chars(&s.title)
+                    || !seen.insert(s.id.as_str())
+                {
+                    return Err("LEDGER_CORRUPT".to_string());
+                }
+            }
+            Ok(())
+        }
+        NoteKind::DocRead => {
+            if note.text.is_some()
+                || note.citation_url.is_some()
+                || note.extract_hash.is_some()
+                || note.lease_expiry.is_some()
+                || note.target_seq.is_some()
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            let Some(CoverageEvent::MarkRead {
+                doc_id,
+                revision,
+                section_ids,
+                mark_all,
+            }) = note.coverage.as_ref()
+            else {
+                return Err("LEDGER_CORRUPT".to_string());
+            };
+            if *revision == 0
+                || !doc_id.starts_with("doc_")
+                || section_ids.len() > MAX_SECTIONS_PER_DOC
+                || (!mark_all && section_ids.is_empty())
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            for sid in section_ids {
+                if sid.is_empty()
+                    || sid.len() > MAX_SECTION_ID_BYTES
+                    || coverage_has_control_chars(sid)
+                {
+                    return Err("LEDGER_CORRUPT".to_string());
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            if note.coverage.is_some() {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            Ok(())
         }
     }
 }
@@ -92,6 +247,11 @@ pub struct Note {
     /// For CORROBORATE/DISPUTE: seq of the FACT note they judge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_seq: Option<u64>,
+    /// Strongly-typed Section 7 document coverage event (`DOC_REGISTER` /
+    /// `DOC_READ`). Absent on all non-coverage notes so legacy and existing
+    /// canonical chain bytes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageEvent>,
     /// STATE-AUTH-01 chain link: previous record's MAC (or the
     /// genesis/legacy anchor for the first chained record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -648,6 +808,7 @@ impl Ledger {
             extract_hash: None,
             lease_expiry: Some(expiry),
             target_seq: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -678,6 +839,7 @@ impl Ledger {
             extract_hash: None,
             lease_expiry: None,
             target_seq: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -700,7 +862,12 @@ impl Ledger {
     ) -> Result<Note, String> {
         if matches!(
             kind,
-            NoteKind::Claim | NoteKind::Release | NoteKind::Corroborate | NoteKind::Dispute
+            NoteKind::Claim
+                | NoteKind::Release
+                | NoteKind::Corroborate
+                | NoteKind::Dispute
+                | NoteKind::DocRegister
+                | NoteKind::DocRead
         ) {
             return Err("LEDGER_INVALID".to_string());
         }
@@ -741,9 +908,47 @@ impl Ledger {
             extract_hash: extract_hash.map(|h| h.to_ascii_lowercase()),
             lease_expiry: None,
             target_seq: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
+        self.notes.push(note.clone());
+        Ok(note)
+    }
+
+    /// Append a validated strongly-typed document coverage event under the
+    /// same ledger seq space and HMAC chain. Freeform `note()` refuses these
+    /// kinds so agents cannot spoof coverage events via text notes.
+    pub(crate) fn push_coverage_event(
+        &mut self,
+        kind: NoteKind,
+        agent: &str,
+        scope: &str,
+        event: CoverageEvent,
+        now: u64,
+    ) -> Result<Note, String> {
+        if !matches!(kind, NoteKind::DocRegister | NoteKind::DocRead) {
+            return Err("LEDGER_INVALID".to_string());
+        }
+        if !valid_agent_id(agent) {
+            return Err("LEDGER_INVALID".to_string());
+        }
+        let note = Note {
+            seq: self.next_seq(),
+            ts: now,
+            kind,
+            agent: agent.to_string(),
+            scope: scope.to_string(),
+            text: None,
+            citation_url: None,
+            extract_hash: None,
+            lease_expiry: None,
+            target_seq: None,
+            coverage: Some(event),
+            prev: None,
+            mac: None,
+        };
+        validate_coverage_note(&note)?;
         self.notes.push(note.clone());
         Ok(note)
     }
@@ -815,6 +1020,7 @@ impl Ledger {
             extract_hash: extract_hash.map(|h| h.to_ascii_lowercase()),
             lease_expiry: None,
             target_seq: Some(target_seq),
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -864,6 +1070,7 @@ impl Ledger {
             extract_hash: extract_hash.map(|h| h.to_ascii_lowercase()),
             lease_expiry: None,
             target_seq: Some(target_seq),
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -971,6 +1178,7 @@ fn load_notes_with_head(
         if notes.last().is_some_and(|prev: &Note| note.seq <= prev.seq) {
             return Err("LEDGER_CORRUPT".to_string());
         }
+        validate_coverage_note(&note)?;
         raw_lines.push(line.to_string());
         notes.push(note);
     }
@@ -1807,6 +2015,7 @@ mod tests {
             extract_hash: None,
             lease_expiry: None,
             target_seq: None,
+            coverage: None,
             prev: None,
             mac: None,
         }
