@@ -48,6 +48,9 @@ recorded in the same decision step log when that is switched on).
 - Tool results: `content[0].text` is the compact JSONL reply; `isError` is true
   when the reply has `ok:false`. Protocol errors carry the Nexus error contract
   (`code`, `message`, `retryable`, `details.nextStep`) in `error.data`.
+- Opt-in research MCP (`--mcp --research [--research-agent <id>]`) also
+  exposes structured signals and safe explicit dispute resolution on the
+  authenticated swarm ledger; see [docs/SIGNALS.md](docs/SIGNALS.md).
 - Input lines are capped at 1 MiB; an oversize line gets an error and the stream
   keeps going. Tool replies use the same 512 KiB cap as JSONL output: an
   oversize reply becomes `isError: true` with `OUTPUT_TOO_LARGE`, never a
