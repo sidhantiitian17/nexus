@@ -1,0 +1,13 @@
+{
+  "protocolVersion": "2025-03-26",
+  "capabilities": {
+    "tools": {
+      "listChanged": true
+    }
+  },
+  "serverInfo": {
+    "name": "blackboard",
+    "version": "0.2.0"
+  },
+  "instructions": "Blackboard MCP provides persistent structured reasoning for complex tasks.\n\nBlackboards persist across sessions in the project's .blackboard/ directory. When you start working, ALWAYS call bb_list first to check for existing blackboards — previous sessions may have built relevant knowledge you can read and extend instead of starting from scratch.\n\nUSE THIS when the task involves:\n- Analyzing, comparing, or synthesizing information from multiple sources\n- Multi-step reasoning where intermediate findings matter\n- Any task where accuracy, provenance, or contradiction tracking matter\n- Building understanding of a codebase, system, or domain over time\n- Continuing work started in a previous session\n\nDO NOT USE for simple questions with obvious answers.\n\nWorkflow — new analysis:\n1. Call bb_list to check for existing blackboards on this topic.\n2. If none exist, call bb_create with your task description.\n3. Read documents with your file tools, then call bb_add_document to register text.\n4. Call bb_add_entries to record findings (observation, analysis, calculation, strategy, gap).\n5. Connect entries: supports_entries, contradicts_entries, opens_questions, addresses_signals.\n6. Call bb_convergence before your final answer — resolve blockers first.\n7. Call bb_synthesis to assemble the answer from blackboard state.\n\nWorkflow — continuing from existing blackboard:\n1. Call bb_list and find the relevant blackboard.\n2. Call bb_get_state to see what was already recorded.\n3. Build on existing entries — add new findings, resolve open signals, address gaps.\n4. Call bb_convergence and bb_synthesis when ready.\n\nVisualization tools:\n- Call bb_diagram to generate a Mermaid graph of the reasoning topology.\n- Call bb_export to create a self-contained interactive HTML visualization.\n\nEntry types: observation (source-grounded fact), analysis (interpretation), calculation (derived work), strategy (framing decision), gap (missing evidence).\n\nEvery entry SHOULD include a short label (3-6 words) — this is what appears on graph nodes and cross-reference buttons in the visualization. Good labels: \"Revenue growth decelerating\", \"Auth middleware race condition\", \"Missing test coverage for edge cases\". Bad labels: \"e4\", \"finding 1\", \"observation\".\n\nThe blackboard automatically tracks contradictions, creates signals from open questions, and computes convergence. Your answer should be assembled from blackboard state — this ensures provenance and surfaces contradictions."
+}

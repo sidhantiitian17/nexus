@@ -1,0 +1,519 @@
+{
+  "tools": [
+    {
+      "name": "bb_create",
+      "description": "Create a new blackboard for structured reasoning. Returns the blackboard ID for subsequent calls.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": {
+            "type": "string",
+            "description": "What you want to analyze, investigate, or reason about."
+          },
+          "metadata": {
+            "type": "string",
+            "description": "Optional JSON metadata string."
+          }
+        },
+        "required": [
+          "task"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_add_document",
+      "description": "Register a document's text on the blackboard for provenance tracking. Read the document yourself first, then pass the text here.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "name": {
+            "type": "string",
+            "description": "Document name or file path."
+          },
+          "text": {
+            "type": "string",
+            "description": "The full document text."
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Section headings found in the document."
+          }
+        },
+        "required": [
+          "blackboard_id",
+          "name",
+          "text"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_add_entries",
+      "description": "Add structured findings to the blackboard. The blackboard automatically: creates signals from opens_questions, marks contradictions as disputed, resolves signals from addresses_signals, and propagates confidence.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "entries": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": [
+                        "observation",
+                        "analysis",
+                        "calculation",
+                        "strategy",
+                        "gap"
+                      ],
+                      "description": "Entry type (default: observation)."
+                    },
+                    "label": {
+                      "type": "string",
+                      "description": "Short human-readable label (3-6 words). Shown on graph nodes and cross-references. Example: 'Revenue growth slowing', 'Memory leak in worker pool'."
+                    },
+                    "content": {
+                      "type": "string",
+                      "description": "The finding text."
+                    },
+                    "source": {
+                      "type": "object",
+                      "properties": {
+                        "document": {
+                          "type": "string",
+                          "description": "Document ID."
+                        },
+                        "section": {
+                          "type": "string",
+                          "description": "Section heading."
+                        },
+                        "evidence": {
+                          "type": "string",
+                          "description": "Short quote or source locator."
+                        }
+                      },
+                      "required": [
+                        "document"
+                      ],
+                      "additionalProperties": false,
+                      "description": "Source provenance."
+                    },
+                    "confidence": {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 1,
+                      "description": "Confidence 0.0-1.0 (default: 0.7)."
+                    },
+                    "tags": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    },
+                    "opens_questions": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Questions raised — become signals."
+                    },
+                    "supports_entries": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Entry IDs this supports."
+                    },
+                    "contradicts_entries": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Entry IDs this contradicts."
+                    },
+                    "supersedes_entries": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Entry IDs this supersedes."
+                    },
+                    "addresses_signals": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Signal IDs this resolves."
+                    }
+                  },
+                  "required": [
+                    "content"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              {
+                "type": "string",
+                "description": "JSON array of entry objects (legacy string format)."
+              }
+            ],
+            "description": "Array of entry objects, or a JSON string encoding such an array."
+          },
+          "worker_id": {
+            "type": "string",
+            "description": "Who created these entries (default: agent)."
+          }
+        },
+        "required": [
+          "blackboard_id",
+          "entries"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_add_signal",
+      "description": "Add a signal (question, gap, or issue) to the blackboard. Signals are deduplicated.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "signal_type": {
+            "type": "string",
+            "enum": [
+              "question",
+              "convergence_gap",
+              "contradiction_resolution",
+              "source_gap"
+            ],
+            "description": "Type of signal."
+          },
+          "content": {
+            "type": "string",
+            "description": "Description of the question or gap."
+          },
+          "priority": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "description": "Signal priority (default: medium)."
+          },
+          "origin_entry": {
+            "type": "string",
+            "description": "Entry ID that raised this signal."
+          }
+        },
+        "required": [
+          "blackboard_id",
+          "signal_type",
+          "content"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_get_state",
+      "description": "Inspect the current blackboard state: entries, signals, documents, and reasoning graph.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "entry_status": {
+            "type": "string",
+            "description": "Comma-separated entry statuses to include (default: active,disputed)."
+          },
+          "max_entries": {
+            "type": "number",
+            "description": "Maximum entries to return (default: 100)."
+          }
+        },
+        "required": [
+          "blackboard_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_mark_read",
+      "description": "Mark document sections as read. Call this after you've read parts of a document to track coverage.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "doc_id": {
+            "type": "string",
+            "description": "Document ID."
+          },
+          "sections": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Section names to mark as read. If omitted, marks entire document as read."
+          }
+        },
+        "required": [
+          "blackboard_id",
+          "doc_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_search",
+      "description": "Search documents AND entries on the blackboard for a pattern (case-insensitive).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "query": {
+            "type": "string",
+            "description": "Text pattern to search for."
+          },
+          "max_results": {
+            "type": "number",
+            "description": "Maximum results (default: 20)."
+          },
+          "context_chars": {
+            "type": "number",
+            "description": "Characters of context around each match (default: 500)."
+          }
+        },
+        "required": [
+          "blackboard_id",
+          "query"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_convergence",
+      "description": "Check if the blackboard analysis is complete. Returns blockers: critical signals, disputed entries, unread documents. Do NOT present a final answer while blockers exist.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          }
+        },
+        "required": [
+          "blackboard_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_synthesis",
+      "description": "Get everything needed to synthesize a final answer. Returns must-include entries, disputed entries, and open signals. Base your answer on THIS, not on memory.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          }
+        },
+        "required": [
+          "blackboard_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_iterate",
+      "description": "Advance the blackboard iteration. Optionally expires stale low/medium signals.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "expire_stale": {
+            "type": "boolean",
+            "description": "Expire stale low/medium signals (default: true)."
+          }
+        },
+        "required": [
+          "blackboard_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_snapshot",
+      "description": "Save a named snapshot of the current blackboard state.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "label": {
+            "type": "string",
+            "description": "Label for the snapshot."
+          }
+        },
+        "required": [
+          "blackboard_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_list",
+      "description": "List all blackboards in this project. Call this FIRST to check for existing analysis you can build on.",
+      "inputSchema": {
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {}
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_diagram",
+      "description": "Generate a Mermaid diagram of the blackboard reasoning graph. Copy the output into any Mermaid renderer for an interactive visual.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "entry_status": {
+            "type": "string",
+            "description": "Comma-separated entry statuses to include (default: active,disputed)."
+          },
+          "max_entries": {
+            "type": "number",
+            "description": "Maximum entries in the diagram (default: 100)."
+          },
+          "include_signals": {
+            "type": "boolean",
+            "description": "Include signal nodes (default: true)."
+          },
+          "direction": {
+            "type": "string",
+            "enum": [
+              "TD",
+              "LR"
+            ],
+            "description": "Graph direction: TD (top-down) or LR (left-right). Default: TD."
+          }
+        },
+        "required": [
+          "blackboard_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    },
+    {
+      "name": "bb_export",
+      "description": "Export an interactive HTML visualization of the blackboard. Creates a self-contained file you can open in any browser — no server required.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "blackboard_id": {
+            "type": "string",
+            "description": "The blackboard ID."
+          },
+          "path": {
+            "type": "string",
+            "description": "Output file path. Default: .blackboard/<id>/exports/<timestamp>.html"
+          }
+        },
+        "required": [
+          "blackboard_id"
+        ],
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#"
+      },
+      "execution": {
+        "taskSupport": "forbidden"
+      }
+    }
+  ]
+}
