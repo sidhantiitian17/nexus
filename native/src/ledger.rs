@@ -45,7 +45,7 @@ pub const MAX_LEASE_SECS: u64 = 86_400;
 pub const MAX_TEXT_BYTES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum NoteKind {
     Claim,
     Fact,
@@ -55,6 +55,13 @@ pub enum NoteKind {
     Release,
     Corroborate,
     Dispute,
+    ResolveDispute,
+    Signal,
+    SignalUpdate,
+    #[serde(rename = "DOC_REGISTER")]
+    DocRegister,
+    #[serde(rename = "DOC_READ")]
+    DocRead,
 }
 
 impl NoteKind {
@@ -68,9 +75,190 @@ impl NoteKind {
             "RELEASE" => Ok(Self::Release),
             "CORROBORATE" => Ok(Self::Corroborate),
             "DISPUTE" => Ok(Self::Dispute),
+            "RESOLVE_DISPUTE" => Ok(Self::ResolveDispute),
+            "SIGNAL" => Ok(Self::Signal),
+            "SIGNAL_UPDATE" => Ok(Self::SignalUpdate),
+            "DOC_REGISTER" => Ok(Self::DocRegister),
+            "DOC_READ" => Ok(Self::DocRead),
             _ => Err("LEDGER_INVALID".to_string()),
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SectionDef {
+    pub id: String,
+    pub title: String,
+}
+
+/// Strongly-typed Section 7 document coverage event stored in `Note::coverage`
+/// inside the existing authenticated append-only `ledger.jsonl` chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum CoverageEvent {
+    #[serde(rename_all = "camelCase")]
+    Register {
+        doc_id: String,
+        canonical_key: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_url: Option<String>,
+        revision: u64,
+        content_hash: String,
+        text_bytes: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        char_count: Option<usize>,
+        empty: bool,
+        required: bool,
+        #[serde(default)]
+        sections: Vec<SectionDef>,
+    },
+    #[serde(rename_all = "camelCase")]
+    MarkRead {
+        doc_id: String,
+        revision: u64,
+        #[serde(default)]
+        section_ids: Vec<String>,
+        #[serde(default)]
+        mark_all: bool,
+    },
+}
+
+pub const MAX_DOC_NAME_BYTES: usize = 256;
+pub const MAX_SECTIONS_PER_DOC: usize = 128;
+pub const MAX_SECTION_ID_BYTES: usize = 64;
+pub const MAX_SECTION_LABEL_BYTES: usize = 160;
+
+fn coverage_has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control())
+}
+
+fn coverage_is_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Structural integrity check for coverage events on ledger load/append so a
+/// corrupted or smuggled payload fails closed with `LEDGER_CORRUPT`.
+/// Kept in `ledger.rs` so standalone examples including `ledger.rs` stay
+/// self-contained.
+pub fn validate_coverage_note(note: &Note) -> Result<(), String> {
+    match note.kind {
+        NoteKind::DocRegister => {
+            if note.text.is_some()
+                || note.citation_url.is_some()
+                || note.extract_hash.is_some()
+                || note.lease_expiry.is_some()
+                || note.target_seq.is_some()
+                || note.dispute_seq.is_some()
+                || note.corroboration_seq.is_some()
+                || note.signal.is_some()
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            let Some(CoverageEvent::Register {
+                doc_id,
+                canonical_key,
+                name,
+                revision,
+                content_hash,
+                sections,
+                ..
+            }) = note.coverage.as_ref()
+            else {
+                return Err("LEDGER_CORRUPT".to_string());
+            };
+            let trimmed_name = name.trim();
+            if *revision == 0
+                || !doc_id.starts_with("doc_")
+                || canonical_key.is_empty()
+                || trimmed_name.is_empty()
+                || trimmed_name.len() > MAX_DOC_NAME_BYTES
+                || coverage_has_control_chars(trimmed_name)
+                || !coverage_is_hex64(content_hash)
+                || sections.len() > MAX_SECTIONS_PER_DOC
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            let mut seen = std::collections::HashSet::with_capacity(sections.len());
+            for s in sections {
+                if s.id.is_empty()
+                    || s.id.len() > MAX_SECTION_ID_BYTES
+                    || s.title.is_empty()
+                    || s.title.len() > MAX_SECTION_LABEL_BYTES
+                    || coverage_has_control_chars(&s.id)
+                    || coverage_has_control_chars(&s.title)
+                    || !seen.insert(s.id.as_str())
+                {
+                    return Err("LEDGER_CORRUPT".to_string());
+                }
+            }
+            Ok(())
+        }
+        NoteKind::DocRead => {
+            if note.text.is_some()
+                || note.citation_url.is_some()
+                || note.extract_hash.is_some()
+                || note.lease_expiry.is_some()
+                || note.target_seq.is_some()
+                || note.dispute_seq.is_some()
+                || note.corroboration_seq.is_some()
+                || note.signal.is_some()
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            let Some(CoverageEvent::MarkRead {
+                doc_id,
+                revision,
+                section_ids,
+                mark_all,
+            }) = note.coverage.as_ref()
+            else {
+                return Err("LEDGER_CORRUPT".to_string());
+            };
+            if *revision == 0
+                || !doc_id.starts_with("doc_")
+                || section_ids.len() > MAX_SECTIONS_PER_DOC
+                || (!mark_all && section_ids.is_empty())
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            for sid in section_ids {
+                if sid.is_empty()
+                    || sid.len() > MAX_SECTION_ID_BYTES
+                    || coverage_has_control_chars(sid)
+                {
+                    return Err("LEDGER_CORRUPT".to_string());
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            if note.coverage.is_some() {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Compact structured signal metadata carried optionally on `Note` for
+/// `SIGNAL` and `SIGNAL_UPDATE` records. Kept plain inside `ledger.rs` so
+/// standalone examples importing `ledger.rs` directly stay self-contained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignalData {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<String>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fact_refs: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,9 +277,24 @@ pub struct Note {
     pub extract_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_expiry: Option<u64>,
-    /// For CORROBORATE/DISPUTE: seq of the FACT note they judge.
+    /// For CORROBORATE/DISPUTE/RESOLVE_DISPUTE: seq of the FACT note;
+    /// for SIGNAL_UPDATE: seq of the SIGNAL note.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_seq: Option<u64>,
+    /// For RESOLVE_DISPUTE: seq of the DISPUTE note being explicitly resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispute_seq: Option<u64>,
+    /// For RESOLVE_DISPUTE: seq of the independent verified CORROBORATE note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corroboration_seq: Option<u64>,
+    /// Optional structured signal metadata for SIGNAL / SIGNAL_UPDATE records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<SignalData>,
+    /// Strongly-typed Section 7 document coverage event (`DOC_REGISTER` /
+    /// `DOC_READ`). Absent on all non-coverage notes so legacy and existing
+    /// canonical chain bytes remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageEvent>,
     /// STATE-AUTH-01 chain link: previous record's MAC (or the
     /// genesis/legacy anchor for the first chained record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,40 +354,42 @@ pub fn citation_host(url: &str) -> Option<String> {
 /// they only look like a source. This is only the format half;
 /// admission and the digest additionally require the pair to be
 /// bound to a recorded extract (`Ledger::evidence_bound`).
-pub fn evidence_ok(citation_url: Option<&str>, extract_hash: Option<&str>) -> bool {
-    let citation_ok = citation_url.is_some_and(|u| {
-        url::Url::parse(u).is_ok_and(|p| {
-            if !matches!(p.scheme(), "http" | "https")
-                || !p.username().is_empty()
-                || p.password().is_some()
-            {
+pub(crate) fn public_citation_url_ok(u: &str) -> bool {
+    url::Url::parse(u).is_ok_and(|p| {
+        if !matches!(p.scheme(), "http" | "https")
+            || !p.username().is_empty()
+            || p.password().is_some()
+        {
+            return false;
+        }
+        let Some(host) = p.host_str() else {
+            return false;
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if host == "localhost"
+            || host.ends_with(".localhost")
+            || host.ends_with(".invalid")
+            || host.ends_with(".local")
+            || host.ends_with(".internal")
+        {
+            return false;
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            if ip.is_loopback() || ip.is_unspecified() {
                 return false;
             }
-            let Some(host) = p.host_str() else {
-                return false;
-            };
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
-            if host == "localhost"
-                || host.ends_with(".localhost")
-                || host.ends_with(".invalid")
-                || host.ends_with(".local")
-                || host.ends_with(".internal")
-            {
-                return false;
-            }
-            if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-                if ip.is_loopback() || ip.is_unspecified() {
+            if let std::net::IpAddr::V4(v4) = ip {
+                if v4.is_private() || v4.is_link_local() {
                     return false;
                 }
-                if let std::net::IpAddr::V4(v4) = ip {
-                    if v4.is_private() || v4.is_link_local() {
-                        return false;
-                    }
-                }
             }
-            true
-        })
-    });
+        }
+        true
+    })
+}
+
+pub fn evidence_ok(citation_url: Option<&str>, extract_hash: Option<&str>) -> bool {
+    let citation_ok = citation_url.is_some_and(public_citation_url_ok);
     let hash_ok =
         extract_hash.is_some_and(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()));
     citation_ok && hash_ok
@@ -394,8 +599,90 @@ pub fn valid_agent_id(agent: &str) -> bool {
             .is_some_and(|b| b.is_ascii_alphanumeric())
 }
 
-fn same_agent(a: &str, b: &str) -> bool {
+pub(crate) fn same_agent(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
+}
+
+/// Shared validation for independent bound corroboration (used by digest and
+/// explicit dispute resolution so read and write gates cannot drift).
+pub(crate) fn corroboration_valid(ledger: &Ledger, corrob: &Note, fact: &Note) -> bool {
+    corrob.kind == NoteKind::Corroborate
+        && corrob.target_seq == Some(fact.seq)
+        && fact.kind == NoteKind::Fact
+        && !same_agent(&corrob.agent, &fact.agent)
+        && corrob
+            .extract_hash
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+            != fact
+                .extract_hash
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+        && match (
+            corrob.citation_url.as_deref().and_then(citation_host),
+            fact.citation_url.as_deref().and_then(citation_host),
+        ) {
+            (Some(mine), Some(theirs)) => mine != theirs,
+            _ => false,
+        }
+        && ledger.evidence_bound(
+            corrob.citation_url.as_deref(),
+            corrob.extract_hash.as_deref(),
+        )
+}
+
+/// Shared validation for explicit evidence-bound dispute resolution.
+pub(crate) fn dispute_resolution_valid(
+    ledger: &Ledger,
+    res: &Note,
+    fact: &Note,
+    dispute: &Note,
+    corrob: &Note,
+) -> bool {
+    if res.kind != NoteKind::ResolveDispute
+        || res.target_seq != Some(fact.seq)
+        || res.dispute_seq != Some(dispute.seq)
+        || res.corroboration_seq != Some(corrob.seq)
+        || dispute.kind != NoteKind::Dispute
+        || dispute.target_seq != Some(fact.seq)
+        || res.seq <= dispute.seq
+        || res.seq <= corrob.seq
+    {
+        return false;
+    }
+    if fact.kind != NoteKind::Fact
+        || !ledger.evidence_bound(fact.citation_url.as_deref(), fact.extract_hash.as_deref())
+        || res.text.as_deref().is_none_or(|t| t.trim().is_empty())
+    {
+        return false;
+    }
+    if !corroboration_valid(ledger, corrob, fact)
+        || same_agent(&corrob.agent, &dispute.agent)
+        || same_agent(&res.agent, &fact.agent)
+        || same_agent(&res.agent, &dispute.agent)
+        || !ledger.evidence_bound(res.citation_url.as_deref(), res.extract_hash.as_deref())
+    {
+        return false;
+    }
+    let res_hash = res.extract_hash.as_deref().map(str::to_ascii_lowercase);
+    let fact_hash = fact.extract_hash.as_deref().map(str::to_ascii_lowercase);
+    if res_hash == fact_hash {
+        return false;
+    }
+    if let Some(disp_hash) = dispute.extract_hash.as_deref().map(str::to_ascii_lowercase) {
+        if res_hash.as_deref() == Some(disp_hash.as_str()) {
+            return false;
+        }
+    }
+    matches!(
+        (
+            res.citation_url.as_deref().and_then(citation_host),
+            fact.citation_url.as_deref().and_then(citation_host),
+        ),
+        (Some(mine), Some(theirs)) if mine != theirs
+    )
 }
 
 /// Decode `%XX` only where XX is an RFC 3986 unreserved character
@@ -648,6 +935,10 @@ impl Ledger {
             extract_hash: None,
             lease_expiry: Some(expiry),
             target_seq: None,
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -678,6 +969,10 @@ impl Ledger {
             extract_hash: None,
             lease_expiry: None,
             target_seq: None,
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -700,7 +995,15 @@ impl Ledger {
     ) -> Result<Note, String> {
         if matches!(
             kind,
-            NoteKind::Claim | NoteKind::Release | NoteKind::Corroborate | NoteKind::Dispute
+            NoteKind::Claim
+                | NoteKind::Release
+                | NoteKind::Corroborate
+                | NoteKind::Dispute
+                | NoteKind::ResolveDispute
+                | NoteKind::Signal
+                | NoteKind::SignalUpdate
+                | NoteKind::DocRegister
+                | NoteKind::DocRead
         ) {
             return Err("LEDGER_INVALID".to_string());
         }
@@ -741,9 +1044,53 @@ impl Ledger {
             extract_hash: extract_hash.map(|h| h.to_ascii_lowercase()),
             lease_expiry: None,
             target_seq: None,
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
+        self.notes.push(note.clone());
+        Ok(note)
+    }
+
+    /// Append a validated strongly-typed document coverage event under the
+    /// same ledger seq space and HMAC chain. Freeform `note()` refuses these
+    /// kinds so agents cannot spoof coverage events via text notes.
+    pub(crate) fn push_coverage_event(
+        &mut self,
+        kind: NoteKind,
+        agent: &str,
+        scope: &str,
+        event: CoverageEvent,
+        now: u64,
+    ) -> Result<Note, String> {
+        if !matches!(kind, NoteKind::DocRegister | NoteKind::DocRead) {
+            return Err("LEDGER_INVALID".to_string());
+        }
+        if !valid_agent_id(agent) {
+            return Err("LEDGER_INVALID".to_string());
+        }
+        let note = Note {
+            seq: self.next_seq(),
+            ts: now,
+            kind,
+            agent: agent.to_string(),
+            scope: scope.to_string(),
+            text: None,
+            citation_url: None,
+            extract_hash: None,
+            lease_expiry: None,
+            target_seq: None,
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: Some(event),
+            prev: None,
+            mac: None,
+        };
+        validate_coverage_note(&note)?;
         self.notes.push(note.clone());
         Ok(note)
     }
@@ -815,6 +1162,10 @@ impl Ledger {
             extract_hash: extract_hash.map(|h| h.to_ascii_lowercase()),
             lease_expiry: None,
             target_seq: Some(target_seq),
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -864,6 +1215,118 @@ impl Ledger {
             extract_hash: extract_hash.map(|h| h.to_ascii_lowercase()),
             lease_expiry: None,
             target_seq: Some(target_seq),
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: None,
+            prev: None,
+            mac: None,
+        };
+        self.notes.push(note.clone());
+        Ok(note)
+    }
+
+    /// Explicitly resolve one specific DISPUTE on a bound FACT using bound
+    /// independent resolution evidence plus an existing independent verified
+    /// CORROBORATE note. Preserves the original dispute in the append-only
+    /// audit history; never deletes or overwrites history.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_dispute(
+        &mut self,
+        agent: &str,
+        target_seq: u64,
+        dispute_seq: u64,
+        corroboration_seq: u64,
+        text: Option<&str>,
+        citation_url: Option<&str>,
+        extract_hash: Option<&str>,
+        now: u64,
+    ) -> Result<Note, String> {
+        if !valid_agent_id(agent) {
+            return Err("LEDGER_INVALID".to_string());
+        }
+        let fact = self.fact_target(target_seq)?;
+        self.require_bound(fact.citation_url.as_deref(), fact.extract_hash.as_deref())?;
+        let dispute = self
+            .notes
+            .iter()
+            .find(|n| {
+                n.seq == dispute_seq
+                    && n.kind == NoteKind::Dispute
+                    && n.target_seq == Some(target_seq)
+            })
+            .cloned()
+            .ok_or_else(|| "RESEARCH_DISPUTE_INVALID".to_string())?;
+        let corrob = self
+            .notes
+            .iter()
+            .find(|n| {
+                n.seq == corroboration_seq
+                    && n.kind == NoteKind::Corroborate
+                    && n.target_seq == Some(target_seq)
+            })
+            .cloned()
+            .ok_or_else(|| "RESEARCH_CORROBORATION_REQUIRED".to_string())?;
+        if !corroboration_valid(self, &corrob, &fact) || same_agent(&corrob.agent, &dispute.agent) {
+            return Err("RESEARCH_CORROBORATION_REQUIRED".to_string());
+        }
+        if self.notes.iter().any(|n| {
+            n.kind == NoteKind::ResolveDispute
+                && n.target_seq == Some(target_seq)
+                && n.dispute_seq == Some(dispute_seq)
+        }) {
+            let notes_by_seq: HashMap<u64, &Note> = self.notes.iter().map(|n| (n.seq, n)).collect();
+            let already_resolved = self.notes.iter().any(|n| {
+                n.kind == NoteKind::ResolveDispute
+                    && n.dispute_seq == Some(dispute_seq)
+                    && n.corroboration_seq
+                        .and_then(|c| notes_by_seq.get(&c).copied())
+                        .is_some_and(|cn| dispute_resolution_valid(self, n, &fact, &dispute, cn))
+            });
+            if already_resolved {
+                return Err("RESEARCH_DUPLICATE".to_string());
+            }
+        }
+        let reason = text.map(str::trim).filter(|t| !t.is_empty());
+        if reason.is_none() || reason.is_some_and(|t| t.len() > MAX_TEXT_BYTES) {
+            return Err("RESEARCH_INVALID".to_string());
+        }
+        if same_agent(agent, &fact.agent) || same_agent(agent, &dispute.agent) {
+            return Err("RESEARCH_NOT_INDEPENDENT".to_string());
+        }
+        if !evidence_ok(citation_url, extract_hash) {
+            return Err("LEDGER_FACT_UNVERIFIED".to_string());
+        }
+        self.require_bound(citation_url, extract_hash)?;
+        let res_hash = extract_hash.map(|h| h.to_ascii_lowercase());
+        if res_hash.as_deref() == fact.extract_hash.as_deref() {
+            return Err("RESEARCH_NOT_INDEPENDENT".to_string());
+        }
+        if let Some(disp_hash) = dispute.extract_hash.as_deref() {
+            if res_hash.as_deref() == Some(disp_hash) {
+                return Err("RESEARCH_NOT_INDEPENDENT".to_string());
+            }
+        }
+        let mine = citation_host(citation_url.unwrap());
+        let theirs = fact.citation_url.as_deref().and_then(citation_host);
+        if mine.is_none() || mine == theirs {
+            return Err("RESEARCH_NOT_INDEPENDENT".to_string());
+        }
+        let note = Note {
+            seq: self.next_seq(),
+            ts: now,
+            kind: NoteKind::ResolveDispute,
+            agent: agent.to_string(),
+            scope: fact.scope.clone(),
+            text: reason.map(str::to_string),
+            citation_url: citation_url.map(str::to_string),
+            extract_hash: res_hash,
+            lease_expiry: None,
+            target_seq: Some(target_seq),
+            dispute_seq: Some(dispute_seq),
+            corroboration_seq: Some(corroboration_seq),
+            signal: None,
+            coverage: None,
             prev: None,
             mac: None,
         };
@@ -971,6 +1434,7 @@ fn load_notes_with_head(
         if notes.last().is_some_and(|prev: &Note| note.seq <= prev.seq) {
             return Err("LEDGER_CORRUPT".to_string());
         }
+        validate_coverage_note(&note)?;
         raw_lines.push(line.to_string());
         notes.push(note);
     }
@@ -1807,6 +2271,10 @@ mod tests {
             extract_hash: None,
             lease_expiry: None,
             target_seq: None,
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: None,
             prev: None,
             mac: None,
         }

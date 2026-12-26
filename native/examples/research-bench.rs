@@ -9,12 +9,21 @@
 #[allow(dead_code)]
 mod stateauth;
 
+#[path = "../src/convergence.rs"]
+#[allow(dead_code)]
+mod convergence;
+#[path = "../src/coverage.rs"]
+#[allow(dead_code)]
+mod coverage;
 #[path = "../src/ledger.rs"]
 #[allow(dead_code)]
 mod ledger;
 #[path = "../src/research.rs"]
 #[allow(dead_code)]
 mod research;
+#[path = "../src/signals.rs"]
+#[allow(dead_code)]
+mod signals;
 
 use ledger::{scope_key, Ledger, NoteKind};
 use std::time::Instant;
