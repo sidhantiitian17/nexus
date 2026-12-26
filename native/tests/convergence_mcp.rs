@@ -845,3 +845,174 @@ fn combined_blockers_have_no_scoring_override_and_respect_budget_and_tamper() {
     carol.close();
     dave.close();
 }
+
+#[test]
+fn protected_signals_refuse_expiry_and_block_all_surfaces_across_restart() {
+    let home = temp_home();
+    let cite = "https://resolve-policy.example/evidence";
+    let h_sig = seed_extract(home.path(), cite, "verified resolution evidence", false);
+
+    let mut alice = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "alice"],
+    );
+    let mut bob = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "bob"],
+    );
+    seed_converged_baseline(home.path(), &mut alice, &mut bob);
+    assert_all_surfaces_agree(home.path(), &mut alice, true);
+
+    let protected = [
+        ("KNOWLEDGE_GAP", "CRITICAL", "CRITICAL_SIGNAL"),
+        ("STALE_FINDING", "CRITICAL", "CRITICAL_SIGNAL"),
+        ("MISSING_EVIDENCE", "LOW", "MISSING_REQUIRED_EVIDENCE"),
+        ("MISSING_CITATION", "MEDIUM", "MISSING_REQUIRED_EVIDENCE"),
+        ("CONTRADICTION", "HIGH", "UNRESOLVED_TASK"),
+        ("SOURCE_CONFLICT", "HIGH", "UNRESOLVED_TASK"),
+    ];
+
+    let mut seqs: Vec<(u64, &str, &str, &str)> = Vec::new();
+    for (kind, sev, expected_code) in protected {
+        let (err, created) = alice.call(
+            "nexus_research_signal_create",
+            json!({
+                "kind": kind,
+                "severity": sev,
+                "scope": "https://origin.example/fact",
+                "text": format!("protected {kind} {sev}")
+            }),
+        );
+        assert!(!err, "create {kind}/{sev} failed: {created}");
+        seqs.push((
+            created["result"]["signal"]["seq"].as_u64().unwrap(),
+            kind,
+            sev,
+            expected_code,
+        ));
+    }
+
+    // Acknowledge one protected signal; must still refuse EXPIRED and block.
+    let (err, _) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": seqs[2].0,
+            "status": "ACKNOWLEDGED",
+            "text": "triaged protected missing evidence"
+        }),
+    );
+    assert!(!err);
+
+    // Every protected signal refuses EXPIRED (even with bound evidence on the first).
+    for (i, (seq, kind, sev, _)) in seqs.iter().enumerate() {
+        let args = if i == 0 {
+            json!({
+                "signalSeq": seq,
+                "status": "EXPIRED",
+                "text": "attempting reasoned expiry with evidence",
+                "citationUrl": cite,
+                "extractHash": h_sig
+            })
+        } else {
+            json!({
+                "signalSeq": seq,
+                "status": "EXPIRED",
+                "text": "attempting reasoned expiry"
+            })
+        };
+        let (err, r) = bob.call("nexus_research_signal_update", args);
+        assert!(err, "{kind}/{sev} must refuse EXPIRED: {r}");
+        assert_eq!(
+            r["error"]["code"], "SIGNAL_TRANSITION_INVALID",
+            "{kind}/{sev}: {r}"
+        );
+    }
+
+    let conv = assert_all_surfaces_agree(home.path(), &mut alice, false);
+    let codes = blocker_codes(&conv);
+    for expected in [
+        "CRITICAL_SIGNAL",
+        "MISSING_REQUIRED_EVIDENCE",
+        "UNRESOLVED_TASK",
+    ] {
+        assert!(
+            codes.contains(&expected.to_string()),
+            "missing {expected} before restart: {conv}"
+        );
+    }
+    alice.close();
+    bob.close();
+
+    // Restart both read-only and read-write servers against persisted state.
+    let mut ro = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let conv_ro = assert_all_surfaces_agree(home.path(), &mut ro, false);
+    let codes_ro = blocker_codes(&conv_ro);
+    for expected in [
+        "CRITICAL_SIGNAL",
+        "MISSING_REQUIRED_EVIDENCE",
+        "UNRESOLVED_TASK",
+    ] {
+        assert!(
+            codes_ro.contains(&expected.to_string()),
+            "missing {expected} after restart: {conv_ro}"
+        );
+    }
+    ro.close();
+
+    let mut rw = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "carol"],
+    );
+    for (seq, kind, sev, expected_code) in &seqs {
+        let (err, r) = rw.call(
+            "nexus_research_signal_update",
+            json!({
+                "signalSeq": seq,
+                "status": "EXPIRED",
+                "text": "post-restart reasoned expiry attempt"
+            }),
+        );
+        assert!(err, "{kind}/{sev} must refuse EXPIRED after restart: {r}");
+        assert_eq!(
+            r["error"]["code"], "SIGNAL_TRANSITION_INVALID",
+            "{kind}/{sev} after restart: {r}"
+        );
+        let conv = assert_all_surfaces_agree(home.path(), &mut rw, false);
+        assert!(
+            blocker_codes(&conv).contains(&(*expected_code).to_string()),
+            "{kind}/{sev} missing {expected_code} after restart refusal: {conv}"
+        );
+    }
+
+    // Resolve all but the last protected signal; all surfaces must stay blocked.
+    for (seq, kind, sev, _) in &seqs[..seqs.len() - 1] {
+        let (err, r) = rw.call(
+            "nexus_research_signal_update",
+            json!({
+                "signalSeq": seq,
+                "status": "RESOLVED",
+                "text": format!("resolved {kind}/{sev} with evidence"),
+                "citationUrl": cite,
+                "extractHash": h_sig
+            }),
+        );
+        assert!(!err, "resolve {kind}/{sev} failed: {r}");
+        assert_all_surfaces_agree(home.path(), &mut rw, false);
+    }
+
+    // Resolving the final protected signal with bound evidence converges all surfaces.
+    let (last_seq, last_kind, last_sev, _) = seqs[seqs.len() - 1];
+    let (err, r) = rw.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": last_seq,
+            "status": "RESOLVED",
+            "text": format!("resolved {last_kind}/{last_sev} with evidence"),
+            "citationUrl": cite,
+            "extractHash": h_sig
+        }),
+    );
+    assert!(!err, "resolve final {last_kind}/{last_sev} failed: {r}");
+    assert_all_surfaces_agree(home.path(), &mut rw, true);
+    rw.close();
+}
