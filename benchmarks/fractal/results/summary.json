@@ -1,0 +1,1473 @@
+{
+  "experiment": "nexus-fractal-offline-eval",
+  "runs": 3,
+  "manifest": {
+    "corpus_file": "data/corpus_3600.tsv",
+    "corpus_sha256": "a2e40d3a3884230dd8f074a14682cd8b944c66ff58761c9370949a37ffcd1890",
+    "corpus_docs": 3600,
+    "corpus_seed": 2026122601,
+    "raw_jsonl_bytes": 968135,
+    "queries_file": "data/queries_180.tsv",
+    "queries_sha256": "a5c31e2fe1d68e99055a7a800bf9effc51b8bf07dd012dd44c75c9d40254f362",
+    "heldout_queries": 180,
+    "query_seed": 2026122699,
+    "strata_counts": {
+      "branch_ambiguous": 45,
+      "cross_level": 45,
+      "leaf_specific": 45,
+      "phrase_exact": 45
+    },
+    "upstream_repo": "https://github.com/dl1683/moonshot-fractal-embeddings",
+    "upstream_commit": "bab258f98c3d8c62376c35edd6a7ce3514ad54af",
+    "upstream_fractal_status": "BLOCKED",
+    "upstream_block_reasons": [
+      "Zero trained weight files (.pt/.pth/.safetensors/.bin/.ckpt/.onnx/.gguf/.npz/.npy/.pkl/.h5) in upstream repo",
+      "src/multi_model_pipeline.py defines untrained FractalHead(nn.Module) over HuggingFace AutoModel.from_pretrained; no checkpoint load/save code",
+      "src/cti_pilot.py imports missing module fractal_v5 (file does not exist in repo)",
+      "Offline environment lacks torch, transformers, datasets; no downloads or training permitted"
+    ],
+    "leakage_checks": {
+      "disjoint_corpus_query_seeds": true,
+      "zero_heldout_hyperparameter_tuning": true,
+      "scope_url_only_public_fields_used": true,
+      "latent_labels_never_read_by_indexes": true,
+      "agent_field_uniform_round_robin": true,
+      "shuffled_hierarchy_ablation_included": true
+    }
+  },
+  "methods": {
+    "ledger_search_exact": {
+      "recall5": {
+        "mean": 0.183333,
+        "std": 0.0,
+        "min": 0.183333,
+        "max": 0.183333
+      },
+      "recall10": {
+        "mean": 0.244444,
+        "std": 0.0,
+        "min": 0.244444,
+        "max": 0.244444
+      },
+      "mrr10": {
+        "mean": 0.193519,
+        "std": 0.0,
+        "min": 0.193519,
+        "max": 0.193519
+      },
+      "ndcg10": {
+        "mean": 0.216394,
+        "std": 0.0,
+        "min": 0.216394,
+        "max": 0.216394
+      },
+      "build_ms": {
+        "mean": 0.787567,
+        "std": 0.549939,
+        "min": 0.4256,
+        "max": 1.4204
+      },
+      "lat_mean_us": {
+        "mean": 745.902667,
+        "std": 67.495196,
+        "min": 693.114,
+        "max": 821.952
+      },
+      "lat_p50_us": {
+        "mean": 511.186333,
+        "std": 22.012615,
+        "min": 488.683,
+        "max": 532.673
+      },
+      "lat_p95_us": {
+        "mean": 1951.902667,
+        "std": 319.657806,
+        "min": 1744.214,
+        "max": 2320.001
+      },
+      "lat_p99_us": {
+        "mean": 2847.596333,
+        "std": 709.697012,
+        "min": 2048.473,
+        "max": 3404.388
+      },
+      "heap_bytes": 987242,
+      "storage_bytes": 0,
+      "storage_ratio_vs_jsonl": 0.0,
+      "rss_kb_after_max": 6896,
+      "build_complexity": "O(N)",
+      "query_complexity": "O(N * L)",
+      "space_complexity": "O(N * L) (0 aux)",
+      "per_stratum": {
+        "branch_ambiguous": {
+          "n": 45,
+          "recall5": 0.0,
+          "recall10": 0.0,
+          "mrr10": 0.0,
+          "ndcg10": 0.0,
+          "lat_mean_us": 897.18
+        },
+        "cross_level": {
+          "n": 45,
+          "recall5": 0.0,
+          "recall10": 0.0,
+          "mrr10": 0.0,
+          "ndcg10": 0.0,
+          "lat_mean_us": 944.12
+        },
+        "leaf_specific": {
+          "n": 45,
+          "recall5": 0.0,
+          "recall10": 0.0,
+          "mrr10": 0.0,
+          "ndcg10": 0.0,
+          "lat_mean_us": 736.89
+        },
+        "phrase_exact": {
+          "n": 45,
+          "recall5": 0.7333,
+          "recall10": 0.9778,
+          "mrr10": 0.7741,
+          "ndcg10": 0.8656,
+          "lat_mean_us": 405.42
+        }
+      }
+    },
+    "flat_tfidf": {
+      "recall5": {
+        "mean": 0.82,
+        "std": 0.0,
+        "min": 0.82,
+        "max": 0.82
+      },
+      "recall10": {
+        "mean": 0.928889,
+        "std": 0.0,
+        "min": 0.928889,
+        "max": 0.928889
+      },
+      "mrr10": {
+        "mean": 0.938194,
+        "std": 0.0,
+        "min": 0.938194,
+        "max": 0.938194
+      },
+      "ndcg10": {
+        "mean": 0.895272,
+        "std": 0.0,
+        "min": 0.895272,
+        "max": 0.895272
+      },
+      "build_ms": {
+        "mean": 40.305067,
+        "std": 20.637926,
+        "min": 27.0761,
+        "max": 64.0855
+      },
+      "lat_mean_us": {
+        "mean": 142.947333,
+        "std": 12.70436,
+        "min": 128.536,
+        "max": 152.527
+      },
+      "lat_p50_us": {
+        "mean": 95.515,
+        "std": 1.222885,
+        "min": 94.762,
+        "max": 96.926
+      },
+      "lat_p95_us": {
+        "mean": 442.773,
+        "std": 128.047284,
+        "min": 301.784,
+        "max": 551.838
+      },
+      "lat_p99_us": {
+        "mean": 634.153,
+        "std": 128.863348,
+        "min": 485.52,
+        "max": 714.547
+      },
+      "heap_bytes": 1645704,
+      "storage_bytes": 883476,
+      "storage_ratio_vs_jsonl": 0.9126,
+      "rss_kb_after_max": 6940,
+      "build_complexity": "O(T)",
+      "query_complexity": "O(sum df(t) + D log D)",
+      "space_complexity": "O(T + V)",
+      "per_stratum": {
+        "branch_ambiguous": {
+          "n": 45,
+          "recall5": 0.6133,
+          "recall10": 0.7644,
+          "mrr10": 0.8602,
+          "ndcg10": 0.7359,
+          "lat_mean_us": 207.18
+        },
+        "cross_level": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 160.32
+        },
+        "leaf_specific": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 129.75
+        },
+        "phrase_exact": {
+          "n": 45,
+          "recall5": 0.6667,
+          "recall10": 0.9511,
+          "mrr10": 0.8926,
+          "ndcg10": 0.8451,
+          "lat_mean_us": 74.54
+        }
+      }
+    },
+    "flat_bm25": {
+      "recall5": {
+        "mean": 0.821111,
+        "std": 0.0,
+        "min": 0.821111,
+        "max": 0.821111
+      },
+      "recall10": {
+        "mean": 0.93,
+        "std": 0.0,
+        "min": 0.93,
+        "max": 0.93
+      },
+      "mrr10": {
+        "mean": 0.938349,
+        "std": 0.0,
+        "min": 0.938349,
+        "max": 0.938349
+      },
+      "ndcg10": {
+        "mean": 0.895554,
+        "std": 0.0,
+        "min": 0.895554,
+        "max": 0.895554
+      },
+      "build_ms": {
+        "mean": 39.0706,
+        "std": 7.461716,
+        "min": 32.2785,
+        "max": 47.0577
+      },
+      "lat_mean_us": {
+        "mean": 146.043667,
+        "std": 24.158736,
+        "min": 128.447,
+        "max": 173.588
+      },
+      "lat_p50_us": {
+        "mean": 93.810333,
+        "std": 1.78597,
+        "min": 91.757,
+        "max": 95.003
+      },
+      "lat_p95_us": {
+        "mean": 439.296667,
+        "std": 99.069384,
+        "min": 373.017,
+        "max": 553.183
+      },
+      "lat_p99_us": {
+        "mean": 617.786333,
+        "std": 45.002134,
+        "min": 565.917,
+        "max": 646.436
+      },
+      "heap_bytes": 1631304,
+      "storage_bytes": 869084,
+      "storage_ratio_vs_jsonl": 0.8977,
+      "rss_kb_after_max": 6896,
+      "build_complexity": "O(T)",
+      "query_complexity": "O(sum df(t) + D log D)",
+      "space_complexity": "O(T + V)",
+      "per_stratum": {
+        "branch_ambiguous": {
+          "n": 45,
+          "recall5": 0.6178,
+          "recall10": 0.7689,
+          "mrr10": 0.8608,
+          "ndcg10": 0.7371,
+          "lat_mean_us": 235.78
+        },
+        "cross_level": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 125.92
+        },
+        "leaf_specific": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 145.52
+        },
+        "phrase_exact": {
+          "n": 45,
+          "recall5": 0.6667,
+          "recall10": 0.9511,
+          "mrr10": 0.8926,
+          "ndcg10": 0.8451,
+          "lat_mean_us": 76.95
+        }
+      }
+    },
+    "hierarchical_lexical": {
+      "recall5": {
+        "mean": 0.815556,
+        "std": 0.0,
+        "min": 0.815556,
+        "max": 0.815556
+      },
+      "recall10": {
+        "mean": 0.917778,
+        "std": 0.0,
+        "min": 0.917778,
+        "max": 0.917778
+      },
+      "mrr10": {
+        "mean": 0.936858,
+        "std": 0.0,
+        "min": 0.936858,
+        "max": 0.936858
+      },
+      "ndcg10": {
+        "mean": 0.887673,
+        "std": 0.0,
+        "min": 0.887673,
+        "max": 0.887673
+      },
+      "build_ms": {
+        "mean": 31.004667,
+        "std": 12.027738,
+        "min": 19.2803,
+        "max": 43.3144
+      },
+      "lat_mean_us": {
+        "mean": 123.267,
+        "std": 32.404652,
+        "min": 88.829,
+        "max": 153.158
+      },
+      "lat_p50_us": {
+        "mean": 86.987667,
+        "std": 0.959654,
+        "min": 85.944,
+        "max": 87.832
+      },
+      "lat_p95_us": {
+        "mean": 338.838,
+        "std": 165.828294,
+        "min": 167.105,
+        "max": 498.052
+      },
+      "lat_p99_us": {
+        "mean": 545.852667,
+        "std": 353.986002,
+        "min": 183.568,
+        "max": 890.911
+      },
+      "heap_bytes": 970217,
+      "storage_bytes": 607561,
+      "storage_ratio_vs_jsonl": 0.6276,
+      "rss_kb_after_max": 6828,
+      "build_complexity": "O(T + N*3)",
+      "query_complexity": "O(sum df(t) + D log D)",
+      "space_complexity": "O(T + 3N + V)",
+      "per_stratum": {
+        "branch_ambiguous": {
+          "n": 45,
+          "recall5": 0.5956,
+          "recall10": 0.72,
+          "mrr10": 0.8548,
+          "ndcg10": 0.7055,
+          "lat_mean_us": 176.78
+        },
+        "cross_level": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 121.25
+        },
+        "leaf_specific": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 113.58
+        },
+        "phrase_exact": {
+          "n": 45,
+          "recall5": 0.6667,
+          "recall10": 0.9511,
+          "mrr10": 0.8926,
+          "ndcg10": 0.8451,
+          "lat_mean_us": 81.45
+        }
+      }
+    },
+    "rust_hier_candidate": {
+      "recall5": {
+        "mean": 0.681111,
+        "std": 0.0,
+        "min": 0.681111,
+        "max": 0.681111
+      },
+      "recall10": {
+        "mean": 0.755556,
+        "std": 0.0,
+        "min": 0.755556,
+        "max": 0.755556
+      },
+      "mrr10": {
+        "mean": 0.758704,
+        "std": 0.0,
+        "min": 0.758704,
+        "max": 0.758704
+      },
+      "ndcg10": {
+        "mean": 0.731467,
+        "std": 0.0,
+        "min": 0.731467,
+        "max": 0.731467
+      },
+      "build_ms": {
+        "mean": 35.8242,
+        "std": 16.338625,
+        "min": 25.9276,
+        "max": 54.6827
+      },
+      "lat_mean_us": {
+        "mean": 34.407333,
+        "std": 13.33172,
+        "min": 21.827,
+        "max": 48.381
+      },
+      "lat_p50_us": {
+        "mean": 22.896333,
+        "std": 1.071748,
+        "min": 21.688,
+        "max": 23.732
+      },
+      "lat_p95_us": {
+        "mean": 93.653,
+        "std": 87.961525,
+        "min": 39.392,
+        "max": 195.141
+      },
+      "lat_p99_us": {
+        "mean": 314.376333,
+        "std": 232.825903,
+        "min": 48.421,
+        "max": 481.394
+      },
+      "heap_bytes": 1557872,
+      "storage_bytes": 699080,
+      "storage_ratio_vs_jsonl": 0.7221,
+      "rss_kb_after_max": 6692,
+      "build_complexity": "O(T + N log B)",
+      "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+      "space_complexity": "O(T + B*V_b + 3N)",
+      "per_stratum": {
+        "branch_ambiguous": {
+          "n": 45,
+          "recall5": 0.5156,
+          "recall10": 0.7778,
+          "mrr10": 0.7904,
+          "ndcg10": 0.6925,
+          "lat_mean_us": 43.66
+        },
+        "cross_level": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 17.66
+        },
+        "leaf_specific": {
+          "n": 45,
+          "recall5": 1.0,
+          "recall10": 1.0,
+          "mrr10": 1.0,
+          "ndcg10": 1.0,
+          "lat_mean_us": 56.22
+        },
+        "phrase_exact": {
+          "n": 45,
+          "recall5": 0.2089,
+          "recall10": 0.2444,
+          "mrr10": 0.2444,
+          "ndcg10": 0.2334,
+          "lat_mean_us": 20.09
+        }
+      }
+    },
+    "shuffled_hier_control": {
+      "recall5": {
+        "mean": 0.487037,
+        "std": 0.018504,
+        "min": 0.472222,
+        "max": 0.507778
+      },
+      "recall10": {
+        "mean": 0.51,
+        "std": 0.017778,
+        "min": 0.492222,
+        "max": 0.527778
+      },
+      "mrr10": {
+        "mean": 0.79412,
+        "std": 0.002797,
+        "min": 0.791246,
+        "max": 0.796834
+      },
+      "ndcg10": {
+        "mean": 0.563858,
+        "std": 0.011522,
+        "min": 0.554698,
+        "max": 0.576795
+      },
+      "build_ms": {
+        "mean": 31.875667,
+        "std": 9.028117,
+        "min": 26.0589,
+        "max": 42.2761
+      },
+      "lat_mean_us": {
+        "mean": 40.193,
+        "std": 11.36471,
+        "min": 27.837,
+        "max": 50.199
+      },
+      "lat_p50_us": {
+        "mean": 24.138667,
+        "std": 1.784763,
+        "min": 22.529,
+        "max": 26.058
+      },
+      "lat_p95_us": {
+        "mean": 129.029333,
+        "std": 88.244053,
+        "min": 45.059,
+        "max": 221.002
+      },
+      "lat_p99_us": {
+        "mean": 302.063,
+        "std": 157.390609,
+        "min": 150.334,
+        "max": 464.562
+      },
+      "heap_bytes": 2485459,
+      "storage_bytes": 901841,
+      "storage_ratio_vs_jsonl": 0.9315,
+      "rss_kb_after_max": 8012,
+      "build_complexity": "O(T + N log B)",
+      "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+      "space_complexity": "O(T + B*V_b + 3N)",
+      "per_stratum": {
+        "branch_ambiguous": {
+          "n": 45,
+          "recall5": 0.1704,
+          "recall10": 0.2504,
+          "mrr10": 0.4584,
+          "ndcg10": 0.2489,
+          "lat_mean_us": 52.71
+        },
+        "cross_level": {
+          "n": 45,
+          "recall5": 0.84,
+          "recall10": 0.84,
+          "mrr10": 1.0,
+          "ndcg10": 0.8924,
+          "lat_mean_us": 24.34
+        },
+        "leaf_specific": {
+          "n": 45,
+          "recall5": 0.6059,
+          "recall10": 0.6059,
+          "mrr10": 0.9778,
+          "ndcg10": 0.7073,
+          "lat_mean_us": 49.6
+        },
+        "phrase_exact": {
+          "n": 45,
+          "recall5": 0.3319,
+          "recall10": 0.3437,
+          "mrr10": 0.7403,
+          "ndcg10": 0.4068,
+          "lat_mean_us": 34.12
+        }
+      }
+    },
+    "randomized_control": {
+      "recall5": {
+        "mean": 0.001852,
+        "std": 0.001283,
+        "min": 0.001111,
+        "max": 0.003333
+      },
+      "recall10": {
+        "mean": 0.004444,
+        "std": 0.001925,
+        "min": 0.003333,
+        "max": 0.006667
+      },
+      "mrr10": {
+        "mean": 0.009961,
+        "std": 0.005379,
+        "min": 0.006806,
+        "max": 0.016171
+      },
+      "ndcg10": {
+        "mean": 0.004296,
+        "std": 0.002176,
+        "min": 0.003023,
+        "max": 0.006808
+      },
+      "build_ms": {
+        "mean": 0.034067,
+        "std": 0.001589,
+        "min": 0.0331,
+        "max": 0.0359
+      },
+      "lat_mean_us": {
+        "mean": 0.284333,
+        "std": 0.012014,
+        "min": 0.272,
+        "max": 0.296
+      },
+      "lat_p50_us": {
+        "mean": 0.267,
+        "std": 0.011533,
+        "min": 0.256,
+        "max": 0.279
+      },
+      "lat_p95_us": {
+        "mean": 0.374,
+        "std": 0.019157,
+        "min": 0.361,
+        "max": 0.396
+      },
+      "lat_p99_us": {
+        "mean": 0.536667,
+        "std": 0.007095,
+        "min": 0.529,
+        "max": 0.543
+      },
+      "heap_bytes": 28800,
+      "storage_bytes": 28800,
+      "storage_ratio_vs_jsonl": 0.0297,
+      "rss_kb_after_max": 8012,
+      "build_complexity": "O(N)",
+      "query_complexity": "O(k)",
+      "space_complexity": "O(N)",
+      "per_stratum": {
+        "branch_ambiguous": {
+          "n": 45,
+          "recall5": 0.0015,
+          "recall10": 0.003,
+          "mrr10": 0.0081,
+          "ndcg10": 0.0032,
+          "lat_mean_us": 0.28
+        },
+        "cross_level": {
+          "n": 45,
+          "recall5": 0.0015,
+          "recall10": 0.0044,
+          "mrr10": 0.0094,
+          "ndcg10": 0.0041,
+          "lat_mean_us": 0.28
+        },
+        "leaf_specific": {
+          "n": 45,
+          "recall5": 0.0015,
+          "recall10": 0.0044,
+          "mrr10": 0.0057,
+          "ndcg10": 0.0032,
+          "lat_mean_us": 0.28
+        },
+        "phrase_exact": {
+          "n": 45,
+          "recall5": 0.003,
+          "recall10": 0.0059,
+          "mrr10": 0.0166,
+          "ndcg10": 0.0066,
+          "lat_mean_us": 0.29
+        }
+      }
+    }
+  },
+  "upstream_fractal": {
+    "status": "BLOCKED",
+    "reasons": [
+      "Zero trained weight files (.pt/.pth/.safetensors/.bin/.ckpt/.onnx/.gguf/.npz/.npy/.pkl/.h5) in upstream repo",
+      "src/multi_model_pipeline.py defines untrained FractalHead(nn.Module) over HuggingFace AutoModel.from_pretrained; no checkpoint load/save code",
+      "src/cti_pilot.py imports missing module fractal_v5 (file does not exist in repo)",
+      "Offline environment lacks torch, transformers, datasets; no downloads or training permitted"
+    ]
+  },
+  "paired_bootstrap_95ci": {
+    "flat_bm25__minus__ledger_search_exact": {
+      "recall5": {
+        "mean_diff": 0.637778,
+        "ci95_lo": 0.56,
+        "ci95_hi": 0.71,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": 0.685556,
+        "ci95_lo": 0.617778,
+        "ci95_hi": 0.750028,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": 0.744828,
+        "ci95_lo": 0.681634,
+        "ci95_hi": 0.804321,
+        "p_boot_2s": 0.0
+      },
+      "ndcg10": {
+        "mean_diff": 0.679158,
+        "ci95_lo": 0.611647,
+        "ci95_hi": 0.743686,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": -599.858796,
+        "ci95_lo": -681.843931,
+        "ci95_hi": -523.198676,
+        "p_boot_2s": 0.0
+      }
+    },
+    "flat_tfidf__minus__ledger_search_exact": {
+      "recall5": {
+        "mean_diff": 0.636667,
+        "ci95_lo": 0.56,
+        "ci95_hi": 0.708889,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": 0.684444,
+        "ci95_lo": 0.616667,
+        "ci95_hi": 0.75,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": 0.744673,
+        "ci95_lo": 0.681703,
+        "ci95_hi": 0.804396,
+        "p_boot_2s": 0.0
+      },
+      "ndcg10": {
+        "mean_diff": 0.678877,
+        "ci95_lo": 0.610972,
+        "ci95_hi": 0.74327,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": -602.955204,
+        "ci95_lo": -683.239862,
+        "ci95_hi": -529.424352,
+        "p_boot_2s": 0.0
+      }
+    },
+    "hierarchical_lexical__minus__flat_bm25": {
+      "recall5": {
+        "mean_diff": -0.005556,
+        "ci95_lo": -0.011111,
+        "ci95_hi": -0.001111,
+        "p_boot_2s": 0.01
+      },
+      "recall10": {
+        "mean_diff": -0.012222,
+        "ci95_lo": -0.025556,
+        "ci95_hi": -0.001111,
+        "p_boot_2s": 0.015
+      },
+      "mrr10": {
+        "mean_diff": -0.00149,
+        "ci95_lo": -0.009594,
+        "ci95_hi": 0.006744,
+        "p_boot_2s": 0.674
+      },
+      "ndcg10": {
+        "mean_diff": -0.00788,
+        "ci95_lo": -0.015056,
+        "ci95_hi": -0.001897,
+        "p_boot_2s": 0.0084
+      },
+      "lat_mean_us": {
+        "mean_diff": -22.776796,
+        "ci95_lo": -38.102393,
+        "ci95_hi": -8.12206,
+        "p_boot_2s": 0.0022
+      }
+    },
+    "hierarchical_lexical__minus__flat_tfidf": {
+      "recall5": {
+        "mean_diff": -0.004444,
+        "ci95_lo": -0.008889,
+        "ci95_hi": -0.001111,
+        "p_boot_2s": 0.0314
+      },
+      "recall10": {
+        "mean_diff": -0.011111,
+        "ci95_lo": -0.023333,
+        "ci95_hi": -0.001111,
+        "p_boot_2s": 0.027
+      },
+      "mrr10": {
+        "mean_diff": -0.001336,
+        "ci95_lo": -0.009669,
+        "ci95_hi": 0.006952,
+        "p_boot_2s": 0.7218
+      },
+      "ndcg10": {
+        "mean_diff": -0.007599,
+        "ci95_lo": -0.014817,
+        "ci95_hi": -0.001564,
+        "p_boot_2s": 0.0118
+      },
+      "lat_mean_us": {
+        "mean_diff": -19.680389,
+        "ci95_lo": -33.221752,
+        "ci95_hi": -6.071817,
+        "p_boot_2s": 0.0036
+      }
+    },
+    "rust_hier_candidate__minus__flat_bm25": {
+      "recall5": {
+        "mean_diff": -0.14,
+        "ci95_lo": -0.183333,
+        "ci95_hi": -0.098889,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": -0.174444,
+        "ci95_lo": -0.233333,
+        "ci95_hi": -0.117778,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": -0.179645,
+        "ci95_lo": -0.234075,
+        "ci95_hi": -0.129207,
+        "p_boot_2s": 0.0
+      },
+      "ndcg10": {
+        "mean_diff": -0.164086,
+        "ci95_lo": -0.21365,
+        "ci95_hi": -0.117217,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": -111.63663,
+        "ci95_lo": -127.694326,
+        "ci95_hi": -96.24452,
+        "p_boot_2s": 0.0
+      }
+    },
+    "rust_hier_candidate__minus__flat_tfidf": {
+      "recall5": {
+        "mean_diff": -0.138889,
+        "ci95_lo": -0.182222,
+        "ci95_hi": -0.098889,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": -0.173333,
+        "ci95_lo": -0.232222,
+        "ci95_hi": -0.116639,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": -0.179491,
+        "ci95_lo": -0.233753,
+        "ci95_hi": -0.128843,
+        "p_boot_2s": 0.0
+      },
+      "ndcg10": {
+        "mean_diff": -0.163804,
+        "ci95_lo": -0.213365,
+        "ci95_hi": -0.116911,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": -108.540222,
+        "ci95_lo": -123.281485,
+        "ci95_hi": -93.700874,
+        "p_boot_2s": 0.0
+      }
+    },
+    "rust_hier_candidate__minus__ledger_search_exact": {
+      "recall5": {
+        "mean_diff": 0.497778,
+        "ci95_lo": 0.394444,
+        "ci95_hi": 0.594472,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": 0.511111,
+        "ci95_lo": 0.397778,
+        "ci95_hi": 0.62,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": 0.565183,
+        "ci95_lo": 0.459623,
+        "ci95_hi": 0.664997,
+        "p_boot_2s": 0.0
+      },
+      "ndcg10": {
+        "mean_diff": 0.515073,
+        "ci95_lo": 0.408009,
+        "ci95_hi": 0.615196,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": -711.495426,
+        "ci95_lo": -792.698981,
+        "ci95_hi": -637.705779,
+        "p_boot_2s": 0.0
+      }
+    },
+    "rust_hier_candidate__minus__hierarchical_lexical": {
+      "recall5": {
+        "mean_diff": -0.134444,
+        "ci95_lo": -0.177778,
+        "ci95_hi": -0.094444,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": -0.162222,
+        "ci95_lo": -0.22,
+        "ci95_hi": -0.106667,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": -0.178155,
+        "ci95_lo": -0.232183,
+        "ci95_hi": -0.128286,
+        "p_boot_2s": 0.0
+      },
+      "ndcg10": {
+        "mean_diff": -0.156206,
+        "ci95_lo": -0.205511,
+        "ci95_hi": -0.109763,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": -88.859833,
+        "ci95_lo": -101.641339,
+        "ci95_hi": -76.468461,
+        "p_boot_2s": 0.0
+      }
+    },
+    "rust_hier_candidate__minus__shuffled_hier_control": {
+      "recall5": {
+        "mean_diff": 0.194074,
+        "ci95_lo": 0.146667,
+        "ci95_hi": 0.241111,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": 0.245556,
+        "ci95_lo": 0.191472,
+        "ci95_hi": 0.298889,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": -0.035416,
+        "ci95_lo": -0.094823,
+        "ci95_hi": 0.022763,
+        "p_boot_2s": 0.2386
+      },
+      "ndcg10": {
+        "mean_diff": 0.167611,
+        "ci95_lo": 0.117952,
+        "ci95_hi": 0.216319,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": -5.785741,
+        "ci95_lo": -14.183751,
+        "ci95_hi": 2.656283,
+        "p_boot_2s": 0.1814
+      }
+    },
+    "rust_hier_candidate__minus__randomized_control": {
+      "recall5": {
+        "mean_diff": 0.679259,
+        "ci95_lo": 0.617769,
+        "ci95_hi": 0.738528,
+        "p_boot_2s": 0.0
+      },
+      "recall10": {
+        "mean_diff": 0.751111,
+        "ci95_lo": 0.690741,
+        "ci95_hi": 0.808519,
+        "p_boot_2s": 0.0
+      },
+      "mrr10": {
+        "mean_diff": 0.748743,
+        "ci95_lo": 0.685765,
+        "ci95_hi": 0.806402,
+        "p_boot_2s": 0.0
+      },
+      "ndcg10": {
+        "mean_diff": 0.727171,
+        "ci95_lo": 0.668595,
+        "ci95_hi": 0.782953,
+        "p_boot_2s": 0.0
+      },
+      "lat_mean_us": {
+        "mean_diff": 34.122667,
+        "ci95_lo": 28.566892,
+        "ci95_hi": 40.36835,
+        "p_boot_2s": 0.0
+      }
+    }
+  },
+  "scaling": [
+    {
+      "n_docs": 1440,
+      "docs_per_leaf": 8,
+      "raw_jsonl_bytes": 389397,
+      "methods": [
+        {
+          "method": "ledger_search_exact",
+          "build_ms": 0.3243,
+          "heap_bytes": 397704,
+          "storage_bytes": 0,
+          "rss_kb_after": 3644,
+          "recall5": 0.247222,
+          "recall10": 0.25,
+          "mrr10": 0.204815,
+          "ndcg10": 0.220737,
+          "lat_mean_us": 480.084,
+          "lat_p50_us": 198.048,
+          "lat_p95_us": 2237.36,
+          "lat_p99_us": 2661.177,
+          "build_complexity": "O(N)",
+          "query_complexity": "O(N * L)",
+          "space_complexity": "O(N * L) (0 aux)",
+          "notes": "Exact port of native/src/ledger.rs:889-899 substring scan, unranked insertion order"
+        },
+        {
+          "method": "flat_tfidf",
+          "build_ms": 10.5179,
+          "heap_bytes": 705682,
+          "storage_bytes": 366618,
+          "rss_kb_after": 4264,
+          "recall5": 0.947222,
+          "recall10": 0.969444,
+          "mrr10": 0.892553,
+          "ndcg10": 0.908176,
+          "lat_mean_us": 49.374,
+          "lat_p50_us": 37.638,
+          "lat_p95_us": 114.544,
+          "lat_p99_us": 420.183,
+          "build_complexity": "O(T)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + V)",
+          "notes": "Exact port of native/src/docgen.rs:495-550 RagIndex TF-IDF over agent+scope+text"
+        },
+        {
+          "method": "flat_bm25",
+          "build_ms": 12.4392,
+          "heap_bytes": 699922,
+          "storage_bytes": 360866,
+          "rss_kb_after": 4496,
+          "recall5": 0.947222,
+          "recall10": 0.972222,
+          "mrr10": 0.891627,
+          "ndcg10": 0.908805,
+          "lat_mean_us": 45.428,
+          "lat_p50_us": 36.195,
+          "lat_p95_us": 59.321,
+          "lat_p99_us": 376.008,
+          "build_complexity": "O(T)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + V)",
+          "notes": "Strong flat Okapi BM25 (k1=1.2, b=0.75) over agent+scope+text"
+        },
+        {
+          "method": "hierarchical_lexical",
+          "build_ms": 16.2402,
+          "heap_bytes": 401535,
+          "storage_bytes": 257437,
+          "rss_kb_after": 4496,
+          "recall5": 0.933333,
+          "recall10": 0.969444,
+          "mrr10": 0.880886,
+          "ndcg10": 0.900612,
+          "lat_mean_us": 45.345,
+          "lat_p50_us": 36.347,
+          "lat_p95_us": 106.888,
+          "lat_p99_us": 244.744,
+          "build_complexity": "O(T + N*3)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + 3N + V)",
+          "notes": "Full-scan multi-level BM25 using parsed scope URL L0/L1/L2 + text (fixed weights)"
+        },
+        {
+          "method": "rust_hier_candidate",
+          "build_ms": 11.7254,
+          "heap_bytes": 1003720,
+          "storage_bytes": 351034,
+          "rss_kb_after": 5084,
+          "recall5": 0.769444,
+          "recall10": 0.811111,
+          "mrr10": 0.714167,
+          "ndcg10": 0.743264,
+          "lat_mean_us": 16.186,
+          "lat_p50_us": 12.712,
+          "lat_p95_us": 22.628,
+          "lat_p99_us": 147.362,
+          "build_complexity": "O(T + N log B)",
+          "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+          "space_complexity": "O(T + B*V_b + 3N)",
+          "notes": "2-stage coarse-to-fine routed index (L0/L1 scope buckets, beam B=6/36, pure Rust std)"
+        },
+        {
+          "method": "shuffled_hier_control",
+          "build_ms": 13.0648,
+          "heap_bytes": 1508066,
+          "storage_bytes": 430092,
+          "rss_kb_after": 5784,
+          "recall5": 0.694444,
+          "recall10": 0.711111,
+          "mrr10": 0.737368,
+          "ndcg10": 0.693223,
+          "lat_mean_us": 15.415,
+          "lat_p50_us": 13.077,
+          "lat_p95_us": 20.249,
+          "lat_p99_us": 37.594,
+          "build_complexity": "O(T + N log B)",
+          "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+          "space_complexity": "O(T + B*V_b + 3N)",
+          "notes": "Ablation control: rust_hier_candidate with randomly permuted (L0,L1) buckets"
+        },
+        {
+          "method": "randomized_control",
+          "build_ms": 0.013,
+          "heap_bytes": 11520,
+          "storage_bytes": 11520,
+          "rss_kb_after": 5784,
+          "recall5": 0.005556,
+          "recall10": 0.013889,
+          "mrr10": 0.006867,
+          "ndcg10": 0.007166,
+          "lat_mean_us": 0.282,
+          "lat_p50_us": 0.273,
+          "lat_p95_us": 0.332,
+          "lat_p99_us": 0.36,
+          "build_complexity": "O(N)",
+          "query_complexity": "O(k)",
+          "space_complexity": "O(N)",
+          "notes": "Seeded uniform random top-10 ranking control (chance floor)"
+        }
+      ]
+    },
+    {
+      "n_docs": 3600,
+      "docs_per_leaf": 20,
+      "raw_jsonl_bytes": 968135,
+      "methods": [
+        {
+          "method": "ledger_search_exact",
+          "build_ms": 0.6649,
+          "heap_bytes": 987242,
+          "storage_bytes": 0,
+          "rss_kb_after": 5908,
+          "recall5": 0.183333,
+          "recall10": 0.244444,
+          "mrr10": 0.193519,
+          "ndcg10": 0.216394,
+          "lat_mean_us": 911.767,
+          "lat_p50_us": 522.814,
+          "lat_p95_us": 2670.712,
+          "lat_p99_us": 3718.484,
+          "build_complexity": "O(N)",
+          "query_complexity": "O(N * L)",
+          "space_complexity": "O(N * L) (0 aux)",
+          "notes": "Exact port of native/src/ledger.rs:889-899 substring scan, unranked insertion order"
+        },
+        {
+          "method": "flat_tfidf",
+          "build_ms": 39.5986,
+          "heap_bytes": 1645704,
+          "storage_bytes": 883476,
+          "rss_kb_after": 6368,
+          "recall5": 0.82,
+          "recall10": 0.928889,
+          "mrr10": 0.938194,
+          "ndcg10": 0.895272,
+          "lat_mean_us": 107.226,
+          "lat_p50_us": 96.189,
+          "lat_p95_us": 207.33,
+          "lat_p99_us": 326.469,
+          "build_complexity": "O(T)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + V)",
+          "notes": "Exact port of native/src/docgen.rs:495-550 RagIndex TF-IDF over agent+scope+text"
+        },
+        {
+          "method": "flat_bm25",
+          "build_ms": 26.2291,
+          "heap_bytes": 1631304,
+          "storage_bytes": 869084,
+          "rss_kb_after": 6384,
+          "recall5": 0.821111,
+          "recall10": 0.93,
+          "mrr10": 0.938349,
+          "ndcg10": 0.895554,
+          "lat_mean_us": 140.543,
+          "lat_p50_us": 96.889,
+          "lat_p95_us": 368.813,
+          "lat_p99_us": 607.41,
+          "build_complexity": "O(T)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + V)",
+          "notes": "Strong flat Okapi BM25 (k1=1.2, b=0.75) over agent+scope+text"
+        },
+        {
+          "method": "hierarchical_lexical",
+          "build_ms": 38.0426,
+          "heap_bytes": 970217,
+          "storage_bytes": 607561,
+          "rss_kb_after": 6508,
+          "recall5": 0.815556,
+          "recall10": 0.917778,
+          "mrr10": 0.936858,
+          "ndcg10": 0.887673,
+          "lat_mean_us": 158.152,
+          "lat_p50_us": 100.46,
+          "lat_p95_us": 468.71,
+          "lat_p99_us": 577.457,
+          "build_complexity": "O(T + N*3)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + 3N + V)",
+          "notes": "Full-scan multi-level BM25 using parsed scope URL L0/L1/L2 + text (fixed weights)"
+        },
+        {
+          "method": "rust_hier_candidate",
+          "build_ms": 24.5625,
+          "heap_bytes": 1557872,
+          "storage_bytes": 699080,
+          "rss_kb_after": 6884,
+          "recall5": 0.681111,
+          "recall10": 0.755556,
+          "mrr10": 0.758704,
+          "ndcg10": 0.731467,
+          "lat_mean_us": 23.988,
+          "lat_p50_us": 22.457,
+          "lat_p95_us": 41.262,
+          "lat_p99_us": 44.157,
+          "build_complexity": "O(T + N log B)",
+          "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+          "space_complexity": "O(T + B*V_b + 3N)",
+          "notes": "2-stage coarse-to-fine routed index (L0/L1 scope buckets, beam B=6/36, pure Rust std)"
+        },
+        {
+          "method": "shuffled_hier_control",
+          "build_ms": 27.0394,
+          "heap_bytes": 2490034,
+          "storage_bytes": 903080,
+          "rss_kb_after": 8200,
+          "recall5": 0.483333,
+          "recall10": 0.508889,
+          "mrr10": 0.809572,
+          "ndcg10": 0.56606,
+          "lat_mean_us": 25.165,
+          "lat_p50_us": 23.791,
+          "lat_p95_us": 43.367,
+          "lat_p99_us": 67.166,
+          "build_complexity": "O(T + N log B)",
+          "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+          "space_complexity": "O(T + B*V_b + 3N)",
+          "notes": "Ablation control: rust_hier_candidate with randomly permuted (L0,L1) buckets"
+        },
+        {
+          "method": "randomized_control",
+          "build_ms": 0.0271,
+          "heap_bytes": 28800,
+          "storage_bytes": 28800,
+          "rss_kb_after": 8200,
+          "recall5": 0.002222,
+          "recall10": 0.003333,
+          "mrr10": 0.003757,
+          "ndcg10": 0.002299,
+          "lat_mean_us": 0.367,
+          "lat_p50_us": 0.291,
+          "lat_p95_us": 0.439,
+          "lat_p99_us": 0.664,
+          "build_complexity": "O(N)",
+          "query_complexity": "O(k)",
+          "space_complexity": "O(N)",
+          "notes": "Seeded uniform random top-10 ranking control (chance floor)"
+        }
+      ]
+    },
+    {
+      "n_docs": 14400,
+      "docs_per_leaf": 80,
+      "raw_jsonl_bytes": 3880888,
+      "methods": [
+        {
+          "method": "ledger_search_exact",
+          "build_ms": 4.1372,
+          "heap_bytes": 3949594,
+          "storage_bytes": 0,
+          "rss_kb_after": 13376,
+          "recall5": 0.183333,
+          "recall10": 0.183333,
+          "mrr10": 0.183333,
+          "ndcg10": 0.183333,
+          "lat_mean_us": 3300.332,
+          "lat_p50_us": 1952.607,
+          "lat_p95_us": 9292.608,
+          "lat_p99_us": 12840.548,
+          "build_complexity": "O(N)",
+          "query_complexity": "O(N * L)",
+          "space_complexity": "O(N * L) (0 aux)",
+          "notes": "Exact port of native/src/ledger.rs:889-899 substring scan, unranked insertion order"
+        },
+        {
+          "method": "flat_tfidf",
+          "build_ms": 131.1188,
+          "heap_bytes": 6571384,
+          "storage_bytes": 3498924,
+          "rss_kb_after": 16208,
+          "recall5": 0.278889,
+          "recall10": 0.492222,
+          "mrr10": 0.572619,
+          "ndcg10": 0.418811,
+          "lat_mean_us": 491.441,
+          "lat_p50_us": 417.301,
+          "lat_p95_us": 1017.54,
+          "lat_p99_us": 1303.806,
+          "build_complexity": "O(T)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + V)",
+          "notes": "Exact port of native/src/docgen.rs:495-550 RagIndex TF-IDF over agent+scope+text"
+        },
+        {
+          "method": "flat_bm25",
+          "build_ms": 142.5344,
+          "heap_bytes": 6513784,
+          "storage_bytes": 3441332,
+          "rss_kb_after": 16276,
+          "recall5": 0.278889,
+          "recall10": 0.492222,
+          "mrr10": 0.578461,
+          "ndcg10": 0.420394,
+          "lat_mean_us": 550.929,
+          "lat_p50_us": 472.426,
+          "lat_p95_us": 1135.271,
+          "lat_p99_us": 1806.501,
+          "build_complexity": "O(T)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + V)",
+          "notes": "Strong flat Okapi BM25 (k1=1.2, b=0.75) over agent+scope+text"
+        },
+        {
+          "method": "hierarchical_lexical",
+          "build_ms": 94.7691,
+          "heap_bytes": 3510953,
+          "storage_bytes": 2388881,
+          "rss_kb_after": 16276,
+          "recall5": 0.273333,
+          "recall10": 0.486667,
+          "mrr10": 0.574795,
+          "ndcg10": 0.417354,
+          "lat_mean_us": 523.595,
+          "lat_p50_us": 373.158,
+          "lat_p95_us": 1293.001,
+          "lat_p99_us": 1640.629,
+          "build_complexity": "O(T + N*3)",
+          "query_complexity": "O(sum df(t) + D log D)",
+          "space_complexity": "O(T + 3N + V)",
+          "notes": "Full-scan multi-level BM25 using parsed scope URL L0/L1/L2 + text (fixed weights)"
+        },
+        {
+          "method": "rust_hier_candidate",
+          "build_ms": 151.089,
+          "heap_bytes": 4051482,
+          "storage_bytes": 2401256,
+          "rss_kb_after": 14780,
+          "recall5": 0.224444,
+          "recall10": 0.398889,
+          "mrr10": 0.478787,
+          "ndcg10": 0.347077,
+          "lat_mean_us": 76.842,
+          "lat_p50_us": 56.458,
+          "lat_p95_us": 127.871,
+          "lat_p99_us": 490.113,
+          "build_complexity": "O(T + N log B)",
+          "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+          "space_complexity": "O(T + B*V_b + 3N)",
+          "notes": "2-stage coarse-to-fine routed index (L0/L1 scope buckets, beam B=6/36, pure Rust std)"
+        },
+        {
+          "method": "shuffled_hier_control",
+          "build_ms": 157.8279,
+          "heap_bytes": 6267819,
+          "storage_bytes": 2876759,
+          "rss_kb_after": 17960,
+          "recall5": 0.162222,
+          "recall10": 0.267778,
+          "mrr10": 0.361598,
+          "ndcg10": 0.230561,
+          "lat_mean_us": 76.909,
+          "lat_p50_us": 58.47,
+          "lat_p95_us": 271.88,
+          "lat_p99_us": 522.341,
+          "build_complexity": "O(T + N log B)",
+          "query_complexity": "O(|Q|*B + sum_{b in top-B} df_b(t))",
+          "space_complexity": "O(T + B*V_b + 3N)",
+          "notes": "Ablation control: rust_hier_candidate with randomly permuted (L0,L1) buckets"
+        },
+        {
+          "method": "randomized_control",
+          "build_ms": 0.1114,
+          "heap_bytes": 115200,
+          "storage_bytes": 115200,
+          "rss_kb_after": 17960,
+          "recall5": 0.0,
+          "recall10": 0.001111,
+          "mrr10": 0.000617,
+          "ndcg10": 0.000567,
+          "lat_mean_us": 0.512,
+          "lat_p50_us": 0.477,
+          "lat_p95_us": 0.788,
+          "lat_p99_us": 0.93,
+          "build_complexity": "O(N)",
+          "query_complexity": "O(k)",
+          "space_complexity": "O(N)",
+          "notes": "Seeded uniform random top-10 ranking control (chance floor)"
+        }
+      ]
+    }
+  ],
+  "verdict": "DROP_FRACTAL_PROMOTION_EVALUATE_FLAT_BM25"
+}

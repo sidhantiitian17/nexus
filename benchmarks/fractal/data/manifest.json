@@ -1,0 +1,34 @@
+{
+  "corpus_file": "data/corpus_3600.tsv",
+  "corpus_sha256": "a2e40d3a3884230dd8f074a14682cd8b944c66ff58761c9370949a37ffcd1890",
+  "corpus_docs": 3600,
+  "corpus_seed": 2026122601,
+  "raw_jsonl_bytes": 968135,
+  "queries_file": "data/queries_180.tsv",
+  "queries_sha256": "a5c31e2fe1d68e99055a7a800bf9effc51b8bf07dd012dd44c75c9d40254f362",
+  "heldout_queries": 180,
+  "query_seed": 2026122699,
+  "strata_counts": {
+    "branch_ambiguous": 45,
+    "cross_level": 45,
+    "leaf_specific": 45,
+    "phrase_exact": 45
+  },
+  "upstream_repo": "https://github.com/dl1683/moonshot-fractal-embeddings",
+  "upstream_commit": "bab258f98c3d8c62376c35edd6a7ce3514ad54af",
+  "upstream_fractal_status": "BLOCKED",
+  "upstream_block_reasons": [
+    "Zero trained weight files (.pt/.pth/.safetensors/.bin/.ckpt/.onnx/.gguf/.npz/.npy/.pkl/.h5) in upstream repo",
+    "src/multi_model_pipeline.py defines untrained FractalHead(nn.Module) over HuggingFace AutoModel.from_pretrained; no checkpoint load/save code",
+    "src/cti_pilot.py imports missing module fractal_v5 (file does not exist in repo)",
+    "Offline environment lacks torch, transformers, datasets; no downloads or training permitted"
+  ],
+  "leakage_checks": {
+    "disjoint_corpus_query_seeds": true,
+    "zero_heldout_hyperparameter_tuning": true,
+    "scope_url_only_public_fields_used": true,
+    "latent_labels_never_read_by_indexes": true,
+    "agent_field_uniform_round_robin": true,
+    "shuffled_hierarchy_ablation_included": true
+  }
+}
