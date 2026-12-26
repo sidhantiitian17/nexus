@@ -62,6 +62,8 @@ pub enum NoteKind {
     DocRegister,
     #[serde(rename = "DOC_READ")]
     DocRead,
+    #[serde(rename = "ITERATION")]
+    Iteration,
 }
 
 impl NoteKind {
@@ -80,6 +82,7 @@ impl NoteKind {
             "SIGNAL_UPDATE" => Ok(Self::SignalUpdate),
             "DOC_REGISTER" => Ok(Self::DocRegister),
             "DOC_READ" => Ok(Self::DocRead),
+            "ITERATION" => Ok(Self::Iteration),
             _ => Err("LEDGER_INVALID".to_string()),
         }
     }
@@ -153,6 +156,7 @@ pub fn validate_coverage_note(note: &Note) -> Result<(), String> {
                 || note.dispute_seq.is_some()
                 || note.corroboration_seq.is_some()
                 || note.signal.is_some()
+                || note.iteration.is_some()
             {
                 return Err("LEDGER_CORRUPT".to_string());
             }
@@ -204,6 +208,7 @@ pub fn validate_coverage_note(note: &Note) -> Result<(), String> {
                 || note.dispute_seq.is_some()
                 || note.corroboration_seq.is_some()
                 || note.signal.is_some()
+                || note.iteration.is_some()
             {
                 return Err("LEDGER_CORRUPT".to_string());
             }
@@ -235,6 +240,210 @@ pub fn validate_coverage_note(note: &Note) -> Result<(), String> {
         }
         _ => {
             if note.coverage.is_some() {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Compact code-derived progress snapshot stored on `ITERATION` records.
+/// Kept plain inside `ledger.rs` so standalone examples importing `ledger.rs`
+/// stay self-contained.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IterationSnapshot {
+    pub ledger_head_seq: u64,
+    pub facts_total: usize,
+    pub corroborated: usize,
+    pub disputed: usize,
+    pub resolved_disputes: usize,
+    pub unverified: usize,
+    pub unconfirmed: usize,
+    pub active_claims: usize,
+    pub docs_fully_read: usize,
+    pub docs_verified: usize,
+    pub signals_resolved: usize,
+    pub signals_expired: usize,
+    pub blocker_count: usize,
+    pub open_questions_count: usize,
+    pub converged: bool,
+    pub snapshot_hash: String,
+}
+
+/// Strongly-typed iterative research control event stored in `Note::iteration`
+/// inside the existing authenticated append-only `ledger.jsonl` chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum IterationEvent {
+    #[serde(rename_all = "camelCase")]
+    Open {
+        iteration_id: String,
+        iteration: u64,
+        max_iterations: u64,
+        budget_units: u64,
+        max_no_progress: u64,
+        budget_spend: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        added_questions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        carried_signal_seqs: Vec<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        critical_signal_seqs: Vec<u64>,
+        prior_snapshot: IterationSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    Assign {
+        iteration_id: String,
+        iteration: u64,
+        scope_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<String>,
+        budget_reserve: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Complete {
+        iteration_id: String,
+        iteration: u64,
+        budget_spend: u64,
+        progress_made: bool,
+        no_progress_rounds: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resolved_questions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stop_reason: Option<String>,
+        post_snapshot: IterationSnapshot,
+    },
+    #[serde(rename_all = "camelCase")]
+    Cancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        iteration_id: Option<String>,
+        iteration: u64,
+        post_snapshot: IterationSnapshot,
+    },
+}
+
+pub const MAX_ITERATION_QUESTIONS: usize = 16;
+pub const MAX_ITERATION_QUESTION_BYTES: usize = 256;
+
+fn is_valid_iteration_id(id: &str) -> bool {
+    id.len() >= 6 && id.starts_with("iter-") && id[5..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Structural integrity check for iteration control events on ledger
+/// load/append so corrupted or smuggled payloads fail closed (`LEDGER_CORRUPT`).
+pub fn validate_iteration_note(note: &Note) -> Result<(), String> {
+    match note.kind {
+        NoteKind::Iteration => {
+            if note.citation_url.is_some()
+                || note.extract_hash.is_some()
+                || note.lease_expiry.is_some()
+                || note.target_seq.is_some()
+                || note.dispute_seq.is_some()
+                || note.corroboration_seq.is_some()
+                || note.signal.is_some()
+                || note.coverage.is_some()
+            {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            if note.text.as_ref().is_some_and(|t| t.len() > MAX_TEXT_BYTES) {
+                return Err("LEDGER_CORRUPT".to_string());
+            }
+            let Some(event) = note.iteration.as_ref() else {
+                return Err("LEDGER_CORRUPT".to_string());
+            };
+            match event {
+                IterationEvent::Open {
+                    iteration_id,
+                    iteration,
+                    max_iterations,
+                    budget_units,
+                    max_no_progress,
+                    added_questions,
+                    prior_snapshot,
+                    ..
+                } => {
+                    if *iteration == 0
+                        || *max_iterations == 0
+                        || *budget_units == 0
+                        || *max_no_progress == 0
+                        || !is_valid_iteration_id(iteration_id)
+                        || !is_hex16(&prior_snapshot.snapshot_hash)
+                        || added_questions.len() > MAX_ITERATION_QUESTIONS
+                        || added_questions.iter().any(|q| {
+                            q.trim().is_empty()
+                                || q.len() > MAX_ITERATION_QUESTION_BYTES
+                                || coverage_has_control_chars(q)
+                        })
+                    {
+                        return Err("LEDGER_CORRUPT".to_string());
+                    }
+                }
+                IterationEvent::Assign {
+                    iteration_id,
+                    iteration,
+                    scope_key,
+                    question,
+                    ..
+                } => {
+                    if *iteration == 0
+                        || !is_valid_iteration_id(iteration_id)
+                        || scope_key.is_empty()
+                        || question.as_ref().is_some_and(|q| {
+                            q.len() > MAX_ITERATION_QUESTION_BYTES || coverage_has_control_chars(q)
+                        })
+                    {
+                        return Err("LEDGER_CORRUPT".to_string());
+                    }
+                }
+                IterationEvent::Complete {
+                    iteration_id,
+                    iteration,
+                    resolved_questions,
+                    stop_reason,
+                    post_snapshot,
+                    ..
+                } => {
+                    if *iteration == 0
+                        || !is_valid_iteration_id(iteration_id)
+                        || !is_hex16(&post_snapshot.snapshot_hash)
+                        || resolved_questions.len() > MAX_ITERATION_QUESTIONS
+                        || stop_reason.as_deref().is_some_and(|s| {
+                            !matches!(
+                                s,
+                                "CONVERGED"
+                                    | "MAX_ITERATIONS_EXHAUSTED"
+                                    | "BUDGET_EXHAUSTED"
+                                    | "STAGNATION"
+                            )
+                        })
+                    {
+                        return Err("LEDGER_CORRUPT".to_string());
+                    }
+                }
+                IterationEvent::Cancel {
+                    iteration_id,
+                    post_snapshot,
+                    ..
+                } => {
+                    if !is_hex16(&post_snapshot.snapshot_hash)
+                        || iteration_id
+                            .as_deref()
+                            .is_some_and(|id| !is_valid_iteration_id(id))
+                        || note.text.as_deref().is_none_or(|t| t.trim().is_empty())
+                    {
+                        return Err("LEDGER_CORRUPT".to_string());
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            if note.iteration.is_some() {
                 return Err("LEDGER_CORRUPT".to_string());
             }
             Ok(())
@@ -295,6 +504,11 @@ pub struct Note {
     /// canonical chain bytes remain unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage: Option<CoverageEvent>,
+    /// Strongly-typed iterative research control event (`ITERATION`).
+    /// Absent on all non-iteration notes so existing canonical chain bytes
+    /// remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iteration: Option<IterationEvent>,
     /// STATE-AUTH-01 chain link: previous record's MAC (or the
     /// genesis/legacy anchor for the first chained record).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -939,6 +1153,7 @@ impl Ledger {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -973,6 +1188,7 @@ impl Ledger {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -1004,6 +1220,7 @@ impl Ledger {
                 | NoteKind::SignalUpdate
                 | NoteKind::DocRegister
                 | NoteKind::DocRead
+                | NoteKind::Iteration
         ) {
             return Err("LEDGER_INVALID".to_string());
         }
@@ -1048,6 +1265,7 @@ impl Ledger {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -1087,10 +1305,49 @@ impl Ledger {
             corroboration_seq: None,
             signal: None,
             coverage: Some(event),
+            iteration: None,
             prev: None,
             mac: None,
         };
         validate_coverage_note(&note)?;
+        self.notes.push(note.clone());
+        Ok(note)
+    }
+
+    /// Append a validated strongly-typed iterative research control event
+    /// under the same ledger seq space and HMAC chain. Freeform `note()`
+    /// refuses `NoteKind::Iteration`.
+    pub(crate) fn push_iteration_event(
+        &mut self,
+        agent: &str,
+        scope: &str,
+        text: Option<&str>,
+        event: IterationEvent,
+        now: u64,
+    ) -> Result<Note, String> {
+        if !valid_agent_id(agent) {
+            return Err("LEDGER_INVALID".to_string());
+        }
+        let note = Note {
+            seq: self.next_seq(),
+            ts: now,
+            kind: NoteKind::Iteration,
+            agent: agent.to_string(),
+            scope: scope.to_string(),
+            text: text.map(str::to_string),
+            citation_url: None,
+            extract_hash: None,
+            lease_expiry: None,
+            target_seq: None,
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
+            coverage: None,
+            iteration: Some(event),
+            prev: None,
+            mac: None,
+        };
+        validate_iteration_note(&note)?;
         self.notes.push(note.clone());
         Ok(note)
     }
@@ -1166,6 +1423,7 @@ impl Ledger {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -1219,6 +1477,7 @@ impl Ledger {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -1327,6 +1586,7 @@ impl Ledger {
             corroboration_seq: Some(corroboration_seq),
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -1435,6 +1695,7 @@ fn load_notes_with_head(
             return Err("LEDGER_CORRUPT".to_string());
         }
         validate_coverage_note(&note)?;
+        validate_iteration_note(&note)?;
         raw_lines.push(line.to_string());
         notes.push(note);
     }
@@ -2275,6 +2536,7 @@ mod tests {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         }
