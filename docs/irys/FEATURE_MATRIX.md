@@ -2,7 +2,7 @@
 
 Classification enum (Section 2): `IMPLEMENTED_AND_WIRED`, `IMPLEMENTED_BUT_UNWIRED`, `PARTIALLY_IMPLEMENTED`, `PROTOTYPE`, `SIMULATION_ONLY`, `TEST_ONLY`, `DOCUMENTATION_ONLY`, `NOT_FOUND`, `BLOCKED`, `UNVERIFIED`.
 
-All verdicts derive from actual source inspection, not README claims. See [SOURCE_AUDIT.md](file:///home/ubuntu/repos/nexus-audit/docs/irys/SOURCE_AUDIT.md) for full execution-path traces and coverage limits.
+All verdicts derive from actual source inspection, not README claims. See [SOURCE_AUDIT.md](SOURCE_AUDIT.md) for full execution-path traces and coverage limits.
 
 ---
 

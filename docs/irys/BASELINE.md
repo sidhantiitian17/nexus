@@ -6,13 +6,13 @@
 
 ## 1. Environment & Toolchain
 
-- **Worktree:** `/home/ubuntu/repos/nexus-audit`
+- **Worktree:** `<nexus-worktree>` (repository root)
 - **Nexus SHA (from pre-existing `SOURCE_INVENTORY.json`):** `b7f1b6b9626c123dd88fbc8df9874ed68df435bb` (`origin/main`)
 - **Rust toolchain:** `1.100.1` (`rust-toolchain.toml`, components: `rustfmt`, `clippy`, profile: `minimal`)
 - **Node.js:** `24.22.3` (`package.json` requires `>=20.0.0`)
 - **Chrome discovery behavior:**
-  - Default Chrome discovery **failed** because `/home/ubuntu/repos/nexus-audit/scripts/check-chrome.sh` checks only `/opt/google/chrome/chrome`, `/usr/bin/google-chrome-stable`, `/usr/bin/google-chrome`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`, and macOS app paths — none matched the installed binary in this environment.
-  - Subsequent browser-requiring checks ran with `NEXUS_CHROME_PATH=/opt/.devin/chrome/chrome/linux-156.0.8078.47/chrome-linux64/chrome` (sandbox kept ON).
+  - Default Chrome discovery **failed** because [scripts/check-chrome.sh](../../scripts/check-chrome.sh) checks only `/opt/google/chrome/chrome`, `/usr/bin/google-chrome-stable`, `/usr/bin/google-chrome`, `/usr/bin/chromium`, `/usr/bin/chromium-browser`, and macOS app paths — none matched the installed binary in this environment.
+  - Subsequent browser-requiring checks ran with `NEXUS_CHROME_PATH=<path-to-chrome>` (non-default Chrome `linux-156.0.8078.47` binary; sandbox kept ON).
   - **Worker suite exception:** `npm run test:worker` ran with `NEXUS_CHROME_PATH` **unset** (`env -u NEXUS_CHROME_PATH`), matching `scripts/gate.sh:235` — `native/src/worker.rs` intentionally rejects ambient browser overrides with `AMBIENT_OVERRIDE_REJECTED`.
 
 ---
@@ -50,9 +50,9 @@ These are **not** Nexus tests and were **not** re-run in this turn. Recorded str
 | Check | Command | Status | Result |
 |---|---|---|---|
 | Vendored Browse byte integrity | `cd native/vendor/browse && sha256sum -c SHA256SUMS` | **PASS** | 6/6 files `OK` (`LICENSE`, `src/scripts.rs`, `js/{capture,helpers,injected-script,naming}.js`) |
-| Reference git HEAD verification | `git -C /home/ubuntu/analysis/<repo> rev-parse HEAD` | **PASS** | All 5 reference SHAs match `SOURCE_INVENTORY.json`; clean trees; 0 submodules; 0 LFS rules |
+| Reference git HEAD verification | `git -C <reference-repos-dir>/<repo> rev-parse HEAD` | **PASS** | All 5 reference SHAs match `SOURCE_INVENTORY.json`; clean trees; 0 submodules; 0 LFS rules |
 | Inventory compaction fidelity | Python set-equality check | **PASS** | `12,109 / 12,109` tracked paths retained; `1,777,500` → `432,685` bytes (−75.7%) |
-| Nexus live git verification | `git -C /home/ubuntu/repos/nexus-audit rev-parse HEAD` | **BLOCKED** | `.git` gitfile target outside sandbox mount; used pre-existing `SOURCE_INVENTORY.json` |
+| Nexus live git verification | `git -C <nexus-worktree> rev-parse HEAD` | **BLOCKED** | `.git` gitfile target outside sandbox mount; used pre-existing `SOURCE_INVENTORY.json` |
 
 ---
 

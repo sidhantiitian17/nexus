@@ -2,7 +2,7 @@
 
 Audit scope: Sections 2, 3, 4, and 15 of the project brief. Documentation files (including `README.md`) were **not** used as proof of implementation; every verdict below is anchored to actual source code, build manifests, or direct tree enumeration.
 
-> **Overall status:** Static source audit completed for targeted executable paths and full automated inventory across all six repositories. **Not** an exhaustive line-by-line manual review of all 12,109 tracked files. See [Audit Coverage & Limitations](#audit-coverage--limitations) below for exact boundaries.
+> **Overall status:** Static source audit completed for targeted executable paths and full automated inventory across all six repositories. **Not** an exhaustive line-by-line manual review of all 12,109 tracked files. See [Audit Coverage & Limitations](#8-audit-coverage--limitations) below for exact boundaries.
 
 ---
 
@@ -17,9 +17,9 @@ Audit scope: Sections 2, 3, 4, and 15 of the project brief. Documentation files 
 | `Latent-Space-Reasoning` | `https://github.com/dl1683/Latent-Space-Reasoning` | `origin/main` | `a41fdc6320ffbe1df2185ad86203373992d7a4a0` | `MIT` | 112 | 112 | 0 | None / None |
 | `ai-moonshots` | `https://github.com/dl1683/ai-moonshots` | `origin/master` | `38526c1759558f9fb331f509c6753e1d3fff2dce` | **None found** | 3 | 3 | 0 | None / None |
 
-**Total across 6 repositories:** 12,109 tracked files — 9,446 classified first-party, 2,663 excluded from first-party counts. All paths are retained losslessly in [SOURCE_INVENTORY.json](file:///home/ubuntu/repos/nexus-audit/docs/irys/SOURCE_INVENTORY.json) (compacted from 1,777,500 bytes to 432,685 bytes, −75.7%, directory-grouped).
+**Total across 6 repositories:** 12,109 tracked files — 9,446 classified first-party, 2,663 excluded from first-party counts. All paths are retained losslessly in [SOURCE_INVENTORY.json](SOURCE_INVENTORY.json) (compacted from 1,777,500 bytes to 432,685 bytes, −75.7%, directory-grouped).
 
-> **Git verification note:** The five reference repositories in `/home/ubuntu/analysis` were live-verified with read-only `git rev-parse HEAD`, `git symbolic-ref`, `.gitmodules`, and `.gitattributes` checks (all clean, zero LFS filter rules, zero submodules). In `/home/ubuntu/repos/nexus-audit`, `.git` is a gitfile whose target lies outside the sandbox mount (`fatal: gitfile does not point to a valid repository`), so Nexus's commit SHA, branch, tracked list, and byte counts are carried forward from the pre-existing `SOURCE_INVENTORY.json` enumeration.
+> **Git verification note:** The five reference repositories in `<reference-repos-dir>` were live-verified with read-only `git rev-parse HEAD`, `git symbolic-ref`, `.gitmodules`, and `.gitattributes` checks (all clean, zero LFS filter rules, zero submodules). In `<nexus-worktree>`, `.git` is a gitfile whose target lies outside the sandbox mount (`fatal: gitfile does not point to a valid repository`), so Nexus's commit SHA, branch, tracked list, and byte counts are carried forward from the pre-existing `SOURCE_INVENTORY.json` enumeration.
 
 ---
 
@@ -185,4 +185,4 @@ Complete inspection of **all 3 tracked files** (100% manual coverage):
 
 **Additional limitations:**
 - `nexus` `.git` gitfile points outside the sandbox, so Nexus git metadata was not re-queried directly in this turn.
-- No runtime tests, builds, benchmarks, or golden fixture captures were executed during this docs-only turn; see [BASELINE.md](file:///home/ubuntu/repos/nexus-audit/docs/irys/BASELINE.md) for the previously executed baseline results supplied for this worktree.
+- No runtime tests, builds, benchmarks, or golden fixture captures were executed during this docs-only turn; see [BASELINE.md](BASELINE.md) for the previously executed baseline results supplied for this worktree.
