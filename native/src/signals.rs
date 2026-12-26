@@ -10,9 +10,12 @@
 //!   no parallel copy of fact state (only `factRefs: [seq, ...]`).
 //! - **Strict pinned writer**: caller cannot choose `agent`; identity comes
 //!   from `--research-agent <id>`.
-//! - **No silent expiry**: reading, listing, digesting, or advancing time
-//!   never expires a signal. `EXPIRED` requires an explicit authenticated
-//!   append with a non-empty reason.
+//! - **No silent expiry & protected blockers**: reading, listing, digesting,
+//!   or advancing time never expires a signal. `EXPIRED` requires an explicit
+//!   authenticated append with a non-empty reason and is forbidden for
+//!   `CRITICAL` signals, `MISSING_EVIDENCE`, `MISSING_CITATION`, and `HIGH`
+//!   `CONTRADICTION` / `SOURCE_CONFLICT` signals (enforced on both write and
+//!   history projection so older invalid expiry cannot clear a blocker).
 //! - **Evidence-bound closure**: `RESOLVED` requires a non-empty rationale
 //!   plus a `citationUrl` + `extractHash` pair bound to a complete recorded
 //!   extract. Closing a signal never clears a dispute on a referenced `FACT`.
@@ -191,6 +194,16 @@ pub struct SignalView {
 }
 
 pub type OpErr = (String, &'static str);
+
+fn requires_evidence_resolution(kind: SignalKind, severity: SignalSeverity) -> bool {
+    severity == SignalSeverity::Critical
+        || matches!(
+            kind,
+            SignalKind::MissingEvidence | SignalKind::MissingCitation
+        )
+        || (severity == SignalSeverity::High
+            && matches!(kind, SignalKind::Contradiction | SignalKind::SourceConflict))
+}
 
 fn normalize_text(text: &str) -> String {
     text.split_whitespace()
@@ -399,7 +412,9 @@ pub fn project_signals(ledger: &Ledger) -> Vec<SignalView> {
                     view.citation_host = note.citation_url.as_deref().and_then(citation_host);
                     view.resolution_note = note.text.clone();
                 } else if next_status == SignalStatus::Expired {
-                    if note.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    if requires_evidence_resolution(view.kind, view.severity)
+                        || note.text.as_deref().is_none_or(|t| t.trim().is_empty())
+                    {
                         continue;
                     }
                     view.resolution_note = note.text.clone();
@@ -626,6 +641,14 @@ pub fn update(
             return Err((
                 "SIGNAL_TRANSITION_INVALID".to_string(),
                 "Illegal signal status transition",
+            ));
+        }
+        if next_status == SignalStatus::Expired
+            && requires_evidence_resolution(current.kind, current.severity)
+        {
+            return Err((
+                "SIGNAL_TRANSITION_INVALID".to_string(),
+                "This signal requires evidence-backed RESOLVED transition and cannot be expired",
             ));
         }
         let fact_refs = validate_fact_refs(l, fact_refs_raw)?;
@@ -956,5 +979,323 @@ mod tests {
             serde_json::to_string(&SignalStatus::Acknowledged).unwrap(),
             "\"ACKNOWLEDGED\""
         );
+    }
+
+    fn seed_test_extract(home: &Path, url: &str, text: &str) -> String {
+        let reg = home.join("extracts.jsonl");
+        ledger::record_extract(&reg, url, text, false, 1000).unwrap()
+    }
+
+    fn create_test_signal(
+        ledger_path: &Path,
+        kind: &str,
+        severity: &str,
+        scope: &str,
+        text: &str,
+    ) -> u64 {
+        let v = create(
+            ledger_path,
+            "agent-a",
+            kind,
+            severity,
+            scope,
+            None,
+            text,
+            &[],
+            &[],
+            None,
+            None,
+            1000,
+        )
+        .unwrap();
+        v["signal"]["seq"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn expiry_policy_matrix_blocks_high_risk_and_allows_low_risk() {
+        let all_kinds = [
+            SignalKind::KnowledgeGap,
+            SignalKind::Contradiction,
+            SignalKind::MissingCitation,
+            SignalKind::FollowUp,
+            SignalKind::MissingEvidence,
+            SignalKind::SourceConflict,
+            SignalKind::UnresolvedQuestion,
+            SignalKind::StaleFinding,
+        ];
+        let all_severities = [
+            SignalSeverity::Low,
+            SignalSeverity::Medium,
+            SignalSeverity::High,
+            SignalSeverity::Critical,
+        ];
+        for kind in all_kinds {
+            for severity in all_severities {
+                let must_resolve = severity == SignalSeverity::Critical
+                    || matches!(
+                        kind,
+                        SignalKind::MissingEvidence | SignalKind::MissingCitation
+                    )
+                    || (severity == SignalSeverity::High
+                        && matches!(kind, SignalKind::Contradiction | SignalKind::SourceConflict));
+                assert_eq!(
+                    requires_evidence_resolution(kind, severity),
+                    must_resolve,
+                    "unexpected expiry policy for {kind:?}/{severity:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn update_enforces_expiry_policy_and_preserves_low_risk_expiry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join("ledger.jsonl");
+        let cite = "https://evidence.example/doc";
+        let hash = seed_test_extract(tmp.path(), cite, "bound evidence text");
+
+        let blocked = [
+            ("KNOWLEDGE_GAP", "CRITICAL"),
+            ("FOLLOW_UP", "CRITICAL"),
+            ("CONTRADICTION", "CRITICAL"),
+            ("SOURCE_CONFLICT", "CRITICAL"),
+            ("STALE_FINDING", "CRITICAL"),
+            ("UNRESOLVED_QUESTION", "CRITICAL"),
+            ("MISSING_EVIDENCE", "LOW"),
+            ("MISSING_EVIDENCE", "MEDIUM"),
+            ("MISSING_EVIDENCE", "HIGH"),
+            ("MISSING_EVIDENCE", "CRITICAL"),
+            ("MISSING_CITATION", "LOW"),
+            ("MISSING_CITATION", "MEDIUM"),
+            ("MISSING_CITATION", "HIGH"),
+            ("MISSING_CITATION", "CRITICAL"),
+            ("CONTRADICTION", "HIGH"),
+            ("SOURCE_CONFLICT", "HIGH"),
+        ];
+        for (i, (kind, sev)) in blocked.iter().enumerate() {
+            let scope = format!("https://blocked-{i}.example/item");
+            let seq = create_test_signal(&ledger_path, kind, sev, &scope, "needs evidence");
+            let err = update(
+                &ledger_path,
+                "agent-a",
+                seq,
+                "EXPIRED",
+                Some("mere reasoned expiry"),
+                &[],
+                &[],
+                if i == 0 { Some(cite) } else { None },
+                if i == 0 { Some(hash.as_str()) } else { None },
+                1001,
+            )
+            .unwrap_err();
+            assert_eq!(err.0, "SIGNAL_TRANSITION_INVALID", "{kind}/{sev}: {err:?}");
+        }
+
+        let allowed = [
+            ("KNOWLEDGE_GAP", "LOW"),
+            ("KNOWLEDGE_GAP", "MEDIUM"),
+            ("KNOWLEDGE_GAP", "HIGH"),
+            ("FOLLOW_UP", "LOW"),
+            ("FOLLOW_UP", "MEDIUM"),
+            ("FOLLOW_UP", "HIGH"),
+            ("UNRESOLVED_QUESTION", "LOW"),
+            ("UNRESOLVED_QUESTION", "MEDIUM"),
+            ("UNRESOLVED_QUESTION", "HIGH"),
+            ("STALE_FINDING", "LOW"),
+            ("STALE_FINDING", "MEDIUM"),
+            ("STALE_FINDING", "HIGH"),
+            ("CONTRADICTION", "LOW"),
+            ("CONTRADICTION", "MEDIUM"),
+            ("SOURCE_CONFLICT", "LOW"),
+            ("SOURCE_CONFLICT", "MEDIUM"),
+        ];
+        for (i, (kind, sev)) in allowed.iter().enumerate() {
+            let scope = format!("https://allowed-{i}.example/item");
+            let seq = create_test_signal(&ledger_path, kind, sev, &scope, "low risk item");
+            let ok = update(
+                &ledger_path,
+                "agent-a",
+                seq,
+                "EXPIRED",
+                Some("scope superseded"),
+                &[],
+                &[],
+                None,
+                None,
+                1002,
+            )
+            .unwrap();
+            assert_eq!(ok["signal"]["status"], "EXPIRED", "{kind}/{sev}: {ok}");
+        }
+    }
+
+    #[test]
+    fn projection_ignores_legacy_invalid_expiry_and_allows_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ledger_path = tmp.path().join("ledger.jsonl");
+        let cite = "https://resolve.example/doc";
+        let hash = seed_test_extract(tmp.path(), cite, "verified resolution body");
+
+        let crit_seq = create_test_signal(
+            &ledger_path,
+            "KNOWLEDGE_GAP",
+            "CRITICAL",
+            "https://p1.example/doc",
+            "critical gap",
+        );
+        let miss_ev_seq = create_test_signal(
+            &ledger_path,
+            "MISSING_EVIDENCE",
+            "LOW",
+            "https://p2.example/doc",
+            "missing evidence item",
+        );
+        update(
+            &ledger_path,
+            "agent-a",
+            miss_ev_seq,
+            "ACKNOWLEDGED",
+            Some("triaged"),
+            &[],
+            &[],
+            None,
+            None,
+            1001,
+        )
+        .unwrap();
+        let miss_cite_seq = create_test_signal(
+            &ledger_path,
+            "MISSING_CITATION",
+            "MEDIUM",
+            "https://p3.example/doc",
+            "missing citation item",
+        );
+        let high_contra_seq = create_test_signal(
+            &ledger_path,
+            "CONTRADICTION",
+            "HIGH",
+            "https://p4.example/doc",
+            "high contradiction",
+        );
+        let high_conflict_seq = create_test_signal(
+            &ledger_path,
+            "SOURCE_CONFLICT",
+            "HIGH",
+            "https://p5.example/doc",
+            "high conflict",
+        );
+        let low_seq = create_test_signal(
+            &ledger_path,
+            "FOLLOW_UP",
+            "LOW",
+            "https://p6.example/doc",
+            "low follow up",
+        );
+
+        // Append authenticated historical EXPIRED records for every signal.
+        let l = ledger::load_ledger(&ledger_path).unwrap();
+        for (next_seq, (target, scope)) in (l.head_seq() + 1..).zip([
+            (crit_seq, "https://p1.example/doc"),
+            (miss_ev_seq, "https://p2.example/doc"),
+            (miss_cite_seq, "https://p3.example/doc"),
+            (high_contra_seq, "https://p4.example/doc"),
+            (high_conflict_seq, "https://p5.example/doc"),
+            (low_seq, "https://p6.example/doc"),
+        ]) {
+            let note = Note {
+                seq: next_seq,
+                ts: 1005,
+                kind: NoteKind::SignalUpdate,
+                agent: "legacy-agent".to_string(),
+                scope: scope.to_string(),
+                text: Some("older reasoned expiry".to_string()),
+                citation_url: None,
+                extract_hash: None,
+                lease_expiry: None,
+                target_seq: Some(target),
+                dispute_seq: None,
+                corroboration_seq: None,
+                signal: Some(SignalData {
+                    kind: None,
+                    severity: None,
+                    status: "EXPIRED".to_string(),
+                    fact_refs: vec![],
+                    source_refs: if target == crit_seq {
+                        vec!["https://injected.example/ignored".to_string()]
+                    } else {
+                        vec![]
+                    },
+                    dedup_key: None,
+                }),
+                prev: None,
+                mac: None,
+            };
+            ledger::append_note(&ledger_path, &note).unwrap();
+        }
+
+        let projected = project_signals(&ledger::load_ledger(&ledger_path).unwrap());
+        let find = |seq: u64| projected.iter().find(|s| s.seq == seq).unwrap();
+
+        assert_eq!(find(crit_seq).status, SignalStatus::Open);
+        assert_eq!(find(crit_seq).history_count, 1);
+        assert!(find(crit_seq).resolution_note.is_none());
+        assert!(find(crit_seq).source_refs.is_empty());
+
+        assert_eq!(find(miss_ev_seq).status, SignalStatus::Acknowledged);
+        assert_eq!(find(miss_ev_seq).history_count, 2);
+        assert!(find(miss_ev_seq).resolution_note.is_none());
+
+        assert_eq!(find(miss_cite_seq).status, SignalStatus::Open);
+        assert_eq!(find(high_contra_seq).status, SignalStatus::Open);
+        assert_eq!(find(high_conflict_seq).status, SignalStatus::Open);
+
+        assert_eq!(find(low_seq).status, SignalStatus::Expired);
+        assert_eq!(find(low_seq).history_count, 2);
+        assert_eq!(
+            find(low_seq).resolution_note.as_deref(),
+            Some("older reasoned expiry")
+        );
+
+        // Protected blockers remain resolvable with bound evidence.
+        for seq in [
+            crit_seq,
+            miss_ev_seq,
+            miss_cite_seq,
+            high_contra_seq,
+            high_conflict_seq,
+        ] {
+            let res = update(
+                &ledger_path,
+                "agent-b",
+                seq,
+                "RESOLVED",
+                Some("resolved with bound extract"),
+                &[],
+                &[],
+                Some(cite),
+                Some(&hash),
+                1010,
+            )
+            .unwrap();
+            assert_eq!(res["signal"]["status"], "RESOLVED");
+            assert_eq!(res["signal"]["hasEvidence"], true);
+        }
+
+        let after = project_signals(&ledger::load_ledger(&ledger_path).unwrap());
+        for seq in [
+            crit_seq,
+            miss_ev_seq,
+            miss_cite_seq,
+            high_contra_seq,
+            high_conflict_seq,
+        ] {
+            let view = after.iter().find(|s| s.seq == seq).unwrap();
+            assert_eq!(view.status, SignalStatus::Resolved);
+            assert!(view.has_evidence);
+            assert_eq!(
+                view.resolution_note.as_deref(),
+                Some("resolved with bound extract")
+            );
+        }
     }
 }

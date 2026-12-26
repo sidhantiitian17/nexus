@@ -1137,3 +1137,322 @@ fn approval_and_browser_refusal_regressions_preserved() {
     assert_eq!(reply_code(&spend), "BUNDLE_NOT_ALLOWED");
     m.close();
 }
+
+fn append_legacy_expired_signal_update(
+    home: &Path,
+    seq: u64,
+    target_seq: u64,
+    scope: &str,
+    reason: &str,
+) {
+    let key_path = home.join("state.key");
+    let key = unhex(std::fs::read_to_string(&key_path).unwrap().trim());
+    let ledger_path = home.join("ledger.jsonl");
+    let raw = std::fs::read_to_string(&ledger_path).unwrap();
+    let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    let prev = last["mac"].as_str().unwrap().to_string();
+    let ts = now_unix();
+    let canonical = format!(
+        "{{\"seq\":{},\"ts\":{},\"kind\":\"SIGNAL_UPDATE\",\"agent\":\"legacy-agent\",\"scope\":{},\"text\":{},\"targetSeq\":{},\"signal\":{{\"status\":\"EXPIRED\"}},\"prev\":{}}}",
+        seq,
+        ts,
+        serde_json::to_string(scope).unwrap(),
+        serde_json::to_string(reason).unwrap(),
+        target_seq,
+        serde_json::to_string(&prev).unwrap()
+    );
+    let prev_bytes = unhex(&prev);
+    let mut msg = Vec::with_capacity(prev_bytes.len() + canonical.len());
+    msg.extend_from_slice(&prev_bytes);
+    msg.extend_from_slice(canonical.as_bytes());
+    let mac = hmac_hex(&key, &msg);
+    let line = format!(
+        "{},\"mac\":{}}}\n",
+        &canonical[..canonical.len() - 1],
+        serde_json::to_string(&mac).unwrap()
+    );
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&ledger_path)
+        .unwrap();
+    f.write_all(line.as_bytes()).unwrap();
+    f.sync_all().unwrap();
+}
+
+#[test]
+fn protected_signals_refuse_expiry_and_preserve_low_risk_expiry_across_restart() {
+    let home = fresh_home();
+    let cite = "https://evidence.example/report";
+    let hash = seed_extract(home.path(), cite, "complete audit extract", false);
+
+    let mut rw = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "worker-1"],
+    );
+
+    let protected = [
+        ("KNOWLEDGE_GAP", "CRITICAL", "https://pr0.example/doc"),
+        ("MISSING_EVIDENCE", "LOW", "https://pr1.example/doc"),
+        ("MISSING_CITATION", "LOW", "https://pr2.example/doc"),
+        ("CONTRADICTION", "HIGH", "https://pr3.example/doc"),
+        ("SOURCE_CONFLICT", "HIGH", "https://pr4.example/doc"),
+    ];
+    let mut protected_seqs = Vec::new();
+    for (kind, sev, scope) in protected {
+        let (err, r) = rw.call(
+            "nexus_research_signal_create",
+            json!({
+                "kind": kind,
+                "severity": sev,
+                "scope": scope,
+                "text": format!("protected {kind} {sev}")
+            }),
+        );
+        assert!(!err, "{kind}/{sev}: {r}");
+        protected_seqs.push(r["result"]["signal"]["seq"].as_u64().unwrap());
+    }
+
+    let allowed = [
+        ("KNOWLEDGE_GAP", "HIGH", "https://al0.example/doc"),
+        ("FOLLOW_UP", "MEDIUM", "https://al1.example/doc"),
+        ("STALE_FINDING", "LOW", "https://al2.example/doc"),
+        ("UNRESOLVED_QUESTION", "LOW", "https://al3.example/doc"),
+        ("CONTRADICTION", "LOW", "https://al4.example/doc"),
+        ("SOURCE_CONFLICT", "MEDIUM", "https://al5.example/doc"),
+    ];
+    let mut allowed_seqs = Vec::new();
+    for (kind, sev, scope) in allowed {
+        let (err, r) = rw.call(
+            "nexus_research_signal_create",
+            json!({
+                "kind": kind,
+                "severity": sev,
+                "scope": scope,
+                "text": format!("low-risk {kind} {sev}")
+            }),
+        );
+        assert!(!err, "{kind}/{sev}: {r}");
+        allowed_seqs.push(r["result"]["signal"]["seq"].as_u64().unwrap());
+    }
+
+    // Before expiry attempts: all 11 open, 1 criticalOpen.
+    let (err, before) = rw.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{before}");
+    assert_eq!(before["result"]["open"], 11);
+    assert_eq!(before["result"]["expired"], 0);
+    assert_eq!(before["result"]["criticalOpen"], 1);
+
+    // Every protected signal refuses EXPIRED, even with bound evidence attached.
+    for (i, seq) in protected_seqs.iter().enumerate() {
+        let args = if i == 0 {
+            json!({
+                "signalSeq": seq,
+                "status": "EXPIRED",
+                "text": "trying reasoned expiry with evidence",
+                "citationUrl": cite,
+                "extractHash": hash
+            })
+        } else {
+            json!({
+                "signalSeq": seq,
+                "status": "EXPIRED",
+                "text": "trying reasoned expiry"
+            })
+        };
+        let (err, r) = rw.call("nexus_research_signal_update", args);
+        assert!(err, "protected seq {seq} must refuse EXPIRED: {r}");
+        assert_eq!(reply_code(&r), "SIGNAL_TRANSITION_INVALID", "{seq}: {r}");
+    }
+
+    // Low-risk explicit expiry continues to succeed.
+    for seq in &allowed_seqs {
+        let (err, r) = rw.call(
+            "nexus_research_signal_update",
+            json!({
+                "signalSeq": seq,
+                "status": "EXPIRED",
+                "text": "scope superseded"
+            }),
+        );
+        assert!(!err, "allowed seq {seq} must expire: {r}");
+        assert_eq!(r["result"]["signal"]["status"], "EXPIRED");
+    }
+
+    let (err, after) = rw.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{after}");
+    assert_eq!(after["result"]["open"], 5);
+    assert_eq!(after["result"]["expired"], 6);
+    assert_eq!(after["result"]["criticalOpen"], 1);
+    rw.close();
+
+    // After restart (read-only): exact same counts and statuses.
+    let mut ro = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, restarted) = ro.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{restarted}");
+    assert_eq!(restarted["result"]["open"], 5);
+    assert_eq!(restarted["result"]["expired"], 6);
+    assert_eq!(restarted["result"]["criticalOpen"], 1);
+    ro.close();
+
+    // After restart (read-write): protected critical signal can be RESOLVED with evidence.
+    let mut rw2 = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "worker-2"],
+    );
+    let (err, res) = rw2.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": protected_seqs[0],
+            "status": "RESOLVED",
+            "text": "resolved with verified report",
+            "citationUrl": cite,
+            "extractHash": hash
+        }),
+    );
+    assert!(!err, "{res}");
+    assert_eq!(res["result"]["signal"]["status"], "RESOLVED");
+    assert_eq!(res["result"]["signal"]["hasEvidence"], true);
+    rw2.close();
+
+    let mut ro2 = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, final_list) = ro2.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{final_list}");
+    assert_eq!(final_list["result"]["open"], 4);
+    assert_eq!(final_list["result"]["resolved"], 1);
+    assert_eq!(final_list["result"]["expired"], 6);
+    assert_eq!(final_list["result"]["criticalOpen"], 0);
+    ro2.close();
+}
+
+#[test]
+fn legacy_invalid_expiry_does_not_clear_blocker_and_allows_subsequent_resolution() {
+    let home = fresh_home();
+    let cite = "https://audit.example/filing";
+    let hash = seed_extract(home.path(), cite, "primary filing verification", false);
+
+    let mut m1 = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "worker-1"],
+    );
+    let specs = [
+        ("FOLLOW_UP", "CRITICAL", "https://leg0.example/doc"),
+        ("MISSING_EVIDENCE", "LOW", "https://leg1.example/doc"),
+        ("MISSING_CITATION", "LOW", "https://leg2.example/doc"),
+        ("CONTRADICTION", "HIGH", "https://leg3.example/doc"),
+        ("SOURCE_CONFLICT", "HIGH", "https://leg4.example/doc"),
+        ("KNOWLEDGE_GAP", "MEDIUM", "https://leg5.example/doc"),
+    ];
+    let mut seqs = Vec::new();
+    for (kind, sev, scope) in specs {
+        let (err, r) = m1.call(
+            "nexus_research_signal_create",
+            json!({
+                "kind": kind,
+                "severity": sev,
+                "scope": scope,
+                "text": format!("legacy {kind} {sev}")
+            }),
+        );
+        assert!(!err, "{kind}/{sev}: {r}");
+        seqs.push((r["result"]["signal"]["seq"].as_u64().unwrap(), scope));
+    }
+    // Acknowledge one protected signal before the historical invalid expiry.
+    let (err, ack) = m1.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": seqs[1].0,
+            "status": "ACKNOWLEDGED",
+            "text": "triaged before legacy expiry"
+        }),
+    );
+    assert!(!err, "{ack}");
+    let first_next_seq = ack["result"]["signal"]["lastSeq"].as_u64().unwrap() + 1;
+    m1.close();
+
+    // Append authenticated historical EXPIRED records for all 6 signals.
+    for (next_seq, (target_seq, scope)) in (first_next_seq..).zip(&seqs) {
+        append_legacy_expired_signal_update(
+            home.path(),
+            next_seq,
+            *target_seq,
+            scope,
+            "pre-policy reasoned expiry",
+        );
+    }
+
+    // Read-only restart: chain verifies, protected signals stay active, only low-risk expires.
+    let mut ro = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, list) = ro.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{list}");
+    assert_eq!(list["result"]["open"], 4);
+    assert_eq!(list["result"]["acknowledged"], 1);
+    assert_eq!(list["result"]["expired"], 1);
+    assert_eq!(list["result"]["resolved"], 0);
+    assert_eq!(list["result"]["criticalOpen"], 1);
+    let items = list["result"]["items"].as_array().unwrap();
+    for (i, (seq, _)) in seqs.iter().enumerate() {
+        let item = items.iter().find(|it| it["seq"] == *seq).unwrap();
+        match i {
+            1 => {
+                assert_eq!(item["status"], "ACKNOWLEDGED");
+                assert_eq!(item["historyCount"], 2);
+                assert!(item.get("resolutionNote").is_none());
+            }
+            5 => {
+                assert_eq!(item["status"], "EXPIRED");
+                assert_eq!(item["historyCount"], 2);
+                assert_eq!(item["resolutionNote"], "pre-policy reasoned expiry");
+            }
+            _ => {
+                assert_eq!(item["status"], "OPEN");
+                assert_eq!(item["historyCount"], 1);
+                assert!(item.get("resolutionNote").is_none());
+            }
+        }
+    }
+    ro.close();
+
+    // Read-write restart: protected blockers still reject EXPIRED, and CAN now be RESOLVED.
+    let mut rw = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "worker-2"],
+    );
+    let (err, still_no) = rw.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": seqs[0].0,
+            "status": "EXPIRED",
+            "text": "still cannot expire"
+        }),
+    );
+    assert!(err);
+    assert_eq!(reply_code(&still_no), "SIGNAL_TRANSITION_INVALID");
+
+    for (seq, _) in &seqs[..5] {
+        let (err, res) = rw.call(
+            "nexus_research_signal_update",
+            json!({
+                "signalSeq": seq,
+                "status": "RESOLVED",
+                "text": "evidence-backed resolution",
+                "citationUrl": cite,
+                "extractHash": hash
+            }),
+        );
+        assert!(!err, "seq {seq} must resolve after invalid expiry: {res}");
+        assert_eq!(res["result"]["signal"]["status"], "RESOLVED");
+        assert_eq!(res["result"]["signal"]["hasEvidence"], true);
+    }
+    rw.close();
+
+    // Final read-only restart verifies durable resolution.
+    let mut ro2 = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, final_list) = ro2.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{final_list}");
+    assert_eq!(final_list["result"]["open"], 0);
+    assert_eq!(final_list["result"]["acknowledged"], 0);
+    assert_eq!(final_list["result"]["resolved"], 5);
+    assert_eq!(final_list["result"]["expired"], 1);
+    assert_eq!(final_list["result"]["criticalOpen"], 0);
+    ro2.close();
+}
