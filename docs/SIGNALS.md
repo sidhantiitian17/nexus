@@ -28,7 +28,7 @@ No code was copied. Adopted principles and rejected patterns:
 
 ## Isolation & Minimal Wiring
 
-All signal logic lives in [signals.rs](file:///home/ubuntu/repos/nexus-signals/native/src/signals.rs).
+All signal logic lives in [signals.rs](../native/src/signals.rs).
 To keep parallel coverage work conflict-free:
 - `native/src/mcp.rs` is **unchanged**.
 - `native/src/main.rs` adds **one line**: `mod signals;`.
@@ -72,9 +72,15 @@ To keep parallel coverage work conflict-free:
   text. Active (`OPEN`/`ACKNOWLEDGED`) collisions return `created:false,
   deduped:true` without appending or mutating severity. Re-creation is allowed
   after `RESOLVED`/`EXPIRED`.
-- **No silent expiry**: reading, listing, digesting, or time passing never
-  expires a signal. `EXPIRED` requires an explicit authenticated transition
-  with a non-empty reason (≤512 bytes).
+- **No silent expiry & protected blockers**: reading, listing, digesting, or
+  time passing never expires a signal. `EXPIRED` requires an explicit
+  authenticated transition with a non-empty reason (≤512 bytes) and is
+  permitted only for low-risk signals. `CRITICAL` signals (any kind),
+  `MISSING_EVIDENCE` (any severity), `MISSING_CITATION` (any severity), and
+  `HIGH` `CONTRADICTION` / `SOURCE_CONFLICT` signals require evidence-backed
+  `RESOLVED` and reject `EXPIRED` (`SIGNAL_TRANSITION_INVALID`) on both update
+  and authenticated history projection, so older invalid expiry records cannot
+  silently clear a blocker and leave it resolvable with bound evidence.
 - **Evidence-bound closure**: `RESOLVED` requires a non-empty rationale plus a
   `citationUrl` + 64-hex `extractHash` bound to a complete (non-truncated)
   recorded extract in `extracts.jsonl`. Projection re-checks transition
