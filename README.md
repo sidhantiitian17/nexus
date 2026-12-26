@@ -23,6 +23,31 @@ recorded in the same decision step log when that is switched on).
   deadline_compile deadline_run deadline_arm deadline_status deadline_cancel
   consent_preview consent_send consent_arm consent_hold consent_held
   consent_release consent_deny`.
+- Optional research MCP tools (opt-in only, hidden by default): pass
+  `--research` with `--mcp` to expose read-only tools (`nexus_research_read`,
+  `nexus_research_digest`, `nexus_research_status`). Add
+  `--research-agent <id>` at launch to also enable write tools
+  (`nexus_research_claim`, `nexus_research_release`, `nexus_research_note`,
+  `nexus_research_fact`, `nexus_research_corroborate`,
+  `nexus_research_dispute`). Compared with the `nexus ledger` CLI, the MCP
+  face pins writer identity at launch, adds bounded read paging
+  (`nexus_research_read`) and a bounded status summary
+  (`nexus_research_status`), and shares the same locked ledger. Write tools
+  never accept an `agent` argument, and no research tool accepts `path`,
+  `ledgerPath`, `grant`, `bundle`, `op`, or `id`. Current real-binary tests
+  seed synthetic `.example` extracts because loopback citations are refused
+  and no extract-registration CLI exists; no cross-envelope payload or
+  cold-vs-warm latency percentages are claimed. On the host with Chrome's
+  sandbox enabled (`umask 022`, Node `v24.22.3`, Chrome `156.0.8078.47`,
+  `RUST_TEST_THREADS=1`), `engine::sends_tests::no_page_action_places_an_order`
+  passed `3/3` in isolation and full `bash scripts/gate.sh` passed all stages
+  (`reports/baseline-logs/host-serial.log`; `bin nexus` `1360/0/8`,
+  `research_mcp` `8/8`, `node unit` `57/57`, `node e2e` `2/2`, `node worker`
+  `30/30`, replay controls pass). A prior parallel host run without
+  `RUST_TEST_THREADS=1` (`reports/baseline-logs/research-mcp-host.log`) hit
+  an intermittent failure in `no_page_action_places_an_order` (`press Enter`
+  on `#xhr`: neither refused nor reported), which remains unfixed. See
+  `docs/RESEARCH.md` for full verified counts and sandbox limits.
 - Consent approval is **human-only** on every face, JSONL included:
   `consent_approve` answers `CONSENT_HUMAN_ONLY` and is never executed. The
   person approves with a root command that asks for their password
