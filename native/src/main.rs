@@ -58,6 +58,7 @@ mod signals;
 mod stacks;
 mod stateauth;
 mod strategy;
+mod synthesis;
 #[allow(dead_code)]
 // TATKAL-01 protocol library; CLI wires plan/simulate/status, executor wiring pending
 mod tatkal;

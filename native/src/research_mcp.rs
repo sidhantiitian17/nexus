@@ -522,6 +522,29 @@ pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
         ],
         required: &[],
     },
+    ResearchTool {
+        name: "nexus_research_synthesis",
+        write: false,
+        description: "Produce a deterministic, bounded, read-only research synthesis in both \
+                      structured JSON and safely escaped Markdown covering readiness, verified \
+                      findings, evidence, independent corroboration, real citations, disputes, \
+                      missing info, coverage, remaining blockers, and follow-ups. Uses \
+                      convergence gates directly and never invents citations or promotes \
+                      disputed, unconfirmed, or unverified facts.",
+        props: &[
+            (
+                "limit",
+                "integer",
+                "Max items per synthesis section (1..=200, default 50)",
+            ),
+            (
+                "budgetBytes",
+                "integer",
+                "Serialized result byte cap (256..=262144, default 16384)",
+            ),
+        ],
+        required: &[],
+    },
 ];
 
 pub(crate) fn find_tool(name: &str) -> Option<&'static ResearchTool> {
@@ -923,6 +946,18 @@ pub(crate) fn convergence_json(
         limit,
         budget_bytes,
     ))
+}
+
+pub(crate) fn synthesis_json(
+    path: &Path,
+    limit: usize,
+    budget_bytes: usize,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let l = ledger::load_ledger(path)
+        .map_err(|code| (code, "Ledger unreadable; refusing to reset it"))?;
+    let data = crate::synthesis::project(&l, now);
+    Ok(crate::synthesis::bounded_report(&data, limit, budget_bytes))
 }
 
 fn coverage_err_msg(code: &str) -> &'static str {
@@ -1518,6 +1553,23 @@ fn dispatch_at(
             )?;
             convergence_json(path, limit, budget, now)
         }
+        "nexus_research_synthesis" => {
+            let limit = opt_bounded_usize(
+                args,
+                "limit",
+                crate::synthesis::DEFAULT_LIMIT,
+                1,
+                crate::synthesis::MAX_LIMIT,
+            )?;
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                crate::synthesis::DEFAULT_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                crate::synthesis::MAX_BUDGET_BYTES,
+            )?;
+            synthesis_json(path, limit, budget, now)
+        }
         _ => Err(("UNSUPPORTED_OP".to_string(), "Unknown tool")),
     }
 }
@@ -1528,7 +1580,7 @@ mod tests {
 
     #[test]
     fn schemas_never_expose_path_grant_or_agent() {
-        assert_eq!(RESEARCH_TOOLS.len(), 18);
+        assert_eq!(RESEARCH_TOOLS.len(), 19);
         for t in RESEARCH_TOOLS {
             let j = tool_json(t);
             let schema = &j["inputSchema"];
