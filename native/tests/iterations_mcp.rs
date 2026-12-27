@@ -903,6 +903,253 @@ fn unresolved_critical_signals_block_convergence_and_carry_forward() {
     beta.close();
 }
 
+fn cli_digest(home: &Path, budget_bytes: usize) -> Value {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_nexus"));
+    c.arg("ledger")
+        .arg("digest")
+        .arg("--budget-bytes")
+        .arg(budget_bytes.to_string())
+        .env("NEXUS_HOME", home)
+        .env("HOME", home);
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        c.uid(65_534).gid(65_534);
+    }
+    let out = c.output().expect("run nexus ledger digest");
+    assert!(
+        out.status.success(),
+        "cli digest failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let line = String::from_utf8(out.stdout).unwrap();
+    let v: Value = serde_json::from_str(line.trim()).expect("cli digest JSON");
+    assert_eq!(v["ok"], true, "{v}");
+    v["result"].clone()
+}
+
+fn assert_all_convergence_surfaces(home: &Path, m: &mut Mcp, expected: bool) -> Value {
+    let cli = cli_digest(home, 8192);
+    let dig = ok_result(m, "nexus_research_digest", json!({"budgetBytes": 8192}));
+    let st = ok_result(m, "nexus_research_status", json!({"budgetBytes": 8192}));
+    let conv = ok_result(
+        m,
+        "nexus_research_convergence",
+        json!({"budgetBytes": 8192}),
+    );
+    let iter_st = ok_result(m, "nexus_research_iteration_status", json!({}));
+
+    assert_eq!(cli["ready"], expected, "cli digest mismatch: {cli}");
+    assert_eq!(dig["ready"], expected, "mcp digest mismatch: {dig}");
+    assert_eq!(st["ready"], expected, "mcp status mismatch: {st}");
+    assert_eq!(
+        conv["converged"], expected,
+        "convergence.converged mismatch: {conv}"
+    );
+    assert_eq!(
+        conv["ready"], expected,
+        "convergence.ready mismatch: {conv}"
+    );
+    assert_eq!(
+        iter_st["converged"], expected,
+        "iteration status mismatch: {iter_st}"
+    );
+    conv
+}
+
+#[test]
+fn pending_questions_align_all_convergence_surfaces() {
+    let home = fresh_home();
+    let h1 = seed_extract(home.path(), "https://a.example/align1", "align body one");
+    let h2 = seed_extract(home.path(), "https://b.example/align2", "align body two");
+
+    let mut alpha = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "alpha"],
+    );
+    let mut beta = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "beta"],
+    );
+
+    // Corroborate a fact first so facts/claims/docs/signals all pass.
+    let fact = ok_result(
+        &mut alpha,
+        "nexus_research_fact",
+        json!({
+            "scope": "https://a.example/align1",
+            "text": "Aligned metric is 7",
+            "citationUrl": "https://a.example/align1",
+            "extractHash": h1
+        }),
+    );
+    let fact_seq = fact["note"]["seq"].as_u64().unwrap();
+    ok_result(
+        &mut beta,
+        "nexus_research_corroborate",
+        json!({
+            "targetSeq": fact_seq,
+            "citationUrl": "https://b.example/align2",
+            "extractHash": h2
+        }),
+    );
+
+    // Legacy baseline without iteration events stays converged with no extended wrapper.
+    let conv_base = assert_all_convergence_surfaces(home.path(), &mut alpha, true);
+    assert_eq!(conv_base["hasExtendedEvents"], false);
+    let dig_base = ok_result(&mut alpha, "nexus_research_digest", json!({}));
+    assert!(dig_base.get("convergence").is_none(), "{dig_base}");
+    let st_base = ok_result(&mut alpha, "nexus_research_status", json!({}));
+    assert!(st_base.get("convergence").is_none(), "{st_base}");
+
+    // Open iteration with pending question -> ALL surfaces must block with UNRESOLVED_ITERATION_QUESTIONS.
+    let open1 = ok_result(
+        &mut alpha,
+        "nexus_research_iteration_step",
+        json!({
+            "action": "open",
+            "expectedIteration": 0,
+            "maxIterations": 4,
+            "budgetUnits": 100,
+            "maxNoProgress": 3,
+            "questions": ["Verify footnote 4"]
+        }),
+    );
+    assert_eq!(open1["converged"], false);
+    assert_eq!(open1["priorSnapshot"]["blockerCount"], 1);
+
+    let conv_open = assert_all_convergence_surfaces(home.path(), &mut alpha, false);
+    assert_eq!(conv_open["hasExtendedEvents"], true);
+    let codes: Vec<&str> = conv_open["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes, vec!["UNRESOLVED_ITERATION_QUESTIONS"]);
+
+    // Closing the last pending question converges in the SAME step, and all surfaces agree.
+    let done1 = ok_result(
+        &mut alpha,
+        "nexus_research_iteration_step",
+        json!({
+            "action": "complete",
+            "expectedIteration": 1,
+            "iterationId": "iter-0001",
+            "budgetSpend": 5,
+            "resolvedQuestions": ["Verify footnote 4"],
+            "rationale": "Checked against corroborated fact"
+        }),
+    );
+    assert_eq!(done1["converged"], true);
+    assert_eq!(done1["postSnapshot"]["blockerCount"], 0);
+    assert_eq!(done1["stopReason"], "CONVERGED");
+    assert_eq!(done1["runState"], "STOPPED");
+    let conv_done = assert_all_convergence_surfaces(home.path(), &mut alpha, true);
+    assert_eq!(conv_done["blockerCount"], 0);
+
+    alpha.close();
+    beta.close();
+}
+
+#[test]
+fn expiry_only_does_not_defeat_stagnation() {
+    let home = fresh_home();
+    let mut alpha = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "alpha"],
+    );
+
+    // Seed two expirable LOW FOLLOW_UP signals with zero facts (so expiry does not trigger CONVERGED).
+    let s1 = ok_result(
+        &mut alpha,
+        "nexus_research_signal_create",
+        json!({
+            "kind": "FOLLOW_UP",
+            "severity": "LOW",
+            "scope": "https://exp.example/1",
+            "text": "Low follow-up one"
+        }),
+    );
+    let s1_seq = s1["signal"]["seq"].as_u64().unwrap();
+    let s2 = ok_result(
+        &mut alpha,
+        "nexus_research_signal_create",
+        json!({
+            "kind": "FOLLOW_UP",
+            "severity": "LOW",
+            "scope": "https://exp.example/2",
+            "text": "Low follow-up two"
+        }),
+    );
+    let s2_seq = s2["signal"]["seq"].as_u64().unwrap();
+
+    ok_result(
+        &mut alpha,
+        "nexus_research_iteration_step",
+        json!({
+            "action": "open",
+            "expectedIteration": 0,
+            "maxIterations": 6,
+            "budgetUnits": 100,
+            "maxNoProgress": 2
+        }),
+    );
+    ok_result(
+        &mut alpha,
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": s1_seq,
+            "status": "EXPIRED",
+            "text": "expired without evidence"
+        }),
+    );
+    let done1 = ok_result(
+        &mut alpha,
+        "nexus_research_iteration_step",
+        json!({
+            "action": "complete",
+            "expectedIteration": 1,
+            "iterationId": "iter-0001",
+            "budgetSpend": 5
+        }),
+    );
+    assert_eq!(done1["progressMade"], false);
+    assert_eq!(done1["noProgressRounds"], 1);
+    assert_eq!(done1["stopReason"], Value::Null);
+
+    ok_result(
+        &mut alpha,
+        "nexus_research_iteration_step",
+        json!({"action": "open", "expectedIteration": 1}),
+    );
+    ok_result(
+        &mut alpha,
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": s2_seq,
+            "status": "EXPIRED",
+            "text": "expired second without evidence"
+        }),
+    );
+    let done2 = ok_result(
+        &mut alpha,
+        "nexus_research_iteration_step",
+        json!({
+            "action": "complete",
+            "expectedIteration": 2,
+            "iterationId": "iter-0002",
+            "budgetSpend": 5
+        }),
+    );
+    assert_eq!(done2["progressMade"], false);
+    assert_eq!(done2["noProgressRounds"], 2);
+    assert_eq!(done2["stopReason"], "STAGNATION");
+    assert_eq!(done2["runState"], "STOPPED");
+
+    alpha.close();
+}
+
 #[test]
 fn interruption_recovery_cancellation_and_hmac_tamper() {
     let home = fresh_home();

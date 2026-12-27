@@ -206,7 +206,8 @@ fn compute_snapshot(
     now: u64,
 ) -> (IterationSnapshot, Vec<u64>, Vec<u64>, bool) {
     let (facts, _) = research::evaluate_facts(ledger, now);
-    let decision = convergence::evaluate_from_facts(ledger, &facts);
+    let decision =
+        convergence::evaluate_from_facts_with_open_questions(ledger, &facts, open_questions_count);
     let all_signals = signals::project_signals(ledger);
     let mut carried_signal_seqs: Vec<u64> = Vec::new();
     let mut critical_signal_seqs: Vec<u64> = Vec::new();
@@ -238,7 +239,7 @@ fn compute_snapshot(
         signals_expired: decision.gate_summary.signals.expired,
         blocker_count: decision.blockers.len(),
         open_questions_count,
-        converged: decision.converged && open_questions_count == 0,
+        converged: decision.converged,
         snapshot_hash: String::new(),
     };
     snap.snapshot_hash = snapshot_hash(&snap);
@@ -251,8 +252,9 @@ fn compute_snapshot(
 }
 
 /// Strict code-derived progress check. Ignores noise notes (`OBSERVED`,
-/// `FAIL`, `RESULT`, `CLAIM`, `ITERATION`, duplicate acknowledgements) so
-/// agents cannot stall stagnation detection by appending activity.
+/// `FAIL`, `RESULT`, `CLAIM`, `ITERATION`, duplicate acknowledgements),
+/// signal expiry, question churn, and claim release/expiry so agents cannot
+/// stall stagnation detection without real evidence progress.
 fn made_progress(pre: &IterationSnapshot, post: &IterationSnapshot) -> bool {
     post.corroborated > pre.corroborated
         || post.resolved_disputes > pre.resolved_disputes
@@ -263,8 +265,6 @@ fn made_progress(pre: &IterationSnapshot, post: &IterationSnapshot) -> bool {
         || post.docs_fully_read > pre.docs_fully_read
         || post.docs_verified > pre.docs_verified
         || post.signals_resolved > pre.signals_resolved
-        || post.signals_expired > pre.signals_expired
-        || post.blocker_count < pre.blocker_count
 }
 
 fn determine_stop_reason(
@@ -1438,9 +1438,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(open1["converged"], false);
+        assert_eq!(open1["priorSnapshot"]["blockerCount"], 1);
+
+        let loaded_open = ledger::load_ledger(&path).unwrap();
+        let conv_open = convergence::evaluate(&loaded_open, 11);
+        assert!(!conv_open.converged);
+        assert!(conv_open
+            .blockers
+            .iter()
+            .any(|b| b.code == "UNRESOLVED_ITERATION_QUESTIONS"));
+        let dig_open = research::digest(&loaded_open, 11, 8192);
+        assert!(!dig_open.ready);
 
         let st_open = status(&path, 10, 8192, 11).unwrap();
         assert_eq!(st_open["converged"], false);
+        assert_eq!(st_open["blockerCount"], 1);
         assert_eq!(
             st_open["carriedForward"]["unresolvedQuestions"],
             json!(["Verify tax rate"])
@@ -1466,6 +1478,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(done1["converged"], false);
+        assert_eq!(done1["postSnapshot"]["blockerCount"], 1);
         assert_eq!(done1["stopReason"], Value::Null);
         assert_eq!(done1["runState"], "BETWEEN_ITERATIONS");
         assert_eq!(
@@ -1475,6 +1488,7 @@ mod tests {
 
         let st_between = status(&path, 10, 8192, 13).unwrap();
         assert_eq!(st_between["converged"], false);
+        assert_eq!(st_between["blockerCount"], 1);
         assert_eq!(st_between["stopReason"], Value::Null);
 
         // Resolving the final pending question permits CONVERGED stop.
@@ -1517,9 +1531,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(done2["converged"], true);
+        assert_eq!(done2["postSnapshot"]["blockerCount"], 0);
         assert_eq!(done2["stopReason"], "CONVERGED");
         assert_eq!(done2["runState"], "STOPPED");
         assert_eq!(done2["carriedForward"]["unresolvedQuestions"], json!([]));
+
+        let loaded_done = ledger::load_ledger(&path).unwrap();
+        assert!(convergence::evaluate(&loaded_done, 16).converged);
+        assert!(research::digest(&loaded_done, 16, 8192).ready);
     }
 
     #[test]
@@ -1674,5 +1693,156 @@ mod tests {
             done["carriedForward"]["unresolvedQuestions"],
             json!(["Unanswered follow-up"])
         );
+    }
+
+    #[test]
+    fn expiry_only_does_not_count_as_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let stop = AtomicBool::new(false);
+
+        let s1 = signals::create(
+            &path,
+            "alpha",
+            "FOLLOW_UP",
+            "LOW",
+            "https://exp.example/u1",
+            None,
+            "follow-up one",
+            &[],
+            &[],
+            None,
+            None,
+            5,
+        )
+        .unwrap();
+        let s1_seq = s1["signal"]["seq"].as_u64().unwrap();
+        let s2 = signals::create(
+            &path,
+            "alpha",
+            "FOLLOW_UP",
+            "LOW",
+            "https://exp.example/u2",
+            None,
+            "follow-up two",
+            &[],
+            &[],
+            None,
+            None,
+            6,
+        )
+        .unwrap();
+        let s2_seq = s2["signal"]["seq"].as_u64().unwrap();
+
+        step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "open",
+                expected_iteration: 0,
+                iteration_id: None,
+                max_iterations: Some(6),
+                budget_units: Some(100),
+                max_no_progress: Some(2),
+                budget_spend: 0,
+                questions: &[],
+                resolved_questions: &[],
+                rationale: None,
+            },
+            10,
+            &stop,
+        )
+        .unwrap();
+        signals::update(
+            &path,
+            "alpha",
+            s1_seq,
+            "EXPIRED",
+            Some("expired one"),
+            &[],
+            &[],
+            None,
+            None,
+            11,
+        )
+        .unwrap();
+        let done1 = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "complete",
+                expected_iteration: 1,
+                iteration_id: Some("iter-0001"),
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 5,
+                questions: &[],
+                resolved_questions: &[],
+                rationale: None,
+            },
+            12,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(done1["progressMade"], false);
+        assert_eq!(done1["noProgressRounds"], 1);
+        assert_eq!(done1["stopReason"], Value::Null);
+
+        step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "open",
+                expected_iteration: 1,
+                iteration_id: None,
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 0,
+                questions: &[],
+                resolved_questions: &[],
+                rationale: None,
+            },
+            13,
+            &stop,
+        )
+        .unwrap();
+        signals::update(
+            &path,
+            "alpha",
+            s2_seq,
+            "EXPIRED",
+            Some("expired two"),
+            &[],
+            &[],
+            None,
+            None,
+            14,
+        )
+        .unwrap();
+        let done2 = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "complete",
+                expected_iteration: 2,
+                iteration_id: Some("iter-0002"),
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 5,
+                questions: &[],
+                resolved_questions: &[],
+                rationale: None,
+            },
+            15,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(done2["progressMade"], false);
+        assert_eq!(done2["noProgressRounds"], 2);
+        assert_eq!(done2["stopReason"], "STAGNATION");
+        assert_eq!(done2["runState"], "STOPPED");
     }
 }

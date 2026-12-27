@@ -15,6 +15,9 @@ mod convergence;
 #[path = "../src/coverage.rs"]
 #[allow(dead_code)]
 mod coverage;
+#[path = "../src/iterations.rs"]
+#[allow(dead_code)]
+mod iterations;
 #[path = "../src/ledger.rs"]
 #[allow(dead_code)]
 mod ledger;
