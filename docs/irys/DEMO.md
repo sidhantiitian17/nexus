@@ -133,13 +133,16 @@ Chrome runs strictly with its native sandbox enabled.
       `UNRESOLVED_ITERATION_QUESTIONS`), with `CRITICAL` ranked first and tight
       `nexus_research_convergence` (`budgetBytes: 512`) staying `<= 512` bytes
       (`329` bytes, `returned + omitted === blockerCount`).
-    - Resolves protected signals with bound evidence and verifies doc rev 2;
-      confirms `DISPUTED_FACTS` and `UNRESOLVED_ITERATION_QUESTIONS` remain.
-    - Rejects dispute resolution by the `FACT` author (`worker-alpha`) and
-      disputer (`worker-gamma`) with `RESEARCH_NOT_INDEPENDENT`.
-    - Resolves the dispute via independent `worker-delta`; confirms convergence
-      and synthesis remain blocked solely by `UNRESOLVED_ITERATION_QUESTIONS`
-      while `verifiedFindings` now contains the resolved fact.
+    - Refuses critical resolution while the supporting FACT is disputed.
+      Resolves missing evidence using that FACT's exact scope and corroboration.
+      After verifying revision 2, the dispute, critical signal, unresolved
+      task and iteration question all still block convergence.
+    - Rejects dispute resolution by the FACT author and disputer with
+      `RESEARCH_NOT_INDEPENDENT`. Independent `worker-delta` clears the dispute.
+      The critical blocker persists until a separate update cites the linked
+      corroboration. Its attestation verifies structure only.
+    - Checks that the open iteration question alone still blocks readiness
+      while `verifiedFindings` contains the resolved fact.
     - Closes `iter-0002` (`budgetSpend: 15`, `resolvedQuestions`, rationale):
       asserts `runState: "STOPPED"`, `stopReason: "CONVERGED"`,
       `budgetUsed: 25`, `budgetRemaining: 175`, and `open` after stop refused
@@ -206,7 +209,19 @@ for i in 1 2 3; do
 done
 ```
 
-## Verified Host Results (3 Consecutive Runs)
+## Release verification
+
+The CI wrapper validates the complete summary and checks cleanup on each of
+three consecutive runs. Use a non-root environment with sandboxed Chrome.
+
+```sh
+umask 022
+cargo build --release --locked --manifest-path native/Cargo.toml
+node --test test/irys-demo-ci.test.js
+node scripts/irys-demo-ci.mjs native/target/release/nexus
+```
+
+## Historical host results before linked resolution (3 consecutive runs)
 
 Environment: host with Chrome sandbox enabled, normal non-root permissions,
 `umask 022`, Node `v24.22.3`, Chrome `156.0.8078.47`, `CARGO_BUILD_JOBS=1`,

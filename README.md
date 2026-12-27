@@ -50,11 +50,14 @@ recorded in the same decision step log when that is switched on).
     persisted), per-agent section reads, revision-bump invalidation, CAS checks,
     and separate extract verification
     ([docs/irys/DOCUMENT_COVERAGE.md](docs/irys/DOCUMENT_COVERAGE.md)).
-  - **Signals & dispute resolution**: structured signals where protected
-    blockers (`CRITICAL`, `MISSING_EVIDENCE`, `MISSING_CITATION`, `HIGH`
-    `CONTRADICTION`/`SOURCE_CONFLICT`) refuse `EXPIRED` and require
-    evidence-backed `RESOLVED`; explicit independent dispute resolution with
-    immutable audit history ([docs/SIGNALS.md](docs/SIGNALS.md)).
+  - **Signal escalation and resolution**. Duplicate reports retain the highest
+    active severity across restarts. Critical signals, missing evidence or
+    citations, and high-severity contradictions or source conflicts require
+    resolution. Supply a rationale, linked FACT sequences and the exact URL
+    and hash from a supporting fact or independent corroboration. Critical
+    cases require a different resolver from the creator and independent
+    corroboration for each undisputed supporting fact. These checks establish
+    structural linkage only. [Signal contract](docs/SIGNALS.md)
   - **Convergence gate**: unified hard readiness gate across CLI
     `nexus ledger digest` and MCP `digest`/`status`/`convergence` with no
     scoring override ([docs/CONVERGENCE.md](docs/CONVERGENCE.md)).
@@ -76,10 +79,15 @@ recorded in the same decision step log when that is switched on).
     `unverified_memory`, hard `forget` scrubbing) with zero MCP exposure and no
     reads/writes to `ledger.jsonl` ([docs/irys/memory.md](docs/irys/memory.md),
     [docs/irys/MEMORY_INTEGRATION.md](docs/irys/MEMORY_INTEGRATION.md)).
-  - **End-to-end demo & limits**: repeatable offline synthetic demo
-    ([docs/irys/DEMO.md](docs/irys/DEMO.md), [scripts/irys-demo.mjs](scripts/irys-demo.mjs))
-    verifies `13/13` steps on host sandboxed Chrome (`3x` consecutive runs).
-    Limitations: loopback citations are refused by `ledger::evidence_ok` and
+  - **Reproducible demo**. CI runs a scripted 13-stage research scenario
+    three times against the locked release binary with sandboxed Chrome,
+    real stdio MCP and synthetic evidence. [Demo guide](docs/irys/DEMO.md)
+  - **Separate external AI exercise**. The parent selected HTTP 204 as the
+    topic. The child chose sources and relayed the parent's review. Two
+    facts and four citations reached ready status after restart. Agent
+    labels lack identity authentication and the sandbox probe was
+    unverified for that run. [Submission draft](docs/irys/HACKATHON_SUBMISSION.md)
+  - **Limits**. Loopback citations are refused by `ledger::evidence_ok` and
     no extract-registration CLI exists (tests/demo seed explicitly labeled
     `SYNTHETIC_TEST_EVIDENCE` `.example` extracts); extract hashes prove
     recorded provenance rather than semantic entailment; HTML visualization is

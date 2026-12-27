@@ -1114,12 +1114,14 @@ async function runDemo() {
       kind: 'KNOWLEDGE_GAP',
       severity: 'CRITICAL',
       scope: 'https://alpha.example/report',
+      factRefs: [factSeq],
       text: 'SYNTHETIC critical knowledge gap requiring bound evidence resolution.',
     });
     const sigMissEv = await alpha2.call('nexus_research_signal_create', {
       kind: 'MISSING_EVIDENCE',
       severity: 'LOW',
       scope: 'https://alpha.example/report',
+      question: RESEARCH_QUESTION,
       text: 'SYNTHETIC missing evidence protected regardless of severity.',
     });
     const sigContra = await alpha2.call('nexus_research_signal_create', {
@@ -1200,8 +1202,9 @@ async function runDemo() {
       signalSeq: contraSeq,
       status: 'RESOLVED',
       text: 'Synthetic contradiction triaged with bound evidence.',
-      citationUrl: sigEvidence.url,
-      extractHash: sigEvidence.hash,
+      factRefs: [factSeq],
+      citationUrl: seeded.alpha.url,
+      extractHash: seeded.alpha.hash,
     });
     assert.equal(resolveContra.isError, false);
     const afterContra = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, beta2, false);
@@ -1348,23 +1351,24 @@ async function runDemo() {
       tightConv.envelope.result.blockerCount,
     );
 
-    // Clear protected signals with bound evidence -> still blocked by doc rev 2, dispute, and iteration question.
-    for (const [label, seq] of [
-      ['critical', critSeq],
-      ['missing-evidence', missEvSeq],
-    ]) {
-      const res = await delta2.call('nexus_research_signal_update', {
-        signalSeq: seq,
-        status: 'RESOLVED',
-        text: `Synthetic ${label} blocker resolved with bound evidence.`,
-        citationUrl: sigEvidence.url,
-        extractHash: sigEvidence.hash,
-      });
-      assert.equal(res.isError, false);
-      await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
-    }
+    const resolveSignal = (signalSeq) => delta2.call('nexus_research_signal_update', {
+      signalSeq,
+      status: 'RESOLVED',
+      factRefs: [factSeq],
+      text: 'Synthetic settlement window confirmed in independent report.',
+      citationUrl: seeded.beta.url,
+      extractHash: seeded.beta.hash,
+    });
+    const disputedCritical = await resolveSignal(critSeq);
+    assert.equal(disputedCritical.isError, true);
+    assert.equal(disputedCritical.envelope.error.code, 'SIGNAL_TRANSITION_INVALID');
+    await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
+    const missing = await resolveSignal(missEvSeq);
+    assert.equal(missing.isError, false);
+    assert.equal(missing.envelope.result.signal.resolution.matchedNoteSeq, corrobSeq);
+    await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
 
-    // Verify doc rev 2 with synthetic extract + markAll -> still blocked by dispute and iteration question.
+    // Verify doc rev 2 while the critical signal, dispute and question remain open.
     seedSyntheticExtract(nexusHome, DOC_SPEC_URL, DOC_SPEC_V2_TEXT, false);
     const readV2 = await alpha2.call('nexus_research_doc_mark_read', {
       docId,
@@ -1377,7 +1381,7 @@ async function runDemo() {
     const disputeAndQuestion = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
     assert.deepEqual(
       blockerCodes(disputeAndQuestion.convergence),
-      ['DISPUTED_FACTS', 'UNRESOLVED_ITERATION_QUESTIONS'],
+      ['DISPUTED_FACTS', 'CRITICAL_SIGNAL', 'UNRESOLVED_TASK', 'UNRESOLVED_ITERATION_QUESTIONS'],
     );
 
     // Author & disputer cannot resolve the dispute (RESEARCH_NOT_INDEPENDENT).
@@ -1409,7 +1413,7 @@ async function runDemo() {
     assert.equal(disputerResTry.isError, true);
     assert.equal(disputerResTry.envelope.error?.code, 'RESEARCH_NOT_INDEPENDENT');
 
-    // Independent resolver resolves dispute -> STILL blocked solely by open iteration question!
+    // The dispute must close before critical resolution.
     const resolveDispute = await delta2.call('nexus_research_resolve_dispute', {
       targetSeq: factSeq,
       disputeSeq,
@@ -1419,6 +1423,16 @@ async function runDemo() {
       extractHash: resEvidence.hash,
     });
     assert.equal(resolveDispute.isError, false);
+
+    const afterDispute = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
+    assert.equal(afterDispute.digest.disputed, 0);
+    assert(blockerCodes(afterDispute.convergence).includes('CRITICAL_SIGNAL'));
+    const critical = await resolveSignal(critSeq);
+    assert.equal(critical.isError, false);
+    const relation = critical.envelope.result.signal.resolution;
+    assert.deepEqual(relation.confirmationRefs, [corrobSeq]);
+    assert.equal(relation.structuralLinkageVerified, true);
+    assert.equal(relation.semanticTruthEstablished, false);
 
     const onlyQuestion = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
     assert.deepEqual(blockerCodes(onlyQuestion.convergence), ['UNRESOLVED_ITERATION_QUESTIONS']);

@@ -252,6 +252,31 @@ fn fresh_home() -> tempfile::TempDir {
     tmp
 }
 
+fn confirm(reviewer: &mut Mcp, fact_seq: u64, url: &str, hash: &str) {
+    let (err, result) = reviewer.call(
+        "nexus_research_corroborate",
+        json!({
+            "targetSeq": fact_seq, "citationUrl": url, "extractHash": hash
+        }),
+    );
+    assert!(!err, "{result}");
+}
+
+fn confirmed_fact(home: &Path, scope: &str, url: &str, hash: &str) -> u64 {
+    let mut author = Mcp::spawn(home, &["--mcp", "--research", "--research-agent", "author"]);
+    let mut reviewer = Mcp::spawn(
+        home,
+        &["--mcp", "--research", "--research-agent", "reviewer"],
+    );
+    let fact = post_fact(&mut author, scope, "verified claim", url, hash);
+    let proof = "https://review.example/report";
+    let corroboration = seed_extract(home, proof, "independent review", false);
+    confirm(&mut reviewer, fact, proof, &corroboration);
+    author.close();
+    reviewer.close();
+    fact
+}
+
 fn post_fact(m: &mut Mcp, scope: &str, text: &str, url: &str, hash: &str) -> u64 {
     let (err, r) = m.call(
         "nexus_research_fact",
@@ -459,12 +484,19 @@ fn all_kinds_severities_statuses_lifecycle_and_no_silent_expiry() {
     assert!(err);
     assert_eq!(reply_code(&r), "SIGNAL_TRANSITION_INVALID", "{r}");
 
+    let mut reviewer = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "reviewer"],
+    );
+    confirm(&mut reviewer, fact_seq, "https://b.example/doc", &h2);
+    reviewer.close();
     // Transition: ACKNOWLEDGED -> RESOLVED (with bound evidence + rationale).
     let (err, r) = a.call(
         "nexus_research_signal_update",
         json!({
             "signalSeq": seqs[0],
             "status": "RESOLVED",
+            "factRefs": [fact_seq],
             "text": "verified against doc b",
             "citationUrl": "https://b.example/doc",
             "extractHash": h2
@@ -660,8 +692,9 @@ fn invalid_evidence_refs_and_dedup_rules() {
     assert_eq!(c2["result"]["created"], false);
     assert_eq!(c2["result"]["deduped"], true);
     assert_eq!(c2["result"]["signal"]["seq"], sig_seq);
-    // Original severity preserved (append-only, no silent mutation).
-    assert_eq!(c2["result"]["signal"]["severity"], "MEDIUM");
+    // Higher severity escalates via append-only SIGNAL_UPDATE (original seq preserved).
+    assert_eq!(c2["result"]["signal"]["severity"], "CRITICAL");
+    assert_eq!(c2["result"]["signal"]["historyCount"], 2);
 
     // Resolve without evidence / with invented hash / with truncated extract / empty text must fail.
     for (args, expect_code) in [
@@ -688,17 +721,26 @@ fn invalid_evidence_refs_and_dedup_rules() {
     }
 
     // Valid resolve works; re-creating the same signal afterwards IS allowed (new seq).
-    let (err, r) = a.call(
+    let mut reviewer = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "reviewer"],
+    );
+    let url = "https://review.example/q4";
+    let hash = seed_extract(home.path(), url, "independent review", false);
+    confirm(&mut reviewer, fact_seq, url, &hash);
+    let (err, r) = reviewer.call(
         "nexus_research_signal_update",
         json!({
             "signalSeq": sig_seq,
             "status": "RESOLVED",
+            "factRefs": [fact_seq],
             "text": "evidence attached",
             "citationUrl": "https://a.example/p",
             "extractHash": h1
         }),
     );
     assert!(!err, "{r}");
+    reviewer.close();
     let (err, c3) = a.call(
         "nexus_research_signal_create",
         json!({
@@ -750,12 +792,6 @@ fn safe_dispute_resolution_requires_independent_corroboration_and_signal_closure
         "confirmed 100 audit2",
         false,
     );
-    let h_sig = seed_extract(
-        home.path(),
-        "https://sig.example/item",
-        "signal note evidence",
-        false,
-    );
 
     let mut alice = Mcp::spawn(
         home.path(),
@@ -804,7 +840,7 @@ fn safe_dispute_resolution_requires_independent_corroboration_and_signal_closure
         "nexus_research_signal_create",
         json!({
             "kind": "CONTRADICTION",
-            "severity": "CRITICAL",
+            "severity": "HIGH",
             "scope": "https://origin.example/item",
             "text": "price conflict on fact",
             "factRefs": [fact_seq]
@@ -817,9 +853,10 @@ fn safe_dispute_resolution_requires_independent_corroboration_and_signal_closure
         json!({
             "signalSeq": sig_seq,
             "status": "RESOLVED",
+            "factRefs": [fact_seq],
             "text": "closed signal only",
-            "citationUrl": "https://sig.example/item",
-            "extractHash": h_sig
+            "citationUrl": "https://origin.example/item",
+            "extractHash": h_fact
         }),
     );
     assert!(!err);
@@ -854,6 +891,25 @@ fn safe_dispute_resolution_requires_independent_corroboration_and_signal_closure
     );
     assert!(!err, "{cor}");
     let cor_seq = cor["result"]["note"]["seq"].as_u64().unwrap();
+
+    // CRITICAL closure must wait until *both* disputes have cleared.
+    let (err, critical) = dave.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "CONTRADICTION", "severity": "CRITICAL",
+            "scope": "https://origin.example/item", "text": "price conflict on fact",
+            "factRefs": [fact_seq]
+        }),
+    );
+    assert!(!err, "{critical}");
+    let closure = json!({
+        "signalSeq": critical["result"]["signal"]["seq"], "status": "RESOLVED",
+        "factRefs": [fact_seq], "text": "reviewed price against second source",
+        "citationUrl": "https://verify.example/item", "extractHash": h_corr
+    });
+    let (err, rejected) = eve.call("nexus_research_signal_update", closure.clone());
+    assert!(err);
+    assert_eq!(reply_code(&rejected), "SIGNAL_TRANSITION_INVALID");
 
     // Author (alice) cannot resolve own fact's dispute.
     let (err, r) = alice.call(
@@ -944,6 +1000,10 @@ fn safe_dispute_resolution_requires_independent_corroboration_and_signal_closure
     assert_eq!(dig["result"]["resolvedDisputes"], 1);
     assert_eq!(dig["result"]["ready"], false);
 
+    let (err, rejected) = eve.call("nexus_research_signal_update", closure.clone());
+    assert!(err);
+    assert_eq!(reply_code(&rejected), "SIGNAL_TRANSITION_INVALID");
+
     // Double-resolving dispute 1 refused.
     let (err, r) = dave.call(
         "nexus_research_resolve_dispute",
@@ -959,7 +1019,7 @@ fn safe_dispute_resolution_requires_independent_corroboration_and_signal_closure
     assert!(err);
     assert_eq!(reply_code(&r), "RESEARCH_DUPLICATE", "{r}");
 
-    // Dave resolves dispute 2 -> NOW fact is CORROBORATED and ready: true!
+    // Dave resolves dispute 2 before the critical signal can close.
     let (err, res2) = dave.call(
         "nexus_research_resolve_dispute",
         json!({
@@ -972,6 +1032,12 @@ fn safe_dispute_resolution_requires_independent_corroboration_and_signal_closure
         }),
     );
     assert!(!err, "{res2}");
+    let (err, resolved) = eve.call("nexus_research_signal_update", closure);
+    assert!(!err, "{resolved}");
+    assert_eq!(
+        resolved["result"]["signal"]["resolution"]["matchedNoteSeq"],
+        cor_seq
+    );
     let (_, dig) = dave.call("nexus_research_digest", json!({}));
     assert_eq!(dig["result"]["disputed"], 0);
     assert_eq!(dig["result"]["corroborated"], 1);
@@ -1299,11 +1365,13 @@ fn protected_signals_refuse_expiry_and_preserve_low_risk_expiry_across_restart()
         home.path(),
         &["--mcp", "--research", "--research-agent", "worker-2"],
     );
+    let fact_seq = confirmed_fact(home.path(), "https://pr0.example/doc", cite, &hash);
     let (err, res) = rw2.call(
         "nexus_research_signal_update",
         json!({
             "signalSeq": protected_seqs[0],
             "status": "RESOLVED",
+            "factRefs": [fact_seq],
             "text": "resolved with verified report",
             "citationUrl": cite,
             "extractHash": hash
@@ -1428,12 +1496,14 @@ fn legacy_invalid_expiry_does_not_clear_blocker_and_allows_subsequent_resolution
     assert!(err);
     assert_eq!(reply_code(&still_no), "SIGNAL_TRANSITION_INVALID");
 
-    for (seq, _) in &seqs[..5] {
+    for (seq, scope) in &seqs[..5] {
+        let fact_seq = confirmed_fact(home.path(), scope, cite, &hash);
         let (err, res) = rw.call(
             "nexus_research_signal_update",
             json!({
                 "signalSeq": seq,
                 "status": "RESOLVED",
+                "factRefs": [fact_seq],
                 "text": "evidence-backed resolution",
                 "citationUrl": cite,
                 "extractHash": hash
@@ -1455,4 +1525,737 @@ fn legacy_invalid_expiry_does_not_clear_blocker_and_allows_subsequent_resolution
     assert_eq!(final_list["result"]["expired"], 1);
     assert_eq!(final_list["result"]["criticalOpen"], 0);
     ro2.close();
+}
+
+#[test]
+fn contradiction_dedup_escalation_blocks_expiry_preserves_ack_and_survives_restart() {
+    let home = fresh_home();
+    let cite = "https://esc-proof.example/report";
+    let hash = seed_extract(home.path(), cite, "contradiction resolution proof", false);
+
+    let mut alice = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "alice"],
+    );
+    let mut bob = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "bob"],
+    );
+
+    let (err, c1) = alice.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "CONTRADICTION",
+            "severity": "LOW",
+            "scope": "https://esc.example/item",
+            "text": "Q4 revenue mismatch across filings"
+        }),
+    );
+    assert!(!err, "{c1}");
+    let orig_seq = c1["result"]["signal"]["seq"].as_u64().unwrap();
+    assert_eq!(c1["result"]["signal"]["severity"], "LOW");
+    assert_eq!(c1["result"]["signal"]["status"], "OPEN");
+
+    // Acknowledge before escalation.
+    let (err, ack) = alice.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": orig_seq,
+            "status": "ACKNOWLEDGED",
+            "text": "triaged as low initially"
+        }),
+    );
+    assert!(!err, "{ack}");
+    assert_eq!(ack["result"]["signal"]["status"], "ACKNOWLEDGED");
+    assert_eq!(ack["result"]["signal"]["historyCount"], 2);
+
+    // Second agent dedups canonical signal with CRITICAL severity.
+    let (err, c2) = bob.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "CONTRADICTION",
+            "severity": "CRITICAL",
+            "scope": "HTTPS://ESC.EXAMPLE:443/item/#sec",
+            "text": "q4   revenue mismatch across filings"
+        }),
+    );
+    assert!(!err, "{c2}");
+    assert_eq!(c2["result"]["created"], false);
+    assert_eq!(c2["result"]["deduped"], true);
+    assert_eq!(c2["result"]["signal"]["seq"], orig_seq);
+    assert_eq!(c2["result"]["signal"]["scope"], "https://esc.example/item");
+    assert_eq!(c2["result"]["signal"]["createdBy"], "alice");
+    assert_eq!(c2["result"]["signal"]["updatedBy"], "bob");
+    assert_eq!(c2["result"]["signal"]["severity"], "CRITICAL");
+    assert_eq!(c2["result"]["signal"]["status"], "ACKNOWLEDGED");
+    assert_eq!(c2["result"]["signal"]["historyCount"], 3);
+    let esc_seq = c2["result"]["signal"]["lastSeq"].as_u64().unwrap();
+    assert!(esc_seq > orig_seq);
+
+    // Equal and lower severity dedups are idempotent (no new ledger note).
+    for sev in ["CRITICAL", "HIGH", "MEDIUM", "LOW"] {
+        let (err, ci) = alice.call(
+            "nexus_research_signal_create",
+            json!({
+                "kind": "CONTRADICTION",
+                "severity": sev,
+                "scope": "https://esc.example/item",
+                "text": "Q4 revenue mismatch across filings"
+            }),
+        );
+        assert!(!err, "{ci}");
+        assert_eq!(ci["result"]["created"], false);
+        assert_eq!(ci["result"]["deduped"], true);
+        assert_eq!(ci["result"]["signal"]["seq"], orig_seq);
+        assert_eq!(ci["result"]["signal"]["severity"], "CRITICAL");
+        assert_eq!(ci["result"]["signal"]["status"], "ACKNOWLEDGED");
+        assert_eq!(ci["result"]["signal"]["lastSeq"], esc_seq);
+        assert_eq!(ci["result"]["signal"]["historyCount"], 3);
+        assert_eq!(ci["result"]["signal"]["updatedBy"], "bob");
+    }
+
+    // Raw internal ESCALATED status is never accepted via public update or list tools.
+    let (err, raw_upd) = bob.call(
+        "nexus_research_signal_update",
+        json!({"signalSeq": orig_seq, "status": "ESCALATED", "text": "spoof"}),
+    );
+    assert!(err, "{raw_upd}");
+    assert_eq!(reply_code(&raw_upd), "SIGNAL_INVALID");
+    let (err, raw_list) = bob.call("nexus_research_signal_list", json!({"status": "ESCALATED"}));
+    assert!(err, "{raw_list}");
+    assert_eq!(reply_code(&raw_list), "SIGNAL_INVALID");
+
+    // Expiry MUST be refused after escalation from LOW to CRITICAL.
+    let (err, exp) = alice.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": orig_seq,
+            "status": "EXPIRED",
+            "text": "trying to expire escalated contradiction"
+        }),
+    );
+    assert!(
+        err,
+        "escalated CRITICAL contradiction must refuse EXPIRED: {exp}"
+    );
+    assert_eq!(reply_code(&exp), "SIGNAL_TRANSITION_INVALID");
+
+    alice.close();
+    bob.close();
+
+    // Verify on-disk authenticated ledger event.
+    let ledger_raw = std::fs::read_to_string(home.path().join("ledger.jsonl")).unwrap();
+    let esc_line: Value = ledger_raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|v| v["seq"] == esc_seq)
+        .expect("missing escalation note on disk");
+    assert_eq!(esc_line["kind"], "SIGNAL_UPDATE");
+    assert_eq!(esc_line["targetSeq"], orig_seq);
+    assert_eq!(esc_line["agent"], "bob");
+    assert_eq!(esc_line["scope"], "https://esc.example/item");
+    assert_eq!(esc_line["signal"]["status"], "ESCALATED");
+    assert_eq!(esc_line["signal"]["severity"], "CRITICAL");
+    assert!(esc_line["mac"].is_string());
+
+    // Restart read-only: state survives identically.
+    let mut ro = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, list) = ro.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{list}");
+    let item = &list["result"]["items"][0];
+    assert_eq!(item["seq"], orig_seq);
+    assert_eq!(item["severity"], "CRITICAL");
+    assert_eq!(item["status"], "ACKNOWLEDGED");
+    assert_eq!(item["createdBy"], "alice");
+    assert_eq!(item["updatedBy"], "bob");
+    assert_eq!(item["historyCount"], 3);
+    ro.close();
+
+    // Restart read-write: EXPIRED still refused; evidence-backed RESOLVED works.
+    let mut carol = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "carol"],
+    );
+    let (err, still_no) = carol.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": orig_seq,
+            "status": "EXPIRED",
+            "text": "post-restart expire attempt"
+        }),
+    );
+    assert!(err);
+    assert_eq!(reply_code(&still_no), "SIGNAL_TRANSITION_INVALID");
+
+    let fact_seq = confirmed_fact(home.path(), "https://esc.example/item", cite, &hash);
+    let (err, res) = carol.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": orig_seq,
+            "status": "RESOLVED",
+            "factRefs": [fact_seq],
+            "text": "resolved with verified report",
+            "citationUrl": cite,
+            "extractHash": hash
+        }),
+    );
+    assert!(!err, "{res}");
+    assert_eq!(res["result"]["signal"]["status"], "RESOLVED");
+    assert_eq!(res["result"]["signal"]["severity"], "CRITICAL");
+    assert_eq!(res["result"]["signal"]["hasEvidence"], true);
+    carol.close();
+}
+
+#[test]
+fn concurrent_dedup_escalation_race_reaches_max_severity() {
+    let home = fresh_home();
+    let mut creator = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "creator"],
+    );
+    let (err, base) = creator.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "CONTRADICTION",
+            "severity": "LOW",
+            "scope": "https://esc-race.example/topic",
+            "text": "shared contradiction under concurrent severity race"
+        }),
+    );
+    assert!(!err, "{base}");
+    let orig_seq = base["result"]["signal"]["seq"].as_u64().unwrap();
+    creator.close();
+
+    let dir = home.path().to_path_buf();
+    let severities = [
+        "CRITICAL", "LOW", "HIGH", "MEDIUM", "CRITICAL", "LOW", "HIGH", "MEDIUM",
+    ];
+    let mut handles = Vec::new();
+    for (i, sev) in severities.into_iter().enumerate() {
+        let dir = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let agent = format!("esc-racer-{i}");
+            let mut m = Mcp::spawn(&dir, &["--mcp", "--research", "--research-agent", &agent]);
+            let (err, r) = m.call(
+                "nexus_research_signal_create",
+                json!({
+                    "kind": "CONTRADICTION",
+                    "severity": sev,
+                    "scope": "HTTPS://ESC-RACE.EXAMPLE:443/topic/",
+                    "text": "Shared   Contradiction under concurrent severity race"
+                }),
+            );
+            assert!(!err, "{agent}/{sev}: {r}");
+            m.close();
+            (
+                r["result"]["created"].as_bool().unwrap(),
+                r["result"]["deduped"].as_bool().unwrap(),
+                r["result"]["signal"]["seq"].as_u64().unwrap(),
+                r["result"]["signal"]["severity"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        }));
+    }
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert!(
+        results
+            .iter()
+            .all(|(c, d, s, _)| !*c && *d && *s == orig_seq),
+        "{results:?}"
+    );
+
+    // Check monotonic escalation history on disk (never reduces, max 3 steps from LOW).
+    let ledger_raw = std::fs::read_to_string(home.path().join("ledger.jsonl")).unwrap();
+    let rank = |s: &str| match s {
+        "LOW" => 0,
+        "MEDIUM" => 1,
+        "HIGH" => 2,
+        "CRITICAL" => 3,
+        _ => panic!("unexpected severity {s}"),
+    };
+    let mut prev_rank = 0;
+    let mut esc_events = 0usize;
+    for line in ledger_raw.lines() {
+        let v: Value = serde_json::from_str(line).unwrap();
+        if v["kind"] == "SIGNAL_UPDATE" && v["signal"]["status"] == "ESCALATED" {
+            let r = rank(v["signal"]["severity"].as_str().unwrap());
+            assert!(r > prev_rank, "non-monotonic escalation: {v}");
+            assert_eq!(v["targetSeq"], orig_seq);
+            assert_eq!(v["scope"], "https://esc-race.example/topic");
+            prev_rank = r;
+            esc_events += 1;
+        }
+    }
+    assert!(
+        (1..=3).contains(&esc_events),
+        "unexpected escalation count: {esc_events}"
+    );
+    assert_eq!(prev_rank, 3, "final escalated severity must be CRITICAL");
+
+    let mut ro = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, list) = ro.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{list}");
+    let item = &list["result"]["items"][0];
+    assert_eq!(item["seq"], orig_seq);
+    assert_eq!(item["severity"], "CRITICAL");
+    assert_eq!(item["historyCount"], 1 + esc_events);
+    let last_seq_before = item["lastSeq"].as_u64().unwrap();
+    ro.close();
+
+    // Equal/lower retry after race is idempotent; EXPIRED is refused.
+    let mut after = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "post-racer"],
+    );
+    let (err, retry) = after.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "CONTRADICTION",
+            "severity": "HIGH",
+            "scope": "https://esc-race.example/topic",
+            "text": "shared contradiction under concurrent severity race"
+        }),
+    );
+    assert!(!err, "{retry}");
+    assert_eq!(retry["result"]["signal"]["lastSeq"], last_seq_before);
+    assert_eq!(retry["result"]["signal"]["severity"], "CRITICAL");
+
+    let (err, exp) = after.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": orig_seq,
+            "status": "EXPIRED",
+            "text": "must fail after race escalation"
+        }),
+    );
+    assert!(err, "{exp}");
+    assert_eq!(reply_code(&exp), "SIGNAL_TRANSITION_INVALID");
+    after.close();
+}
+
+#[test]
+fn resolved_enforces_attestation_linkage_critical_independence_and_restart() {
+    let home = fresh_home();
+    let rev_url = "https://att.example/revenue";
+    let rev_hash = seed_extract(home.path(), rev_url, "Q4 revenue is $42M", false);
+    let headcount_url = "https://att.example/headcount";
+    let headcount_hash = seed_extract(home.path(), headcount_url, "Headcount is 300", false);
+    let same_host_url = "https://cdn.att.example/revenue";
+    let corrob_url = "https://indep.example/filing";
+    let corrob_hash = seed_extract(home.path(), corrob_url, "SEC filing confirms $42M", false);
+    let dispute_url = "https://err.example/dispute";
+    let dispute_hash = seed_extract(home.path(), dispute_url, "Erratum disputes $42M", false);
+    let arbiter_url = "https://arb.example/ruling";
+    let arbiter_hash = seed_extract(home.path(), arbiter_url, "Arbiter upholds $42M", false);
+
+    let mut creator = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "alice"],
+    );
+    let mut bob = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "bob"],
+    );
+    let mut carol = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "carol"],
+    );
+    let mut dave = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "dave"],
+    );
+
+    let (err, f_rev) = creator.call(
+        "nexus_research_fact",
+        json!({
+            "scope": rev_url,
+            "question": "q4-revenue",
+            "text": "Q4 revenue is $42M",
+            "citationUrl": rev_url,
+            "extractHash": rev_hash
+        }),
+    );
+    assert!(!err, "{f_rev}");
+    let rev_fact_seq = f_rev["result"]["note"]["seq"].as_u64().unwrap();
+
+    let (err, f_hc) = creator.call(
+        "nexus_research_fact",
+        json!({
+            "scope": headcount_url,
+            "question": "q4-headcount",
+            "text": "Headcount is 300",
+            "citationUrl": headcount_url,
+            "extractHash": headcount_hash
+        }),
+    );
+    assert!(!err, "{f_hc}");
+    let hc_fact_seq = f_hc["result"]["note"]["seq"].as_u64().unwrap();
+
+    let (err, sig_create) = creator.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "MISSING_EVIDENCE",
+            "severity": "HIGH",
+            "scope": rev_url,
+            "question": "q4-revenue",
+            "text": "verify revenue figure",
+            "factRefs": [rev_fact_seq]
+        }),
+    );
+    assert!(!err, "{sig_create}");
+    let sig_seq = sig_create["result"]["signal"]["seq"].as_u64().unwrap();
+
+    // ACK adds unrelated headcount factRef — must NOT satisfy RESOLVED anchor.
+    let (err, ack) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": sig_seq,
+            "status": "ACKNOWLEDGED",
+            "text": "adding headcount ref on ack",
+            "factRefs": [hc_fact_seq]
+        }),
+    );
+    assert!(!err, "{ack}");
+
+    // 1. Missing factRefs rejected.
+    let (err, r) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": sig_seq,
+            "status": "RESOLVED",
+            "text": "missing refs",
+            "citationUrl": rev_url,
+            "extractHash": rev_hash
+        }),
+    );
+    assert!(err, "missing refs must fail: {r}");
+    assert_eq!(reply_code(&r), "SIGNAL_INVALID");
+
+    // 2. ACK-added headcount ref rejected.
+    let (err, r) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": sig_seq,
+            "status": "RESOLVED",
+            "text": "ack ref only",
+            "factRefs": [hc_fact_seq],
+            "citationUrl": headcount_url,
+            "extractHash": headcount_hash
+        }),
+    );
+    assert!(err, "ack-added ref must fail: {r}");
+    assert_eq!(reply_code(&r), "SIGNAL_INVALID");
+
+    // 3. Valid registered unrelated extract (headcount vs revenue) rejected.
+    let (err, r) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": sig_seq,
+            "status": "RESOLVED",
+            "text": "unrelated headcount extract",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": headcount_url,
+            "extractHash": headcount_hash
+        }),
+    );
+    assert!(err, "headcount extract for revenue must fail: {r}");
+    assert_eq!(reply_code(&r), "LEDGER_EVIDENCE_UNBOUND");
+
+    // 4. Same-host different URL with right hash rejected.
+    let (err, r) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": sig_seq,
+            "status": "RESOLVED",
+            "text": "same host wrong url",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": same_host_url,
+            "extractHash": rev_hash
+        }),
+    );
+    assert!(err, "same-host wrong URL must fail: {r}");
+    assert_eq!(reply_code(&r), "LEDGER_EVIDENCE_UNBOUND");
+
+    // 5. Same URL wrong hash rejected.
+    let (err, r) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": sig_seq,
+            "status": "RESOLVED",
+            "text": "same url wrong hash",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": rev_url,
+            "extractHash": headcount_hash
+        }),
+    );
+    assert!(err, "same-url wrong hash must fail: {r}");
+    assert_eq!(reply_code(&r), "LEDGER_EVIDENCE_UNBOUND");
+
+    // Create CRITICAL signal anchored to rev_fact_seq.
+    let (err, crit_create) = creator.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "KNOWLEDGE_GAP",
+            "severity": "CRITICAL",
+            "scope": rev_url,
+            "question": "q4-revenue",
+            "text": "critical revenue gap",
+            "factRefs": [rev_fact_seq]
+        }),
+    );
+    assert!(!err, "{crit_create}");
+    let crit_seq = crit_create["result"]["signal"]["seq"].as_u64().unwrap();
+
+    // Unconfirmed CRITICAL rejected.
+    let (err, r) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": crit_seq,
+            "status": "RESOLVED",
+            "text": "unconfirmed critical",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": rev_url,
+            "extractHash": rev_hash
+        }),
+    );
+    assert!(err, "unconfirmed critical must fail: {r}");
+    assert_eq!(reply_code(&r), "RESEARCH_CORROBORATION_REQUIRED");
+
+    // Corroborate independently via bob.
+    let (err, corr) = bob.call(
+        "nexus_research_corroborate",
+        json!({
+            "targetSeq": rev_fact_seq,
+            "citationUrl": corrob_url,
+            "extractHash": corrob_hash,
+            "text": "independent SEC filing confirmation"
+        }),
+    );
+    assert!(!err, "{corr}");
+    let corrob_seq = corr["result"]["note"]["seq"].as_u64().unwrap();
+
+    // Self-resolution by creator on CRITICAL rejected.
+    let (err, r) = creator.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": crit_seq,
+            "status": "RESOLVED",
+            "text": "self resolve critical",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": corrob_url,
+            "extractHash": corrob_hash
+        }),
+    );
+    assert!(err, "self critical resolve must fail: {r}");
+    assert_eq!(reply_code(&r), "RESEARCH_NOT_INDEPENDENT");
+
+    // Active dispute on supporting FACT blocks CRITICAL resolution.
+    let (err, disp) = carol.call(
+        "nexus_research_dispute",
+        json!({
+            "targetSeq": rev_fact_seq,
+            "text": "erratum dispute",
+            "citationUrl": dispute_url,
+            "extractHash": dispute_hash
+        }),
+    );
+    assert!(!err, "{disp}");
+    let dispute_seq = disp["result"]["note"]["seq"].as_u64().unwrap();
+
+    let (err, r) = dave.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": crit_seq,
+            "status": "RESOLVED",
+            "text": "disputed critical",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": corrob_url,
+            "extractHash": corrob_hash
+        }),
+    );
+    assert!(err, "disputed critical resolve must fail: {r}");
+    assert_eq!(reply_code(&r), "SIGNAL_TRANSITION_INVALID");
+
+    // Clear dispute independently via dave.
+    let (err, rd) = dave.call(
+        "nexus_research_resolve_dispute",
+        json!({
+            "targetSeq": rev_fact_seq,
+            "disputeSeq": dispute_seq,
+            "corroborationSeq": corrob_seq,
+            "text": "arbiter clears dispute",
+            "citationUrl": arbiter_url,
+            "extractHash": arbiter_hash
+        }),
+    );
+    assert!(!err, "{rd}");
+
+    // Now both non-critical and critical resolve with typed resolution relation!
+    let (err, ok_sig) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": sig_seq,
+            "status": "RESOLVED",
+            "text": "revenue verified from primary extract",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": rev_url,
+            "extractHash": rev_hash
+        }),
+    );
+    assert!(!err, "{ok_sig}");
+    assert_eq!(
+        ok_sig["result"]["signal"]["resolution"]["matchedSource"],
+        "FACT"
+    );
+    assert_eq!(
+        ok_sig["result"]["signal"]["resolution"]["semanticTruthEstablished"],
+        false
+    );
+
+    let (err, ok_crit) = dave.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": crit_seq,
+            "status": "RESOLVED",
+            "text": "critical gap attested by corroboration",
+            "factRefs": [rev_fact_seq],
+            "citationUrl": corrob_url,
+            "extractHash": corrob_hash
+        }),
+    );
+    assert!(!err, "{ok_crit}");
+    let rel = &ok_crit["result"]["signal"]["resolution"];
+    assert_eq!(rel["targetSignalSeq"], crit_seq);
+    assert_eq!(rel["factSeqs"], json!([rev_fact_seq]));
+    assert_eq!(rel["evidenceUrl"], corrob_url);
+    assert_eq!(rel["extractHash"], corrob_hash);
+    assert_eq!(rel["matchedSource"], "CORROBORATION");
+    assert_eq!(rel["matchedNoteSeq"], corrob_seq);
+    assert_eq!(rel["resolver"], "dave");
+    assert_eq!(rel["confirmationRefs"], json!([corrob_seq]));
+    assert_eq!(rel["registrationVerified"], true);
+    assert_eq!(rel["structuralLinkageVerified"], true);
+    assert_eq!(rel["semanticTruthEstablished"], false);
+
+    creator.close();
+    bob.close();
+    carol.close();
+    dave.close();
+
+    // Restart read-only and verify persisted typed resolution relations.
+    let mut ro = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, list) = ro.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{list}");
+    assert_eq!(list["result"]["open"], 0);
+    assert_eq!(list["result"]["resolved"], 2);
+    let items = list["result"]["items"].as_array().unwrap();
+    let replayed_crit = items.iter().find(|i| i["seq"] == crit_seq).unwrap();
+    assert_eq!(replayed_crit["resolution"], *rel);
+    ro.close();
+}
+
+#[test]
+fn legacy_insufficient_resolution_fails_closed_across_restart() {
+    let home = fresh_home();
+    let fact_url = "https://legacy-res.example/doc";
+    let fact_hash = seed_extract(home.path(), fact_url, "legacy doc body", false);
+
+    let mut creator = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "alice"],
+    );
+    let (err, f) = creator.call(
+        "nexus_research_fact",
+        json!({
+            "scope": fact_url,
+            "text": "legacy doc claim",
+            "citationUrl": fact_url,
+            "extractHash": fact_hash
+        }),
+    );
+    assert!(!err, "{f}");
+    let (err, s) = creator.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "MISSING_EVIDENCE",
+            "severity": "HIGH",
+            "scope": fact_url,
+            "text": "legacy unlinked resolution test"
+        }),
+    );
+    assert!(!err, "{s}");
+    let sig_seq = s["result"]["signal"]["seq"].as_u64().unwrap();
+    creator.close();
+
+    // Append an authenticated legacy-style RESOLVED note missing factRefs.
+    let ledger_path = home.path().join("ledger.jsonl");
+    let raw = std::fs::read_to_string(&ledger_path).unwrap();
+    let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+    let prev = last["mac"].as_str().unwrap().to_string();
+    let key = unhex(
+        std::fs::read_to_string(home.path().join("state.key"))
+            .unwrap()
+            .trim(),
+    );
+    let next_seq = last["seq"].as_u64().unwrap() + 1;
+    let ts = now_unix();
+    let note_no_mac = json!({
+        "seq": next_seq,
+        "ts": ts,
+        "kind": "SIGNAL_UPDATE",
+        "agent": "bob",
+        "scope": fact_url,
+        "text": "legacy closure without factRefs",
+        "citationUrl": fact_url,
+        "extractHash": fact_hash,
+        "targetSeq": sig_seq,
+        "signal": { "status": "RESOLVED" },
+        "prev": prev
+    });
+    // Ledger MACs serialize Note fields in declaration order, unlike Value maps.
+    let fields = [
+        "seq",
+        "ts",
+        "kind",
+        "agent",
+        "scope",
+        "text",
+        "citationUrl",
+        "extractHash",
+        "targetSeq",
+        "signal",
+        "prev",
+    ];
+    let pairs = fields.map(|key| format!(r#""{key}":{}"#, note_no_mac[key]));
+    let canonical = format!("{{{}}}", pairs.join(",")).into_bytes();
+    let prev_bytes = unhex(&prev);
+    let mut msg = Vec::with_capacity(prev_bytes.len() + canonical.len());
+    msg.extend_from_slice(&prev_bytes);
+    msg.extend_from_slice(&canonical);
+    let mac = hmac_hex(&key, &msg);
+    let mut full = note_no_mac;
+    full["mac"] = json!(mac);
+    let mut lf = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&ledger_path)
+        .unwrap();
+    writeln!(lf, "{full}").unwrap();
+    lf.sync_all().unwrap();
+
+    // Restart read-only: signal MUST remain OPEN (fail closed) and convergence blocked!
+    let mut ro = Mcp::spawn(home.path(), &["--mcp", "--research"]);
+    let (err, list) = ro.call("nexus_research_signal_list", json!({}));
+    assert!(!err, "{list}");
+    assert_eq!(list["result"]["open"], 1);
+    assert_eq!(list["result"]["resolved"], 0);
+    assert_eq!(list["result"]["items"][0]["seq"], sig_seq);
+    assert_eq!(list["result"]["items"][0]["status"], "OPEN");
+    assert!(list["result"]["items"][0].get("resolution").is_none());
+
+    let (err, conv) = ro.call("nexus_research_convergence", json!({}));
+    assert!(!err, "{conv}");
+    assert_eq!(conv["result"]["converged"], false);
+    ro.close();
 }

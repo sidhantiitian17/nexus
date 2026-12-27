@@ -843,7 +843,7 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
         "LEDGER_EVIDENCE_UNBOUND" => spec(
             false,
             "extract_before_fact",
-            "Extract the cited public page through Nexus before citing it in a FACT or corroboration.",
+            "Extract the cited page through Nexus. For signal resolution use the exact URL and hash from a linked FACT or independent corroboration.",
         ),
         "LEDGER_CORRUPT" | "EXTRACT_REGISTRY_CORRUPT" => spec(
             false,
@@ -878,7 +878,7 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
         "SIGNAL_INVALID" => spec(
             false,
             "fix_input",
-            "Check signal kind, severity, status, refs, text (<=512 bytes), and required rationale.",
+            "Check signal fields and text (<=512 bytes). RESOLVED requires rationale and 1-8 original FACT refs or exact scope if none.",
         ),
         "SIGNAL_NOT_FOUND" => spec(
             false,
@@ -888,12 +888,12 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
         "SIGNAL_TRANSITION_INVALID" => spec(
             false,
             "fix_input",
-            "Follow allowed signal transitions: OPEN -> ACKNOWLEDGED/RESOLVED/EXPIRED, ACKNOWLEDGED -> RESOLVED/EXPIRED.",
+            "Check current status and protection. Resolve active signals with linked evidence and rationale. Clear disputes before critical resolution. Only unprotected active signals allow reasoned expiry.",
         ),
         "RESEARCH_CORROBORATION_REQUIRED" => spec(
             false,
             "use_independent_source",
-            "Record an independent verified CORROBORATE note on the FACT before resolving a dispute.",
+            "Record an independent verified CORROBORATE note on the FACT before resolving a dispute or critical signal.",
         ),
         "RESEARCH_DISPUTE_INVALID" => spec(
             false,

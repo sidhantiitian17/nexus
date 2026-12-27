@@ -141,6 +141,8 @@ pub struct MissingInfoItem {
     pub text: String,
     pub evidence_bound: bool,
     pub citation_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -173,6 +175,8 @@ pub struct FollowUpItem {
     #[serde(rename = "ref")]
     pub ref_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -612,6 +616,7 @@ pub fn project(ledger: &Ledger, now: u64) -> SynthesisData {
                     ),
                     evidence_bound: false,
                     citation_ids: cids,
+                    guidance: None,
                 });
             }
             "UNCONFIRMED" => {
@@ -630,6 +635,7 @@ pub fn project(ledger: &Ledger, now: u64) -> SynthesisData {
                     ),
                     evidence_bound: true,
                     citation_ids: cids,
+                    guidance: None,
                 });
             }
             _ => {}
@@ -686,6 +692,7 @@ pub fn project(ledger: &Ledger, now: u64) -> SynthesisData {
                 text: plain_snippet(&reason, MAX_REASON_TEXT_BYTES),
                 evidence_bound: doc.evidence_verified,
                 citation_ids: Vec::new(),
+                guidance: None,
             });
         }
         documents.push(CoverageDocView {
@@ -717,6 +724,7 @@ pub fn project(ledger: &Ledger, now: u64) -> SynthesisData {
         };
         let ref_id = format!("sig:{}", sig.seq);
         let text = plain_snippet(&sig.text, MAX_REASON_TEXT_BYTES);
+        let guidance = Some(signals::resolution_guidance(sig.kind, sig.severity).to_string());
         match sig.kind {
             SignalKind::MissingEvidence
             | SignalKind::MissingCitation
@@ -732,6 +740,7 @@ pub fn project(ledger: &Ledger, now: u64) -> SynthesisData {
                     text,
                     evidence_bound: sig.has_evidence,
                     citation_ids: Vec::new(),
+                    guidance,
                 });
             }
             SignalKind::FollowUp | SignalKind::UnresolvedQuestion => {
@@ -741,6 +750,7 @@ pub fn project(ledger: &Ledger, now: u64) -> SynthesisData {
                     status: status_str.to_string(),
                     ref_id,
                     text,
+                    guidance,
                 });
             }
         }
@@ -760,6 +770,7 @@ pub fn project(ledger: &Ledger, now: u64) -> SynthesisData {
                 &format!("Claim held by {holder} on {scope} until {expiry}"),
                 MAX_REASON_TEXT_BYTES,
             ),
+            guidance: None,
         });
     }
 
@@ -948,14 +959,26 @@ fn render_markdown(
         lines.push("- None.".to_string());
     } else {
         for m in missing {
-            lines.push(format!(
-                "- {} [{} / {}] ({}): {}",
-                md_safe(&m.ref_id, 64),
-                md_safe(&m.kind, 48),
-                md_safe(&m.status, 32),
-                md_safe(&m.severity, 16),
-                md_safe(&m.text, MAX_REASON_TEXT_BYTES)
-            ));
+            if let Some(ref g) = m.guidance {
+                lines.push(format!(
+                    "- {} [{} / {}] ({}): {} | {}",
+                    md_safe(&m.ref_id, 64),
+                    md_safe(&m.kind, 48),
+                    md_safe(&m.status, 32),
+                    md_safe(&m.severity, 16),
+                    md_safe(&m.text, MAX_REASON_TEXT_BYTES),
+                    md_safe(g, MAX_REASON_TEXT_BYTES)
+                ));
+            } else {
+                lines.push(format!(
+                    "- {} [{} / {}] ({}): {}",
+                    md_safe(&m.ref_id, 64),
+                    md_safe(&m.kind, 48),
+                    md_safe(&m.status, 32),
+                    md_safe(&m.severity, 16),
+                    md_safe(&m.text, MAX_REASON_TEXT_BYTES)
+                ));
+            }
         }
     }
     lines.push(String::new());
@@ -1009,14 +1032,26 @@ fn render_markdown(
         lines.push("- None.".to_string());
     } else {
         for fu in follow_ups {
-            lines.push(format!(
-                "- {} [{} / {}] ({}): {}",
-                md_safe(&fu.ref_id, 64),
-                md_safe(&fu.kind, 48),
-                md_safe(&fu.status, 32),
-                md_safe(&fu.severity, 16),
-                md_safe(&fu.text, MAX_REASON_TEXT_BYTES)
-            ));
+            if let Some(ref g) = fu.guidance {
+                lines.push(format!(
+                    "- {} [{} / {}] ({}): {} | {}",
+                    md_safe(&fu.ref_id, 64),
+                    md_safe(&fu.kind, 48),
+                    md_safe(&fu.status, 32),
+                    md_safe(&fu.severity, 16),
+                    md_safe(&fu.text, MAX_REASON_TEXT_BYTES),
+                    md_safe(g, MAX_REASON_TEXT_BYTES)
+                ));
+            } else {
+                lines.push(format!(
+                    "- {} [{} / {}] ({}): {}",
+                    md_safe(&fu.ref_id, 64),
+                    md_safe(&fu.kind, 48),
+                    md_safe(&fu.status, 32),
+                    md_safe(&fu.severity, 16),
+                    md_safe(&fu.text, MAX_REASON_TEXT_BYTES)
+                ));
+            }
         }
     }
 
@@ -1538,6 +1573,7 @@ mod tests {
                 status: "OPEN".into(),
                 ref_id: format!("sig:{i}"),
                 text: "filler".into(),
+                guidance: None,
             });
         }
         let v_many = bounded_report(&data, 50, 256);
@@ -1630,7 +1666,7 @@ mod tests {
                 } else {
                     NoteKind::Signal
                 },
-                agent: "carol".into(),
+                agent: if target.is_some() { "dave" } else { "carol" }.into(),
                 scope: s.clone(),
                 text: Some(text.into()),
                 citation_url: cite.map(str::to_string),
@@ -1643,7 +1679,11 @@ mod tests {
                     kind: kind.map(str::to_string),
                     severity: sev.map(str::to_string),
                     status: status.into(),
-                    fact_refs: vec![],
+                    fact_refs: if status == "RESOLVED" {
+                        vec![f.seq]
+                    } else {
+                        vec![]
+                    },
                     source_refs: vec![],
                     dedup_key: None,
                 }),
@@ -1741,8 +1781,8 @@ mod tests {
             "RESOLVED",
             "resolved with evidence",
             Some(s_crit),
-            Some("https://c.example/e"),
-            Some(H3),
+            Some("https://a.example/f"),
+            Some(H1),
         );
         let d_partial = project(&rebuild(notes.clone()), 100);
         assert!(!d_partial.readiness.ready);
@@ -1764,8 +1804,8 @@ mod tests {
             "RESOLVED",
             "resolved missing evidence",
             Some(s_miss),
-            Some("https://c.example/e"),
-            Some(H3),
+            Some("https://a.example/f"),
+            Some(H1),
         );
         let d_ready = project(&rebuild(notes), 100);
         assert!(d_ready.readiness.ready);
@@ -1773,5 +1813,123 @@ mod tests {
         assert!(d_ready.missing_info.is_empty());
         assert!(d_ready.remaining_blockers.is_empty());
         assert_eq!(d_ready.verified_findings.len(), 1);
+    }
+
+    #[test]
+    fn synthesis_signal_guidance_matches_shared_expiry_policy() {
+        let all_kinds = [
+            "KNOWLEDGE_GAP",
+            "CONTRADICTION",
+            "MISSING_CITATION",
+            "FOLLOW_UP",
+            "MISSING_EVIDENCE",
+            "SOURCE_CONFLICT",
+            "UNRESOLVED_QUESTION",
+            "STALE_FINDING",
+        ];
+        let all_severities = ["LOW", "MEDIUM", "HIGH", "CRITICAL"];
+        for kind in all_kinds {
+            for sev in all_severities {
+                let protected = sev == "CRITICAL"
+                    || matches!(kind, "MISSING_EVIDENCE" | "MISSING_CITATION")
+                    || (sev == "HIGH" && matches!(kind, "CONTRADICTION" | "SOURCE_CONFLICT"));
+                let mut l = Ledger::default();
+                seed(&mut l, "https://a.example/f", H1);
+                seed(&mut l, "https://b.example/f", H2);
+                let s = scope_key("https://a.example/f", None).unwrap();
+                let f = l
+                    .note(
+                        NoteKind::Fact,
+                        "alice",
+                        &s,
+                        Some("baseline fact"),
+                        Some("https://a.example/f"),
+                        Some(H1),
+                        10,
+                    )
+                    .unwrap();
+                l.corroborate(
+                    "bob",
+                    f.seq,
+                    Some("https://b.example/f"),
+                    Some(H2),
+                    None,
+                    11,
+                )
+                .unwrap();
+                let mut notes = l.notes().to_vec();
+                notes.push(Note {
+                    seq: 3,
+                    ts: 12,
+                    kind: NoteKind::Signal,
+                    agent: "carol".into(),
+                    scope: s,
+                    text: Some("policy guidance item".into()),
+                    citation_url: None,
+                    extract_hash: None,
+                    lease_expiry: None,
+                    target_seq: None,
+                    dispute_seq: None,
+                    corroboration_seq: None,
+                    signal: Some(SignalData {
+                        kind: Some(kind.into()),
+                        severity: Some(sev.into()),
+                        status: "OPEN".into(),
+                        fact_refs: vec![],
+                        source_refs: vec![],
+                        dedup_key: None,
+                    }),
+                    coverage: None,
+                    iteration: None,
+                    prev: None,
+                    mac: None,
+                });
+                let mut rebuilt = Ledger::from_notes(notes);
+                seed(&mut rebuilt, "https://a.example/f", H1);
+                seed(&mut rebuilt, "https://b.example/f", H2);
+
+                let data = project(&rebuilt, 100);
+                let report = bounded_report(&data, 50, 16384);
+                let md = report["markdown"].as_str().unwrap().to_ascii_lowercase();
+                if protected {
+                    assert!(
+                        !md.contains("expire"),
+                        "protected {kind}/{sev} markdown suggests expiry:\n{md}"
+                    );
+                } else {
+                    assert!(
+                        md.contains("explicitly expire"),
+                        "low-risk {kind}/{sev} markdown missing expiry option:\n{md}"
+                    );
+                }
+
+                // Signal entry in missingInfo or followUps must carry matching guidance.
+                let guidance_values: Vec<&str> = report["missingInfo"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .chain(report["followUps"].as_array().unwrap().iter())
+                    .filter(|item| item["ref"] == "sig:3")
+                    .filter_map(|item| item["guidance"].as_str())
+                    .collect();
+                assert_eq!(
+                    guidance_values.len(),
+                    1,
+                    "missing guidance field for {kind}/{sev}: {report}"
+                );
+                let g = guidance_values[0].to_ascii_lowercase();
+                if protected {
+                    assert!(
+                        !g.contains("expire"),
+                        "protected {kind}/{sev} guidance suggests expiry: {g}"
+                    );
+                } else {
+                    assert!(
+                        g.contains("explicitly expire"),
+                        "low-risk {kind}/{sev} guidance missing expiry option: {g}"
+                    );
+                }
+            }
+        }
     }
 }

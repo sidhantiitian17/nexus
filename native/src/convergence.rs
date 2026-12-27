@@ -362,6 +362,7 @@ pub(crate) fn evaluate_from_facts_with_open_questions(
         };
         let snippet = truncate_utf8(&sig.text, MAX_SNIPPET_BYTES);
         let ref_id = format!("seq:{}", sig.seq);
+        let guidance = signals::resolution_guidance(sig.kind, sig.severity);
 
         if sig.severity == SignalSeverity::Critical {
             active_critical += 1;
@@ -371,10 +372,11 @@ pub(crate) fn evaluate_from_facts_with_open_questions(
                 severity: "CRITICAL".to_string(),
                 ref_id: ref_id.clone(),
                 explanation: format!(
-                    "Active CRITICAL {} signal ({}): '{}'. Resolve with bound evidence or explicitly expire with reason.",
+                    "Active CRITICAL {} signal ({}): '{}'. {}",
                     sig.kind.as_str(),
                     status_str,
-                    snippet
+                    snippet,
+                    guidance
                 ),
             });
         }
@@ -388,10 +390,11 @@ pub(crate) fn evaluate_from_facts_with_open_questions(
                     severity: "HIGH".to_string(),
                     ref_id,
                     explanation: format!(
-                        "Active {} signal ({}): '{}'. Attach bound evidence and resolve explicitly.",
+                        "Active {} signal ({}): '{}'. {}",
                         sig.kind.as_str(),
                         status_str,
-                        snippet
+                        snippet,
+                        guidance
                     ),
                 });
             }
@@ -403,8 +406,8 @@ pub(crate) fn evaluate_from_facts_with_open_questions(
                     severity: "HIGH".to_string(),
                     ref_id,
                     explanation: format!(
-                        "Active STALE_FINDING signal ({}): '{}'. Re-verify and resolve with bound evidence or explicitly expire.",
-                        status_str, snippet
+                        "Active STALE_FINDING signal ({}): '{}'. {}",
+                        status_str, snippet, guidance
                     ),
                 });
             }
@@ -420,10 +423,11 @@ pub(crate) fn evaluate_from_facts_with_open_questions(
                     severity: "MEDIUM".to_string(),
                     ref_id,
                     explanation: format!(
-                        "Active {} signal ({}): '{}'. Resolve with bound evidence or explicitly expire with reason.",
+                        "Active {} signal ({}): '{}'. {}",
                         sig.kind.as_str(),
                         status_str,
-                        snippet
+                        snippet,
+                        guidance
                     ),
                 });
             }
@@ -653,7 +657,7 @@ mod tests {
             } else {
                 NoteKind::Signal
             },
-            agent: "carol".into(),
+            agent: if target.is_some() { "dave" } else { "carol" }.into(),
             scope: "https://a.example/item".into(),
             text: Some(text.into()),
             citation_url: cite.map(str::to_string),
@@ -674,7 +678,11 @@ mod tests {
                     Some(severity.into())
                 },
                 status: status.into(),
-                fact_refs: Vec::new(),
+                fact_refs: if status == "RESOLVED" {
+                    vec![l.notes()[0].seq]
+                } else {
+                    vec![]
+                },
                 source_refs: Vec::new(),
                 dedup_key: None,
             }),
@@ -824,8 +832,8 @@ mod tests {
                 "RESOLVED",
                 "fixed",
                 Some(sseq),
-                Some("https://c.example/item"),
-                Some(HASH3),
+                Some("https://a.example/item"),
+                Some(HASH1),
             );
             let d = evaluate(&l, 100);
             assert!(d.converged, "{kind}/{sev} resolved: {:?}", codes(&d));
@@ -952,5 +960,52 @@ mod tests {
         assert!(cleared.converged);
         assert!(cleared.blockers.is_empty());
         assert!(cleared.has_extended_events);
+    }
+
+    #[test]
+    fn signal_guidance_matches_shared_expiry_policy_for_all_categories() {
+        let all_kinds = [
+            "KNOWLEDGE_GAP",
+            "CONTRADICTION",
+            "MISSING_CITATION",
+            "FOLLOW_UP",
+            "MISSING_EVIDENCE",
+            "SOURCE_CONFLICT",
+            "UNRESOLVED_QUESTION",
+            "STALE_FINDING",
+        ];
+        let all_severities = ["LOW", "MEDIUM", "HIGH", "CRITICAL"];
+        for kind in all_kinds {
+            for sev in all_severities {
+                let protected = sev == "CRITICAL"
+                    || matches!(kind, "MISSING_EVIDENCE" | "MISSING_CITATION")
+                    || (sev == "HIGH" && matches!(kind, "CONTRADICTION" | "SOURCE_CONFLICT"));
+                let (mut l, _) = base_ledger();
+                let seq = push_signal(&mut l, kind, sev, "OPEN", "policy check", None, None, None);
+                let ref_id = format!("seq:{seq}");
+                let d = evaluate(&l, 100);
+                let relevant: Vec<&ConvergenceBlocker> =
+                    d.blockers.iter().filter(|b| b.ref_id == ref_id).collect();
+                assert!(!relevant.is_empty(), "{kind}/{sev} emitted no blocker");
+                for b in relevant {
+                    let lower = b.explanation.to_ascii_lowercase();
+                    if protected {
+                        assert!(
+                            !lower.contains("expire"),
+                            "protected {kind}/{sev} ({}) misleadingly suggests expiry: {}",
+                            b.code,
+                            b.explanation
+                        );
+                    } else {
+                        assert!(
+                            lower.contains("explicitly expire"),
+                            "low-risk {kind}/{sev} ({}) should retain expiry guidance: {}",
+                            b.code,
+                            b.explanation
+                        );
+                    }
+                }
+            }
+        }
     }
 }

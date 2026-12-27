@@ -12,7 +12,9 @@ The single decision function lives in
 - CLI: `nexus ledger digest [--budget-bytes <n>]`
 - MCP: `nexus_research_digest`
 - MCP: `nexus_research_status`
-- MCP: `nexus_research_convergence` (new read-only strict tool; 18 research tools total)
+- MCP: `nexus_research_convergence` (read-only, one of 23 research tools)
+
+The gate evaluates active signals at their highest reported severity. Each explanation uses the same expiry rules as signal updates. Critical resolution requires a non-creator resolver, prior independent corroboration and undisputed supporting FACTs. [Signal contract](SIGNALS.md)
 
 ## Design Provenance & Credit (IRYS Inspection, No Copying)
 

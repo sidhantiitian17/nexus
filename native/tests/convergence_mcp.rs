@@ -577,13 +577,7 @@ fn signal_gates_block_independently_and_ack_does_not_clear() {
         home.path(),
         &["--mcp", "--research", "--research-agent", "bob"],
     );
-    seed_converged_baseline(home.path(), &mut alice, &mut bob);
-    let h_sig = seed_extract(
-        home.path(),
-        "https://sig.example/doc",
-        "signal resolved",
-        false,
-    );
+    let fact_seq = seed_converged_baseline(home.path(), &mut alice, &mut bob);
 
     // Helper: create signal, confirm blocker code, acknowledge still blocks, resolve clears.
     let cases = [
@@ -646,8 +640,9 @@ fn signal_gates_block_independently_and_ack_does_not_clear() {
                     "signalSeq": sig_seq,
                     "status": "RESOLVED",
                     "text": format!("resolved {kind}"),
-                    "citationUrl": "https://sig.example/doc",
-                    "extractHash": h_sig
+                    "factRefs": [fact_seq],
+                    "citationUrl": "https://origin.example/fact",
+                    "extractHash": sha256_hex(b"base fact 42")
                 }),
             );
             assert!(!err);
@@ -791,19 +786,6 @@ fn combined_blockers_have_no_scoring_override_and_respect_budget_and_tamper() {
         json!({"docId": doc_id, "expectedRevision": 1, "markAll": true}),
     );
     assert!(!err);
-    for sseq in sig_seqs {
-        let (err, _) = dave.call(
-            "nexus_research_signal_update",
-            json!({
-                "signalSeq": sseq,
-                "status": "RESOLVED",
-                "text": "resolved in combined test",
-                "citationUrl": "https://audit.example/res",
-                "extractHash": h_res
-            }),
-        );
-        assert!(!err);
-    }
     let (err, _) = dave.call(
         "nexus_research_resolve_dispute",
         json!({
@@ -817,6 +799,20 @@ fn combined_blockers_have_no_scoring_override_and_respect_budget_and_tamper() {
     );
     assert!(!err);
 
+    for sseq in sig_seqs {
+        let (err, _) = dave.call(
+            "nexus_research_signal_update",
+            json!({
+                "signalSeq": sseq,
+                "status": "RESOLVED",
+                "text": "resolved in combined test",
+                "factRefs": [fact_seq],
+                "citationUrl": "https://origin.example/fact",
+                "extractHash": sha256_hex(b"base fact 42")
+            }),
+        );
+        assert!(!err);
+    }
     let conv = assert_all_surfaces_agree(home.path(), &mut dave, false);
     assert_eq!(blocker_codes(&conv), vec!["ACTIVE_CLAIMS"]);
 
@@ -860,7 +856,7 @@ fn protected_signals_refuse_expiry_and_block_all_surfaces_across_restart() {
         home.path(),
         &["--mcp", "--research", "--research-agent", "bob"],
     );
-    seed_converged_baseline(home.path(), &mut alice, &mut bob);
+    let fact_seq = seed_converged_baseline(home.path(), &mut alice, &mut bob);
     assert_all_surfaces_agree(home.path(), &mut alice, true);
 
     let protected = [
@@ -992,8 +988,9 @@ fn protected_signals_refuse_expiry_and_block_all_surfaces_across_restart() {
                 "signalSeq": seq,
                 "status": "RESOLVED",
                 "text": format!("resolved {kind}/{sev} with evidence"),
-                "citationUrl": cite,
-                "extractHash": h_sig
+                "factRefs": [fact_seq],
+                "citationUrl": "https://origin.example/fact",
+                "extractHash": sha256_hex(b"base fact 42")
             }),
         );
         assert!(!err, "resolve {kind}/{sev} failed: {r}");
@@ -1008,11 +1005,131 @@ fn protected_signals_refuse_expiry_and_block_all_surfaces_across_restart() {
             "signalSeq": last_seq,
             "status": "RESOLVED",
             "text": format!("resolved {last_kind}/{last_sev} with evidence"),
-            "citationUrl": cite,
-            "extractHash": h_sig
+            "factRefs": [fact_seq],
+            "citationUrl": "https://origin.example/fact",
+            "extractHash": sha256_hex(b"base fact 42")
         }),
     );
     assert!(!err, "resolve final {last_kind}/{last_sev} failed: {r}");
     assert_all_surfaces_agree(home.path(), &mut rw, true);
     rw.close();
+}
+
+#[test]
+fn escalated_contradiction_and_guidance_match_policy_across_surfaces() {
+    let home = temp_home();
+
+    let mut alice = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "alice"],
+    );
+    let mut bob = Mcp::spawn(
+        home.path(),
+        &["--mcp", "--research", "--research-agent", "bob"],
+    );
+    let fact_seq = seed_converged_baseline(home.path(), &mut alice, &mut bob);
+
+    // 1. LOW CONTRADICTION allows expiry guidance on convergence & synthesis.
+    let (err, c1) = alice.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "CONTRADICTION",
+            "severity": "LOW",
+            "scope": "https://origin.example/fact",
+            "text": "possible margin discrepancy"
+        }),
+    );
+    assert!(!err, "{c1}");
+    let orig_seq = c1["result"]["signal"]["seq"].as_u64().unwrap();
+
+    let conv_low = assert_all_surfaces_agree(home.path(), &mut alice, false);
+    let low_expl = conv_low["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["ref"] == format!("seq:{orig_seq}"))
+        .unwrap()["explanation"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(low_expl.contains("explicitly expire"), "{low_expl}");
+
+    // 2. Second agent dedups to CRITICAL -> guidance must drop expiry suggestion immediately.
+    let (err, c2) = bob.call(
+        "nexus_research_signal_create",
+        json!({
+            "kind": "CONTRADICTION",
+            "severity": "CRITICAL",
+            "scope": "HTTPS://ORIGIN.EXAMPLE:443/fact/",
+            "text": "Possible  margin  discrepancy"
+        }),
+    );
+    assert!(!err, "{c2}");
+    assert_eq!(c2["result"]["signal"]["seq"], orig_seq);
+    assert_eq!(c2["result"]["signal"]["severity"], "CRITICAL");
+
+    let conv_crit = assert_all_surfaces_agree(home.path(), &mut alice, false);
+    for b in conv_crit["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["ref"] == format!("seq:{orig_seq}"))
+    {
+        let expl = b["explanation"].as_str().unwrap().to_ascii_lowercase();
+        assert!(
+            !expl.contains("expire"),
+            "escalated CRITICAL blocker suggests expiry: {b}"
+        );
+    }
+
+    let (err, synth) = alice.call("nexus_research_synthesis", json!({"budgetBytes": 16384}));
+    assert!(!err, "{synth}");
+    let md = synth["result"]["markdown"]
+        .as_str()
+        .unwrap()
+        .to_ascii_lowercase();
+    assert!(
+        !md.contains("expire"),
+        "escalated CRITICAL markdown suggests expiry:\n{md}"
+    );
+    let item = synth["result"]["missingInfo"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["ref"] == format!("sig:{orig_seq}"))
+        .unwrap();
+    let g = item["guidance"].as_str().unwrap_or("").to_ascii_lowercase();
+    assert!(
+        !g.is_empty() && !g.contains("expire"),
+        "bad synthesis guidance: {item}"
+    );
+
+    // 3. Expiry MUST be refused; bound evidence resolution clears all surfaces.
+    let (err, exp) = alice.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": orig_seq,
+            "status": "EXPIRED",
+            "text": "cannot expire escalated contradiction"
+        }),
+    );
+    assert!(err, "{exp}");
+    assert_eq!(exp["error"]["code"], "SIGNAL_TRANSITION_INVALID");
+
+    let (err, res) = bob.call(
+        "nexus_research_signal_update",
+        json!({
+            "signalSeq": orig_seq,
+            "status": "RESOLVED",
+            "text": "verified resolution",
+            "factRefs": [fact_seq],
+            "citationUrl": "https://origin.example/fact",
+            "extractHash": sha256_hex(b"base fact 42")
+        }),
+    );
+    assert!(!err, "{res}");
+    assert_all_surfaces_agree(home.path(), &mut alice, true);
+
+    alice.close();
+    bob.close();
 }

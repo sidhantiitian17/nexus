@@ -15,6 +15,8 @@ nexus ledger dispute --agent <id> --target <fact-seq> --text <reason> \
 nexus ledger digest [--budget-bytes <n>]     # default 4096
 ```
 
+Active duplicate signals escalate via authenticated updates. For closure, cite the exact URL and hash from a linked FACT or its independent corroboration and include the FACT sequences and a rationale. Reviewers must assess semantic relevance. [Signal contract](SIGNALS.md)
+
 ## Independence is enforced, not requested
 
 Corroboration is refused when:

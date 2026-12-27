@@ -904,8 +904,9 @@ fn synthesis_protected_blockers_clear_only_after_evidence() {
                 "signalSeq": seq,
                 "status": "RESOLVED",
                 "text": format!("resolved {kind}/{sev} with proof"),
-                "citationUrl": cite,
-                "extractHash": h_proof
+                "factRefs": [f],
+                "citationUrl": "https://base1.example/a",
+                "extractHash": h1
             }),
         );
         assert!(!err, "resolve {kind}/{sev} failed: {r}");
@@ -922,8 +923,9 @@ fn synthesis_protected_blockers_clear_only_after_evidence() {
             "signalSeq": last_seq,
             "status": "RESOLVED",
             "text": format!("resolved {last_kind}/{last_sev} with proof"),
-            "citationUrl": cite,
-            "extractHash": h_proof
+            "factRefs": [f],
+                "citationUrl": "https://base1.example/a",
+            "extractHash": h1
         }),
     );
     assert!(!err, "resolve final {last_kind}/{last_sev} failed: {r}");

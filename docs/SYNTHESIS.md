@@ -6,6 +6,8 @@ Adds a single, deterministic, strictly bounded, read-only MCP tool —
 in [`main.rs`](../native/src/main.rs) and
 [`research_mcp.rs`](../native/src/research_mcp.rs).
 
+Active signal entries include remediation guidance in JSON and Markdown. Protected signals require explicit resolution with a rationale and linked FACT evidence. Only eligible signals offer reasoned expiry. [Signal contract](SIGNALS.md)
+
 ## Provenance (IRYS Inspection, No Copying)
 
 Inspected `dl1683/irys-stateful-swarms` (MIT License, Copyright (c) 2026 Devansh,

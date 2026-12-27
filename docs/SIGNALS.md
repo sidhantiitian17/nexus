@@ -5,11 +5,12 @@ Structured research signals extend the opt-in native research MCP surface
 tracking and safe, evidence-bound explicit dispute resolution on the existing
 authenticated swarm ledger (`ledger.jsonl`).
 
-Convergence gating is intentionally deferred to a separate later change.
+Open and acknowledged signals block readiness across CLI and MCP.
+[Convergence gate](CONVERGENCE.md)
 
 ## Design Provenance (IRYS Inspection, No Copying)
 
-We inspected the actual IRYS stateful-swarms source at MIT commit
+We inspected IRYS stateful-swarms (MIT, Copyright (c) 2026 Devansh) at commit
 `df4904836f9132288ecc110192798d59ab00f943`:
 - TypeScript blackboard MCP: `packages/blackboard-mcp/src/types.ts`,
   `logic.ts`, `index.ts`, `store.ts`.
@@ -29,9 +30,7 @@ No code was copied. Adopted principles and rejected patterns:
 ## Isolation & Minimal Wiring
 
 All signal logic lives in [signals.rs](../native/src/signals.rs).
-To keep parallel coverage work conflict-free:
-- `native/src/mcp.rs` is **unchanged**.
-- `native/src/main.rs` adds **one line**: `mod signals;`.
+
 - `native/src/ledger.rs` stays self-contained (standalone examples
   `loop-bench`, `swarm-bench`, and `research-bench` compile unchanged) by
   holding the plain `SignalData` struct plus `NoteKind::{Signal, SignalUpdate,
@@ -42,9 +41,9 @@ To keep parallel coverage work conflict-free:
   on every `digest` call and tracks `resolved_disputes` with
   `skip_serializing_if = "is_zero"` so zero-resolution digests stay
   byte-identical.
-- `native/src/research_mcp.rs` registers the 5 new strict tools (14 total) and
+- `native/src/research_mcp.rs` registers five signal and dispute tools (23 total) and
   emits `items` schema for array properties (`factRefs`, `sourceRefs`).
-- `native/src/errcontract.rs` registers the 5 new error codes
+- `native/src/errcontract.rs` registers the error codes
   (`SIGNAL_INVALID`, `SIGNAL_NOT_FOUND`, `SIGNAL_TRANSITION_INVALID`,
   `RESEARCH_CORROBORATION_REQUIRED`, `RESEARCH_DISPUTE_INVALID`).
 
@@ -67,11 +66,24 @@ To keep parallel coverage work conflict-free:
 - **Refs & no parallel fact state**: `factRefs` (max 8, must reference existing
   `FACT` seqs) and `sourceRefs` (max 8, canonicalized public `http(s)` URLs
   without userinfo/loopback/private hosts). Fact text/status are never copied.
-- **Canonical dedup**: SHA-256 prefix over kind, canonical scope, sorted
-  deduped `factRefs`, sorted deduped `sourceRefs`, and whitespace/case-normalized
-  text. Active (`OPEN`/`ACKNOWLEDGED`) collisions return `created:false,
-  deduped:true` without appending or mutating severity. Re-creation is allowed
-  after `RESOLVED`/`EXPIRED`.
+- **Canonical dedup & monotonic escalation**: SHA-256 prefix over kind,
+  canonical scope, sorted deduped `factRefs`, sorted deduped `sourceRefs`, and
+  whitespace/case-normalized text. Active (`OPEN`/`ACKNOWLEDGED`) collisions
+  return `created:false, deduped:true` without creating a duplicate signal.
+  Equal or lower severity is idempotent (no append). Strictly higher severity
+  appends, under the existing exclusive ledger lock, an explicit immutable
+  authenticated `SIGNAL_UPDATE` note with internal payload status `ESCALATED`
+  (never accepted by public `update`/`list` APIs), preserving the original
+  `seq`, `scope`, `createdBy`, `status` (including `ACKNOWLEDGED`), and
+  effective max severity while recording the pinned escalating reporter in
+  `updatedBy` and incrementing `historyCount`. Replay rejects malformed,
+  cross-scope, reduction/equal, and terminal (`RESOLVED`/`EXPIRED`) escalation
+  notes. Re-creation is allowed after `RESOLVED`/`EXPIRED`.
+- **Shared remediation guidance**: `signals::requires_evidence_resolution` and
+  `signals::resolution_guidance` drive both `convergence.rs` blocker
+  explanations and `synthesis.rs` `guidance` / Markdown output so protected
+  blockers never suggest expiry while low-risk signals retain explicit reasoned
+  expiry guidance.
 - **No silent expiry & protected blockers**: reading, listing, digesting, or
   time passing never expires a signal. `EXPIRED` requires an explicit
   authenticated transition with a non-empty reason (≤512 bytes) and is
@@ -81,10 +93,34 @@ To keep parallel coverage work conflict-free:
   `RESOLVED` and reject `EXPIRED` (`SIGNAL_TRANSITION_INVALID`) on both update
   and authenticated history projection, so older invalid expiry records cannot
   silently clear a blocker and leave it resolvable with bound evidence.
-- **Evidence-bound closure**: `RESOLVED` requires a non-empty rationale plus a
-  `citationUrl` + 64-hex `extractHash` bound to a complete (non-truncated)
-  recorded extract in `extracts.jsonl`. Projection re-checks transition
-  legality and evidence binding on read.
+- **Evidence-bound closure**. Every `RESOLVED` update needs a nonblank
+  `text` rationale (up to 512 bytes), 1–8 prior `factRefs`, a public
+  `citationUrl` (up to 2048 bytes) and a 64-hex `extractHash`.
+  Every supporting FACT must have claim text and a complete registered extract.
+  If creation specified FACTs, each selected FACT must come from that original
+  set. Otherwise each must share the exact canonical scope including question.
+  ACK-added refs and `sourceRefs` grant no additional eligibility.
+- **Exact note match**. The URL and digest must match a selected FACT or
+  one of its valid prior corroborations. URL comparison is literal and hash
+  comparison ignores hex case. The underlying extract registry continues
+  to bind by registrable host and digest, allowing redirects. An unrelated
+  registered pair fails with `LEDGER_EVIDENCE_UNBOUND`.
+- **Critical resolution**. A resolver distinct from the original signal creator
+  (case-insensitive label) must provide independently corroborated FACTs.
+  Each requires a different author label, registrable host and digest for
+  corroboration. Clear each active dispute separately first.
+- **Replay**. The validator uses only ledger notes preceding the update and
+  the current authenticated extract registry. Later FACTs, corroborations and
+  dispute clearances cannot justify an earlier update. Insufficient historical
+  closures leave the previous active status intact. Submit a valid update to
+  close the signal. The serialized ledger and MAC format are unchanged.
+- **Attestation**. The derived `resolution` contains the target, selected
+  FACT sequences, exact evidence pair, matched source and note sequence,
+  rationale, resolver, and one confirmation reference per critical FACT.
+  `registrationVerified` and `structuralLinkageVerified` attest to those checks.
+  `semanticTruthEstablished` is false. A reviewer still evaluates whether
+  the evidence answers the question. Launcher-pinned labels cannot prove
+  independent human or model identities.
 - **Bounded output**: `nexus_research_signal_list` and
   `nexus_research_dispute_audit` enforce `limit` (`1..=200`, default `50`) and
   `budgetBytes` (`256..=65536`, default `8192`), ordering active/critical rows
@@ -149,6 +185,66 @@ umask 022 && cargo test --offline --locked --manifest-path native/Cargo.toml --t
 umask 022 && cargo test --offline --locked --manifest-path native/Cargo.toml --bin nexus -- signals:: ledger:: research:: research_mcp:: errcontract::
 ```
 
+## Resolution regression tests
+
+The five targeted regressions initially failed (three unit and two stdio MCP).
+They exercise wrong questions, ACK-added refs, unrelated registered extracts,
+same-host URL substitutions, missing corroboration, self-resolution, disputes,
+lookahead and authenticated legacy replay. Run them with the signal suites.
+
+```sh
+umask 022
+cargo test --offline --locked --manifest-path native/Cargo.toml --bin nexus -- signals::
+cargo test --offline --locked --manifest-path native/Cargo.toml --test signals_mcp
+```
+
+## Historical escalation and guidance checks before the resolution changes
+
+Red capture (independent failing tests added before production edits, under
+`umask 022 CARGO_BUILD_JOBS=1 --offline --locked`):
+- Unit (`signals:: convergence:: synthesis::`): **22 passed; 4 failed** (0.45s)
+  - `convergence::tests::signal_guidance_matches_shared_expiry_policy_for_all_categories`
+    (protected `KNOWLEDGE_GAP`/`CRITICAL` suggested expiry)
+  - `signals::tests::dedup_escalates_severity_appends_authenticated_event_and_blocks_expiry`
+    (`updatedBy` remained `agent-a` instead of `agent-b`)
+  - `signals::tests::dedup_escalation_preserves_acknowledged_state`
+    (severity remained `LOW` instead of `CRITICAL`)
+  - `synthesis::tests::synthesis_signal_guidance_matches_shared_expiry_policy`
+    (missing policy-derived `guidance` field)
+- `signals_mcp`: **9 passed; 2 failed** (0.49s)
+  - `concurrent_dedup_escalation_race_reaches_max_severity` (`unexpected escalation count: 0`)
+  - `contradiction_dedup_escalation_blocks_expiry_preserves_ack_and_survives_restart`
+    (`updatedBy` remained `alice` instead of `bob`)
+- `convergence_mcp`: **6 passed; 1 failed** (1.23s)
+  - `escalated_contradiction_and_guidance_match_policy_across_surfaces`
+    (severity remained `LOW` instead of `CRITICAL`)
+
+Note: after the red capture, the single obsolete assertion in
+`native/tests/signals_mcp.rs` (`invalid_evidence_refs_and_dedup_rules`) that
+expected `MEDIUM` → `CRITICAL` dedup to stay `MEDIUM` was updated to assert
+`CRITICAL` with `historyCount == 2`; all other existing invariants and
+assertions were preserved. Evidence resolution semantics were not changed.
+
+Post-implementation verification (`umask 022 CARGO_BUILD_JOBS=1 --offline --locked`):
+- `cargo fmt --manifest-path native/Cargo.toml --check`: **pass** (exit 0)
+- `cargo check --offline --locked --manifest-path native/Cargo.toml --all-targets`: **pass** (23.25s)
+- `cargo clippy --offline --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings`: **pass** (42.97s)
+- Bin unit tests (`signals::`, `convergence::`, `synthesis::`, `coverage::`,
+  `ledger::`, `research::`, `research_mcp::`, `iterations::`, `errcontract::`):
+  **85 passed; 0 failed** (0.66s)
+- Real-binary stdio MCP suites **3x consecutive runs**:
+  - Run 1: `convergence_mcp` **7/7** (0.96s), `iterations_mcp` **10/10** (0.31s), `signals_mcp` **11/11** (0.53s), `synthesis_mcp` **6/6** (0.45s)
+  - Run 2: `convergence_mcp` **7/7** (1.15s), `iterations_mcp` **10/10** (0.29s), `signals_mcp` **11/11** (0.48s), `synthesis_mcp` **6/6** (0.40s)
+  - Run 3: `convergence_mcp` **7/7** (0.97s), `iterations_mcp` **10/10** (0.25s), `signals_mcp` **11/11** (0.47s), `synthesis_mcp` **6/6** (0.40s)
+
+```sh
+umask 022 && cargo fmt --manifest-path native/Cargo.toml --check
+umask 022 && CARGO_BUILD_JOBS=1 cargo check --offline --locked --manifest-path native/Cargo.toml --all-targets
+umask 022 && CARGO_BUILD_JOBS=1 cargo clippy --offline --locked --manifest-path native/Cargo.toml --all-targets -- -D warnings
+umask 022 && CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/Cargo.toml --bin nexus -- signals:: convergence:: synthesis:: coverage:: ledger:: research:: research_mcp:: iterations:: errcontract::
+umask 022 && for run in 1 2 3; do CARGO_BUILD_JOBS=1 cargo test --offline --locked --manifest-path native/Cargo.toml --test signals_mcp --test convergence_mcp --test synthesis_mcp --test iterations_mcp || exit 1; done
+```
+
 ## Limitations
 
 - **Same-UID state key boundary**: inherited from STATE-AUTH-01 (`state.key`
@@ -161,7 +257,4 @@ umask 022 && cargo test --offline --locked --manifest-path native/Cargo.toml --b
   signal rationale or dispute resolution.
 - **No semantic dedup**: paraphrased signals with different normalized text do
   not merge.
-- **No CLI subcommands added for signals/resolve-dispute**: intentionally kept
-  minimal on `main.rs` (`mod signals;` only) to avoid conflicts with the
-  parallel coverage branch.
-- **Convergence deferred**: `digest.ready` does not yet gate on open signals.
+- Signal updates and dispute resolution use the opt-in MCP writer.

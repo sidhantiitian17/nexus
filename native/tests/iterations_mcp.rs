@@ -777,7 +777,6 @@ fn unresolved_critical_signals_block_convergence_and_carry_forward() {
     let home = fresh_home();
     let h1 = seed_extract(home.path(), "https://a.example/s1", "signal fact one");
     let h2 = seed_extract(home.path(), "https://b.example/s2", "signal fact two");
-    let h3 = seed_extract(home.path(), "https://c.example/s3", "signal resolution");
 
     let mut alpha = Mcp::spawn(
         home.path(),
@@ -875,14 +874,15 @@ fn unresolved_critical_signals_block_convergence_and_carry_forward() {
 
     // Resolve with bound evidence.
     ok_result(
-        &mut beta,
+        &mut alpha,
         "nexus_research_signal_update",
         json!({
             "signalSeq": sig_seq,
             "status": "RESOLVED",
-            "text": "Resolved by audit appendix extract",
-            "citationUrl": "https://c.example/s3",
-            "extractHash": h3
+            "text": "Resolved by independent confirmation",
+            "factRefs": [fact_seq],
+            "citationUrl": "https://b.example/s2",
+            "extractHash": h2
         }),
     );
     let done2 = ok_result(

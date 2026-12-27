@@ -1,7 +1,7 @@
-# IRYS / Nexus Integration Architecture (`d5bd78b`)
+# IRYS / Nexus Integration Architecture
 
-Architecture of the IRYS/Nexus integration at revision `d5bd78b`. All added
-runtime code is original native Rust; no upstream code was copied or imported.
+The Rust research layer builds on the Nexus browser and ledger. Upstream
+design references and historical integration revisions appear below.
 
 > **Status & Boundaries**
 >
@@ -102,9 +102,11 @@ flowchart TD
   `ledger.jsonl`), `expectedRevision` CAS with read/verification invalidation,
   separate `readStatus` and `evidenceVerified`, and bounded snapshots.
 - [signals.rs](../../native/src/signals.rs): 8 signal kinds, 4 severities, 4
-  statuses, SHA-256 deduplication, no silent expiry, protected-blocker refusal
-  of `EXPIRED` (`SIGNAL_TRANSITION_INVALID`), evidence-bound `RESOLVED`, and
-  independent `RESOLVE_DISPUTE` preserving immutable `DISPUTE` history.
+  statuses and append-only escalation under the ledger lock. The same
+  validator checks linked FACTs, exact cited pairs and critical independence
+  at admission and replay. Resolution records derive from authenticated
+  notes. A separate dispute transition preserves immutable dispute history.
+  [Signal contract](../SIGNALS.md)
 - [convergence.rs](../../native/src/convergence.rs): single fail-closed gate
   (`evaluate`, `evaluate_from_facts`, `evaluate_from_facts_with_open_questions`,
   `digest_summary`, `bounded_report`) combining fact/claim gates, required

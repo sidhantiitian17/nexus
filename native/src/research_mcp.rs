@@ -220,7 +220,7 @@ pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
             "Append a structured research signal (KNOWLEDGE_GAP, CONTRADICTION, MISSING_CITATION, \
                       FOLLOW_UP, MISSING_EVIDENCE, SOURCE_CONFLICT, UNRESOLVED_QUESTION, \
                       STALE_FINDING) with severity LOW|MEDIUM|HIGH|CRITICAL under the pinned \
-                      agent. Deduplicates active signals canonically and stores only refs.",
+                      agent. Active duplicates retain their sequence and escalate to the highest reported severity.",
         props: &[
             (
                 "kind",
@@ -259,9 +259,11 @@ pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
         write: true,
         description:
             "Append an explicit signal status transition (ACKNOWLEDGED, RESOLVED, EXPIRED). \
-                      No silent expiry exists. RESOLVED requires non-empty rationale plus bound \
-                      citationUrl+extractHash; EXPIRED requires non-empty rationale. Closing a \
-                      signal never clears a dispute on a referenced FACT.",
+                      RESOLVED requires rationale, factRefs and exact citationUrl (max 2048 bytes) and extractHash \
+                      from a supporting FACT or independent corroboration. CRITICAL requires a non-creator resolver \
+                      and prior independent corroboration without active disputes for each FACT. Checks structural \
+                      linkage only. EXPIRED requires a reason and is forbidden for CRITICAL, missing citation or \
+                      evidence, and HIGH contradiction or source conflict. Signal closure never clears disputes.",
         props: &[
             ("signalSeq", "integer", "Creation seq of the target signal"),
             ("status", "string", "ACKNOWLEDGED | RESOLVED | EXPIRED"),
@@ -273,7 +275,7 @@ pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
             (
                 "factRefs",
                 "array",
-                "Optional supporting existing FACT seq numbers (max 8)",
+                "RESOLVED requires 1-8 original FACT refs, or exact scope including question if none. ACK cannot expand eligibility.",
             ),
             (
                 "sourceRefs",
