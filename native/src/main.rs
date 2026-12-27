@@ -76,6 +76,7 @@ mod trade_setup;
 mod tradecore;
 mod trust;
 mod upstox_live;
+mod visualize;
 mod worker;
 mod workflow;
 
@@ -373,6 +374,7 @@ Usage:
   nexus ledger corroborate --agent <id> --target <seq> --citation <url> --hash <sha256> [--text <t>]
   nexus ledger dispute --agent <id> --target <seq> --text <reason> [--citation <url> --hash <sha256>]
   nexus ledger digest [--budget-bytes <n>]   Frontier digest: disputed-first, ready gate
+  nexus ledger visualize --format <json|markdown|mermaid|html> [--budget-bytes <n>] [--max-nodes <n>] [--max-edges <n>] [--max-items <n>] [--max-label-bytes <n>] [--direction <TD|LR>]   Read-only bounded research visualization
   nexus bundle declare --file <manifest.json>   Permission bundle: chunks mein declare, approval text print (optional observeFields: {fields, maxObserves, maxBytes} on exact origins)
   nexus bundle approve --id <id>                Tumhare sudo wale sign ko lagata hai; khud approve nahi karta
   nexus bundle check --id <id> --action <op> --site <host>
@@ -4345,6 +4347,21 @@ fn validate_ledger_args(args: &[String]) -> Result<(), String> {
         ),
         Some("delta") | Some("list") => validate_flag_args(rest, &["--since"], &[], 0),
         Some("digest") => validate_flag_args(rest, &["--budget-bytes"], &[], 0),
+        Some("visualize") => require_exact(
+            rest,
+            &[
+                "--format",
+                "--budget-bytes",
+                "--max-nodes",
+                "--max-edges",
+                "--max-items",
+                "--max-label-bytes",
+                "--direction",
+            ],
+            &[],
+            0,
+            &["--format"],
+        ),
         Some("search") => require_exact(rest, &[], &[], 1, &[]),
         Some("anchor") => {
             validate_flag_args(rest, &["--expect-ledger", "--expect-extracts"], &[], 0)
@@ -6146,6 +6163,71 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                 Err((code, msg)) => fail(&mut out, &code, msg),
             }
         }
+        Some("visualize") => {
+            let fmt_raw = match opt("--format") {
+                Some(f) => f,
+                None => return fail(&mut out, "LEDGER_INVALID", "ledger visualize needs --format"),
+            };
+            let format = match visualize::Format::parse(&fmt_raw) {
+                Ok(f) => f,
+                Err(msg) => return fail(&mut out, "LEDGER_INVALID", msg),
+            };
+            let direction = match opt("--direction") {
+                Some(raw) => match visualize::Direction::parse(&raw) {
+                    Ok(d) => d,
+                    Err(msg) => return fail(&mut out, "LEDGER_INVALID", msg),
+                },
+                None => visualize::Direction::Td,
+            };
+            let parse_usize = |name: &str, default: usize| -> Result<usize, ExitCode> {
+                match ledger_opt_u64(args, name, default as u64) {
+                    Ok(v) => usize::try_from(v).map_err(|_| {
+                        ExitCode::from(2)
+                    }),
+                    Err(()) => Err(ExitCode::from(2)),
+                }
+            };
+            let opts = match (
+                parse_usize("--budget-bytes", visualize::DEFAULT_BUDGET_BYTES),
+                parse_usize("--max-nodes", visualize::DEFAULT_MAX_NODES),
+                parse_usize("--max-edges", visualize::DEFAULT_MAX_EDGES),
+                parse_usize("--max-items", visualize::DEFAULT_MAX_ITEMS),
+                parse_usize("--max-label-bytes", visualize::DEFAULT_MAX_LABEL_BYTES),
+            ) {
+                (Ok(budget_bytes), Ok(max_nodes), Ok(max_edges), Ok(max_items), Ok(max_label_bytes)) => {
+                    visualize::ExportOptions {
+                        format,
+                        budget_bytes,
+                        max_nodes,
+                        max_edges,
+                        max_items,
+                        max_label_bytes,
+                        direction,
+                    }
+                }
+                _ => {
+                    return fail(
+                        &mut out,
+                        "LEDGER_INVALID",
+                        "ledger visualize numeric bound invalid",
+                    )
+                }
+            };
+            match ledger::load_ledger(&path) {
+                Ok(l) => match visualize::export_ledger(&l, opts, now) {
+                    Ok(rendered) => {
+                        let _ = out.write_all(rendered.as_bytes());
+                        if !rendered.ends_with('\n') {
+                            let _ = out.write_all(b"\n");
+                        }
+                        let _ = out.flush();
+                        ExitCode::SUCCESS
+                    }
+                    Err((code, msg)) => fail(&mut out, code, msg),
+                },
+                Err(code) => fail(&mut out, &code, "Ledger unreadable; refusing to reset it"),
+            }
+        }
         Some("search") => {
             let query = match args.get(1) {
                 Some(q) if !q.trim().is_empty() => q.clone(),
@@ -6212,7 +6294,7 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
         _ => fail(
             &mut out,
             "LEDGER_INVALID",
-            "Usage: ledger claim|release|note|corroborate|dispute|digest|delta|list|search|anchor",
+            "Usage: ledger claim|release|note|corroborate|dispute|digest|visualize|delta|list|search|anchor",
         ),
     }
 }
