@@ -1230,6 +1230,7 @@ mod tests {
                     dedup_key: None,
                 }),
                 coverage: None,
+                iteration: None,
                 prev: None,
                 mac: None,
             };

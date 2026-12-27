@@ -25,8 +25,9 @@
 //!   commit when set, alongside persistent explicit `Cancel` records.
 //! - **No silent expiry & no scoring override**: unresolved signals (including
 //!   `CRITICAL` and `ACKNOWLEDGED`) are derived live from `signals.rs` and
-//!   carried forward verbatim. Convergence delegates strictly to
-//!   `convergence::evaluate_from_facts`.
+//!   carried forward verbatim. Convergence delegates to
+//!   `convergence::evaluate_from_facts` and also requires zero pending
+//!   unresolved iteration questions.
 //! - **Code-derived progress**: stagnation compares authenticated ledger
 //!   snapshots before and after each iteration — ignoring noise notes and
 //!   never trusting caller-reported progress flags.
@@ -237,7 +238,7 @@ fn compute_snapshot(
         signals_expired: decision.gate_summary.signals.expired,
         blocker_count: decision.blockers.len(),
         open_questions_count,
-        converged: decision.converged,
+        converged: decision.converged && open_questions_count == 0,
         snapshot_hash: String::new(),
     };
     snap.snapshot_hash = snapshot_hash(&snap);
@@ -264,7 +265,6 @@ fn made_progress(pre: &IterationSnapshot, post: &IterationSnapshot) -> bool {
         || post.signals_resolved > pre.signals_resolved
         || post.signals_expired > pre.signals_expired
         || post.blocker_count < pre.blocker_count
-        || post.open_questions_count < pre.open_questions_count
 }
 
 fn determine_stop_reason(
@@ -968,10 +968,8 @@ pub fn status(path: &Path, limit: usize, budget_bytes: usize, now: u64) -> Resul
     let l = ledger::load_ledger(path)
         .map_err(|code| (code, "Ledger unreadable; refusing to reset it"))?;
     let state = project_state(&l);
-    let (_snap, carried_signal_seqs, critical_signal_seqs, critical_blocked) =
+    let (snap, carried_signal_seqs, critical_signal_seqs, critical_blocked) =
         compute_snapshot(&l, state.unresolved_questions.len(), now);
-    let (facts, _) = research::evaluate_facts(&l, now);
-    let decision = convergence::evaluate_from_facts(&l, &facts);
 
     let total_history = state.history.len();
     let mut history: Vec<IterationHistoryEntry> =
@@ -1013,8 +1011,8 @@ pub fn status(path: &Path, limit: usize, budget_bytes: usize, now: u64) -> Resul
             "interrupted": interrupted,
             "recoveryAction": recovery_action,
             "criticalBlocked": critical_blocked,
-            "converged": decision.converged,
-            "blockerCount": decision.blockers.len(),
+            "converged": snap.converged,
+            "blockerCount": snap.blocker_count,
             "priorSnapshot": state.prior_snapshot,
             "carriedForward": {
                 "signalSeqs": sigs,
@@ -1380,5 +1378,301 @@ mod tests {
         assert_eq!(done["budgetRemaining"], 0);
         assert_eq!(done["stopReason"], "BUDGET_EXHAUSTED");
         assert_eq!(done["runState"], "STOPPED");
+    }
+
+    fn seed_converged_ledger(path: &Path) {
+        let h1 = seed_extract(path, "https://a.example/conv1", "conv body one");
+        let h2 = seed_extract(path, "https://b.example/conv2", "conv body two");
+        let fact_seq = ledger::with_locked_ledger(path, |l| {
+            let fact = l.note(
+                NoteKind::Fact,
+                "alpha",
+                "https://a.example/conv1",
+                Some("Metric is 42"),
+                Some("https://a.example/conv1"),
+                Some(&h1),
+                1,
+            )?;
+            Ok((fact.seq, Some(fact)))
+        })
+        .unwrap();
+        ledger::with_locked_ledger(path, |l| {
+            let corr = l.corroborate(
+                "beta",
+                fact_seq,
+                Some("https://b.example/conv2"),
+                Some(&h2),
+                None,
+                2,
+            )?;
+            Ok(((), Some(corr)))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn pending_questions_block_converged_stop_and_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        seed_converged_ledger(&path);
+        let stop = AtomicBool::new(false);
+        let q = vec!["Verify tax rate".to_string()];
+
+        let open1 = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "open",
+                expected_iteration: 0,
+                iteration_id: None,
+                max_iterations: Some(4),
+                budget_units: Some(100),
+                max_no_progress: Some(3),
+                budget_spend: 0,
+                questions: &q,
+                resolved_questions: &[],
+                rationale: None,
+            },
+            10,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(open1["converged"], false);
+
+        let st_open = status(&path, 10, 8192, 11).unwrap();
+        assert_eq!(st_open["converged"], false);
+        assert_eq!(
+            st_open["carriedForward"]["unresolvedQuestions"],
+            json!(["Verify tax rate"])
+        );
+
+        let done1 = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "complete",
+                expected_iteration: 1,
+                iteration_id: Some("iter-0001"),
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 5,
+                questions: &[],
+                resolved_questions: &[],
+                rationale: None,
+            },
+            12,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(done1["converged"], false);
+        assert_eq!(done1["stopReason"], Value::Null);
+        assert_eq!(done1["runState"], "BETWEEN_ITERATIONS");
+        assert_eq!(
+            done1["carriedForward"]["unresolvedQuestions"],
+            json!(["Verify tax rate"])
+        );
+
+        let st_between = status(&path, 10, 8192, 13).unwrap();
+        assert_eq!(st_between["converged"], false);
+        assert_eq!(st_between["stopReason"], Value::Null);
+
+        // Resolving the final pending question permits CONVERGED stop.
+        step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "open",
+                expected_iteration: 1,
+                iteration_id: None,
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 0,
+                questions: &[],
+                resolved_questions: &[],
+                rationale: None,
+            },
+            14,
+            &stop,
+        )
+        .unwrap();
+        let done2 = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "complete",
+                expected_iteration: 2,
+                iteration_id: Some("iter-0002"),
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 5,
+                questions: &[],
+                resolved_questions: &q,
+                rationale: Some("Answered by corroborated fact"),
+            },
+            15,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(done2["converged"], true);
+        assert_eq!(done2["stopReason"], "CONVERGED");
+        assert_eq!(done2["runState"], "STOPPED");
+        assert_eq!(done2["carriedForward"]["unresolvedQuestions"], json!([]));
+    }
+
+    #[test]
+    fn question_churn_does_not_defeat_stagnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        let stop = AtomicBool::new(false);
+
+        // Round 1: add and resolve a question in the same iteration with no evidence.
+        let q1 = vec!["Stall question 1".to_string()];
+        step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "open",
+                expected_iteration: 0,
+                iteration_id: None,
+                max_iterations: Some(6),
+                budget_units: Some(100),
+                max_no_progress: Some(2),
+                budget_spend: 0,
+                questions: &q1,
+                resolved_questions: &[],
+                rationale: None,
+            },
+            10,
+            &stop,
+        )
+        .unwrap();
+        let done1 = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "complete",
+                expected_iteration: 1,
+                iteration_id: Some("iter-0001"),
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 5,
+                questions: &[],
+                resolved_questions: &q1,
+                rationale: Some("dismissed"),
+            },
+            11,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(done1["progressMade"], false);
+        assert_eq!(done1["noProgressRounds"], 1);
+        assert_eq!(done1["stopReason"], Value::Null);
+
+        // Round 2: add two questions, resolve one without evidence -> still stagnates.
+        let q2 = vec![
+            "Stall question 2".to_string(),
+            "Stall question 3".to_string(),
+        ];
+        step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "open",
+                expected_iteration: 1,
+                iteration_id: None,
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 0,
+                questions: &q2,
+                resolved_questions: &[],
+                rationale: None,
+            },
+            12,
+            &stop,
+        )
+        .unwrap();
+        let done2 = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "complete",
+                expected_iteration: 2,
+                iteration_id: Some("iter-0002"),
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 5,
+                questions: &[],
+                resolved_questions: &[q2[0].clone()],
+                rationale: Some("dismissed without evidence"),
+            },
+            13,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(done2["progressMade"], false);
+        assert_eq!(done2["noProgressRounds"], 2);
+        assert_eq!(done2["stopReason"], "STAGNATION");
+        assert_eq!(done2["runState"], "STOPPED");
+    }
+
+    #[test]
+    fn pending_questions_hit_exhaustion_cap_instead_of_converged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.jsonl");
+        seed_converged_ledger(&path);
+        let stop = AtomicBool::new(false);
+        let q = vec!["Unanswered follow-up".to_string()];
+
+        step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "open",
+                expected_iteration: 0,
+                iteration_id: None,
+                max_iterations: Some(1),
+                budget_units: Some(100),
+                max_no_progress: Some(5),
+                budget_spend: 0,
+                questions: &q,
+                resolved_questions: &[],
+                rationale: None,
+            },
+            10,
+            &stop,
+        )
+        .unwrap();
+        let done = step(
+            &path,
+            "alpha",
+            StepRequest {
+                action: "complete",
+                expected_iteration: 1,
+                iteration_id: Some("iter-0001"),
+                max_iterations: None,
+                budget_units: None,
+                max_no_progress: None,
+                budget_spend: 5,
+                questions: &[],
+                resolved_questions: &[],
+                rationale: None,
+            },
+            11,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(done["converged"], false);
+        assert_eq!(done["stopReason"], "MAX_ITERATIONS_EXHAUSTED");
+        assert_eq!(done["runState"], "STOPPED");
+        assert_eq!(
+            done["carriedForward"]["unresolvedQuestions"],
+            json!(["Unanswered follow-up"])
+        );
     }
 }
