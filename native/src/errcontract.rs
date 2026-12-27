@@ -875,6 +875,31 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "configure_launcher",
             "Relaunch with --mcp --research --research-agent <id> to enable research writes.",
         ),
+        "SIGNAL_INVALID" => spec(
+            false,
+            "fix_input",
+            "Check signal kind, severity, status, refs, text (<=512 bytes), and required rationale.",
+        ),
+        "SIGNAL_NOT_FOUND" => spec(
+            false,
+            "check_target_seq",
+            "Use the creation seq of an existing structured signal note.",
+        ),
+        "SIGNAL_TRANSITION_INVALID" => spec(
+            false,
+            "fix_input",
+            "Follow allowed signal transitions: OPEN -> ACKNOWLEDGED/RESOLVED/EXPIRED, ACKNOWLEDGED -> RESOLVED/EXPIRED.",
+        ),
+        "RESEARCH_CORROBORATION_REQUIRED" => spec(
+            false,
+            "use_independent_source",
+            "Record an independent verified CORROBORATE note on the FACT before resolving a dispute.",
+        ),
+        "RESEARCH_DISPUTE_INVALID" => spec(
+            false,
+            "check_target_seq",
+            "Pass the seq of an existing DISPUTE note targeting the specified FACT.",
+        ),
         _ => return None,
     })
 }

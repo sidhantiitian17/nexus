@@ -209,6 +209,183 @@ pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
         )],
         required: &[],
     },
+    ResearchTool {
+        name: "nexus_research_signal_create",
+        write: true,
+        description:
+            "Append a structured research signal (KNOWLEDGE_GAP, CONTRADICTION, MISSING_CITATION, \
+                      FOLLOW_UP, MISSING_EVIDENCE, SOURCE_CONFLICT, UNRESOLVED_QUESTION, \
+                      STALE_FINDING) with severity LOW|MEDIUM|HIGH|CRITICAL under the pinned \
+                      agent. Deduplicates active signals canonically and stores only refs.",
+        props: &[
+            (
+                "kind",
+                "string",
+                "Signal kind (one of the 8 structured kinds)",
+            ),
+            ("severity", "string", "LOW | MEDIUM | HIGH | CRITICAL"),
+            ("scope", "string", "Public http(s) URL scope"),
+            ("question", "string", "Optional research question"),
+            ("text", "string", "Non-empty signal summary (max 512 bytes)"),
+            (
+                "factRefs",
+                "array",
+                "Optional list of existing FACT note seq numbers (max 8)",
+            ),
+            (
+                "sourceRefs",
+                "array",
+                "Optional list of public http(s) source URLs (max 8)",
+            ),
+            (
+                "citationUrl",
+                "string",
+                "Optional evidence citation URL (paired with extractHash and bound)",
+            ),
+            (
+                "extractHash",
+                "string",
+                "Optional 64-hex SHA-256 of a complete recorded extract",
+            ),
+        ],
+        required: &["kind", "severity", "scope", "text"],
+    },
+    ResearchTool {
+        name: "nexus_research_signal_update",
+        write: true,
+        description:
+            "Append an explicit signal status transition (ACKNOWLEDGED, RESOLVED, EXPIRED). \
+                      No silent expiry exists. RESOLVED requires non-empty rationale plus bound \
+                      citationUrl+extractHash; EXPIRED requires non-empty rationale. Closing a \
+                      signal never clears a dispute on a referenced FACT.",
+        props: &[
+            ("signalSeq", "integer", "Creation seq of the target signal"),
+            ("status", "string", "ACKNOWLEDGED | RESOLVED | EXPIRED"),
+            (
+                "text",
+                "string",
+                "Rationale (required for RESOLVED and EXPIRED; max 512 bytes)",
+            ),
+            (
+                "factRefs",
+                "array",
+                "Optional supporting existing FACT seq numbers (max 8)",
+            ),
+            (
+                "sourceRefs",
+                "array",
+                "Optional supporting public http(s) source URLs (max 8)",
+            ),
+            (
+                "citationUrl",
+                "string",
+                "Evidence citation URL (required for RESOLVED; paired with extractHash)",
+            ),
+            (
+                "extractHash",
+                "string",
+                "64-hex SHA-256 of a complete recorded extract (required for RESOLVED)",
+            ),
+        ],
+        required: &["signalSeq", "status"],
+    },
+    ResearchTool {
+        name: "nexus_research_signal_list",
+        write: false,
+        description:
+            "List projected structured signals ordered active/critical-first with strict item \
+                      and byte-budget caps. Never expires or mutates signals.",
+        props: &[
+            (
+                "status",
+                "string",
+                "Optional status filter (OPEN|ACKNOWLEDGED|RESOLVED|EXPIRED)",
+            ),
+            ("kind", "string", "Optional signal kind filter"),
+            (
+                "severity",
+                "string",
+                "Optional severity filter (LOW|MEDIUM|HIGH|CRITICAL)",
+            ),
+            ("factSeq", "integer", "Optional FACT seq filter"),
+            (
+                "limit",
+                "integer",
+                "Max signals to return (1..=200, default 50)",
+            ),
+            (
+                "budgetBytes",
+                "integer",
+                "Serialized result byte cap (256..=65536, default 8192)",
+            ),
+        ],
+        required: &[],
+    },
+    ResearchTool {
+        name: "nexus_research_resolve_dispute",
+        write: true,
+        description:
+            "Explicitly resolve one specific DISPUTE on a bound FACT using independent bound \
+                      resolution evidence and an existing independent verified CORROBORATE note. \
+                      Preserves the original dispute in immutable audit history.",
+        props: &[
+            ("targetSeq", "integer", "Seq of the disputed FACT"),
+            (
+                "disputeSeq",
+                "integer",
+                "Seq of the specific DISPUTE note being resolved",
+            ),
+            (
+                "corroborationSeq",
+                "integer",
+                "Seq of the independent verified CORROBORATE note on the FACT",
+            ),
+            (
+                "text",
+                "string",
+                "Non-empty resolution rationale (max 512 bytes)",
+            ),
+            (
+                "citationUrl",
+                "string",
+                "Independent public http(s) resolution evidence URL",
+            ),
+            (
+                "extractHash",
+                "string",
+                "64-hex SHA-256 of the complete recorded resolution extract",
+            ),
+        ],
+        required: &[
+            "targetSeq",
+            "disputeSeq",
+            "corroborationSeq",
+            "text",
+            "citationUrl",
+            "extractHash",
+        ],
+    },
+    ResearchTool {
+        name: "nexus_research_dispute_audit",
+        write: false,
+        description:
+            "Return a bounded immutable audit history of disputes and their verified explicit \
+                      resolutions (active disputes first).",
+        props: &[
+            ("targetSeq", "integer", "Optional FACT seq filter"),
+            (
+                "limit",
+                "integer",
+                "Max dispute rows to return (1..=200, default 50)",
+            ),
+            (
+                "budgetBytes",
+                "integer",
+                "Serialized result byte cap (256..=65536, default 8192)",
+            ),
+        ],
+        required: &[],
+    },
 ];
 
 pub(crate) fn find_tool(name: &str) -> Option<&'static ResearchTool> {
@@ -226,6 +403,14 @@ pub(crate) fn tool_json(t: &ResearchTool) -> Value {
         let mut p = Map::new();
         p.insert("type".into(), json!(ty));
         p.insert("description".into(), json!(desc));
+        if *ty == "array" {
+            let item_ty = if *name == "factRefs" {
+                "integer"
+            } else {
+                "string"
+            };
+            p.insert("items".into(), json!({"type": item_ty}));
+        }
         props.insert((*name).into(), Value::Object(p));
     }
     json!({
@@ -593,6 +778,86 @@ fn opt_str<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
+fn opt_u64_array(args: &Map<String, Value>, key: &str) -> Result<Vec<u64>, OpErr> {
+    let Some(val) = args.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        (
+            "SIGNAL_INVALID".to_string(),
+            "factRefs must be an array of integers",
+        )
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let seq = item.as_u64().ok_or_else(|| {
+            (
+                "SIGNAL_INVALID".to_string(),
+                "Every factRef must be a non-negative integer",
+            )
+        })?;
+        out.push(seq);
+    }
+    Ok(out)
+}
+
+fn opt_str_array(args: &Map<String, Value>, key: &str) -> Result<Vec<String>, OpErr> {
+    let Some(val) = args.get(key) else {
+        return Ok(Vec::new());
+    };
+    let arr = val.as_array().ok_or_else(|| {
+        (
+            "SIGNAL_INVALID".to_string(),
+            "sourceRefs must be an array of strings",
+        )
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item.as_str().ok_or_else(|| {
+            (
+                "SIGNAL_INVALID".to_string(),
+                "Every sourceRef must be a string",
+            )
+        })?;
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_dispute(
+    path: &Path,
+    agent: &str,
+    target_seq: u64,
+    dispute_seq: u64,
+    corroboration_seq: u64,
+    text: Option<&str>,
+    citation_url: Option<&str>,
+    extract_hash: Option<&str>,
+    now: u64,
+) -> Result<Value, OpErr> {
+    let note = ledger::with_locked_ledger(path, |l| {
+        let note = l.resolve_dispute(
+            agent,
+            target_seq,
+            dispute_seq,
+            corroboration_seq,
+            text,
+            citation_url,
+            extract_hash,
+            now,
+        )?;
+        Ok((note.clone(), Some(note)))
+    })
+    .map_err(|code| {
+        (
+            code,
+            "Dispute resolution needs an independent resolver, bound independent evidence, and a valid independent corroboration",
+        )
+    })?;
+    Ok(json!({"note": note}))
+}
+
 /// Execute a validated `nexus_research_*` tool call. Returns a JSONL-shaped
 /// envelope matching every other tool in `mcp.rs`.
 pub(crate) fn dispatch(
@@ -733,6 +998,111 @@ fn dispatch_at(
             )?;
             status(path, cfg.agent.as_deref(), budget, now)
         }
+        "nexus_research_signal_create" => {
+            let fact_refs = opt_u64_array(args, "factRefs")?;
+            let source_refs = opt_str_array(args, "sourceRefs")?;
+            crate::signals::create(
+                path,
+                agent,
+                req_str(args, "kind")?,
+                req_str(args, "severity")?,
+                req_str(args, "scope")?,
+                opt_str(args, "question"),
+                req_str(args, "text")?,
+                &fact_refs,
+                &source_refs,
+                opt_str(args, "citationUrl"),
+                opt_str(args, "extractHash"),
+                now,
+            )
+        }
+        "nexus_research_signal_update" => {
+            let fact_refs = opt_u64_array(args, "factRefs")?;
+            let source_refs = opt_str_array(args, "sourceRefs")?;
+            crate::signals::update(
+                path,
+                agent,
+                opt_u64(args, "signalSeq", 0)?,
+                req_str(args, "status")?,
+                opt_str(args, "text"),
+                &fact_refs,
+                &source_refs,
+                opt_str(args, "citationUrl"),
+                opt_str(args, "extractHash"),
+                now,
+            )
+        }
+        "nexus_research_signal_list" => {
+            let fact_seq = match args.get("factSeq") {
+                None => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    (
+                        "LEDGER_INVALID".to_string(),
+                        "Integer argument must be non-negative",
+                    )
+                })?),
+            };
+            let limit = opt_bounded_usize(
+                args,
+                "limit",
+                crate::signals::DEFAULT_LIST_LIMIT,
+                1,
+                crate::signals::MAX_LIST_LIMIT,
+            )?;
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                crate::signals::DEFAULT_LIST_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                crate::signals::MAX_LIST_BUDGET_BYTES,
+            )?;
+            crate::signals::list(
+                path,
+                opt_str(args, "status"),
+                opt_str(args, "kind"),
+                opt_str(args, "severity"),
+                fact_seq,
+                limit,
+                budget,
+            )
+        }
+        "nexus_research_resolve_dispute" => resolve_dispute(
+            path,
+            agent,
+            opt_u64(args, "targetSeq", 0)?,
+            opt_u64(args, "disputeSeq", 0)?,
+            opt_u64(args, "corroborationSeq", 0)?,
+            Some(req_str(args, "text")?),
+            Some(req_str(args, "citationUrl")?),
+            Some(req_str(args, "extractHash")?),
+            now,
+        ),
+        "nexus_research_dispute_audit" => {
+            let target_seq = match args.get("targetSeq") {
+                None => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    (
+                        "LEDGER_INVALID".to_string(),
+                        "Integer argument must be non-negative",
+                    )
+                })?),
+            };
+            let limit = opt_bounded_usize(
+                args,
+                "limit",
+                crate::signals::DEFAULT_LIST_LIMIT,
+                1,
+                crate::signals::MAX_LIST_LIMIT,
+            )?;
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                crate::signals::DEFAULT_AUDIT_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                crate::signals::MAX_AUDIT_BUDGET_BYTES,
+            )?;
+            crate::signals::dispute_audit(path, target_seq, limit, budget)
+        }
         _ => Err(("UNSUPPORTED_OP".to_string(), "Unknown tool")),
     }
 }
@@ -743,7 +1113,7 @@ mod tests {
 
     #[test]
     fn schemas_never_expose_path_grant_or_agent() {
-        assert_eq!(RESEARCH_TOOLS.len(), 9);
+        assert_eq!(RESEARCH_TOOLS.len(), 14);
         for t in RESEARCH_TOOLS {
             let j = tool_json(t);
             let schema = &j["inputSchema"];

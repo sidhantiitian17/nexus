@@ -52,6 +52,7 @@ mod research;
 mod research_mcp;
 mod schedule;
 mod secret;
+mod signals;
 mod stacks;
 mod stateauth;
 mod strategy;

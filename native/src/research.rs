@@ -30,6 +30,10 @@ use crate::ledger::citation_host;
 #[cfg(test)]
 use crate::ledger::registrable_host;
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FactStatus {
@@ -44,6 +48,8 @@ pub struct FactStatus {
     /// independent (different agent, host and extract hash).
     pub corroborations: usize,
     pub disputes: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resolved_disputes: usize,
     pub evidence_bound: bool,
     /// CORROBORATED | DISPUTED | UNVERIFIED | UNCONFIRMED
     pub status: String,
@@ -56,6 +62,8 @@ pub struct Digest {
     pub facts: usize,
     pub corroborated: usize,
     pub disputed: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub resolved_disputes: usize,
     /// FACTs whose evidence matches no recorded extract. They are
     /// readable history, never ready-making.
     pub unverified: usize,
@@ -79,14 +87,38 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
     // (case-insensitive), different registrable host, different
     // extract hash than the FACT. Pre-binding or hand-edited notes
     // that fail any check simply do not count.
+    let notes_by_seq: HashMap<u64, &crate::ledger::Note> =
+        ledger.notes().iter().map(|n| (n.seq, n)).collect();
     let facts_by_seq: HashMap<u64, &crate::ledger::Note> = ledger
         .notes()
         .iter()
         .filter(|n| n.kind == NoteKind::Fact)
         .map(|n| (n.seq, n))
         .collect();
+    let mut resolved_dispute_seqs: HashSet<u64> = HashSet::new();
+    for note in ledger.notes() {
+        if note.kind != NoteKind::ResolveDispute {
+            continue;
+        }
+        let (Some(fact_seq), Some(disp_seq), Some(corr_seq)) =
+            (note.target_seq, note.dispute_seq, note.corroboration_seq)
+        else {
+            continue;
+        };
+        let (Some(&fact), Some(&disp), Some(&corr)) = (
+            facts_by_seq.get(&fact_seq),
+            notes_by_seq.get(&disp_seq),
+            notes_by_seq.get(&corr_seq),
+        ) else {
+            continue;
+        };
+        if crate::ledger::dispute_resolution_valid(ledger, note, fact, disp, corr) {
+            resolved_dispute_seqs.insert(disp_seq);
+        }
+    }
     let mut corroborators: HashMap<u64, HashSet<String>> = HashMap::new();
     let mut disputers: HashMap<u64, HashSet<String>> = HashMap::new();
+    let mut resolved_per_fact: HashMap<u64, HashSet<String>> = HashMap::new();
     let mut fails = 0usize;
     for note in ledger.notes() {
         match (note.kind, note.target_seq) {
@@ -94,24 +126,7 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
                 let Some(fact) = facts_by_seq.get(&target) else {
                     continue;
                 };
-                let independent = !note.agent.eq_ignore_ascii_case(&fact.agent)
-                    && note
-                        .extract_hash
-                        .as_deref()
-                        .map(str::to_ascii_lowercase)
-                        .as_deref()
-                        != fact.extract_hash.as_deref()
-                    && match (
-                        note.citation_url.as_deref().and_then(citation_host),
-                        fact.citation_url.as_deref().and_then(citation_host),
-                    ) {
-                        (Some(mine), Some(theirs)) => mine != theirs,
-                        _ => false,
-                    };
-                if independent
-                    && ledger
-                        .evidence_bound(note.citation_url.as_deref(), note.extract_hash.as_deref())
-                {
+                if crate::ledger::corroboration_valid(ledger, note, fact) {
                     corroborators
                         .entry(target)
                         .or_default()
@@ -119,10 +134,17 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
                 }
             }
             (NoteKind::Dispute, Some(target)) => {
-                disputers
-                    .entry(target)
-                    .or_default()
-                    .insert(note.agent.to_ascii_lowercase());
+                if resolved_dispute_seqs.contains(&note.seq) {
+                    resolved_per_fact
+                        .entry(target)
+                        .or_default()
+                        .insert(note.agent.to_ascii_lowercase());
+                } else {
+                    disputers
+                        .entry(target)
+                        .or_default()
+                        .insert(note.agent.to_ascii_lowercase());
+                }
             }
             (NoteKind::Fail, _) => fails += 1,
             _ => {}
@@ -135,6 +157,7 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
         .map(|fact| {
             let corroborations = corroborators.get(&fact.seq).map_or(0, HashSet::len);
             let disputes = disputers.get(&fact.seq).map_or(0, HashSet::len);
+            let resolved_disputes = resolved_per_fact.get(&fact.seq).map_or(0, HashSet::len);
             let evidence_bound =
                 ledger.evidence_bound(fact.citation_url.as_deref(), fact.extract_hash.as_deref());
             let status = if disputes > 0 {
@@ -154,6 +177,7 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
                 citation_host: fact.citation_url.as_deref().and_then(citation_host),
                 corroborations,
                 disputes,
+                resolved_disputes,
                 evidence_bound,
                 status: status.to_string(),
             }
@@ -161,6 +185,7 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
         .collect();
     let facts = items.len();
     let disputed = items.iter().filter(|i| i.status == "DISPUTED").count();
+    let resolved_disputes: usize = items.iter().map(|i| i.resolved_disputes).sum();
     let unverified = items.iter().filter(|i| i.status == "UNVERIFIED").count();
     let unconfirmed = items.iter().filter(|i| i.status == "UNCONFIRMED").count();
     let corroborated = facts - disputed - unverified - unconfirmed;
@@ -180,6 +205,7 @@ pub fn digest(ledger: &Ledger, now: u64, budget_bytes: usize) -> Digest {
         facts,
         corroborated,
         disputed,
+        resolved_disputes,
         unverified,
         unconfirmed,
         evidence_registry_corrupt: ledger.registry_corrupt(),
@@ -490,6 +516,9 @@ mod tests {
             extract_hash: Some(hash.to_string()),
             lease_expiry: None,
             target_seq: target,
+            dispute_seq: None,
+            corroboration_seq: None,
+            signal: None,
             prev: None,
             mac: None,
         }
@@ -600,5 +629,58 @@ mod tests {
     fn empty_ledger_is_not_ready() {
         let d = digest(&Ledger::default(), 0, 4096);
         assert_eq!((d.facts, d.ready), (0, false));
+    }
+
+    #[test]
+    fn digest_ignores_invalid_dispute_resolutions() {
+        let mut l = Ledger::default();
+        seed(&mut l, HASH, "https://origin.example/item");
+        seed(&mut l, HASH2, "https://verify.example/item");
+        let hash3 = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+        seed(&mut l, hash3, "https://audit.example/item");
+        let scope = scope_key("https://origin.example/item", None).unwrap();
+        let fact = l
+            .note(
+                NoteKind::Fact,
+                "alice",
+                &scope,
+                Some("price is 100"),
+                Some("https://origin.example/item"),
+                Some(HASH),
+                1,
+            )
+            .unwrap();
+        let disp = l
+            .dispute("carol", fact.seq, Some("disputed"), None, None, 2)
+            .unwrap();
+        let cor = l
+            .corroborate(
+                "bob",
+                fact.seq,
+                Some("https://verify.example/item"),
+                Some(HASH2),
+                None,
+                3,
+            )
+            .unwrap();
+        // Hand-forged resolution by fact author must be ignored by digest.
+        let mut forged = legacy_note(
+            4,
+            NoteKind::ResolveDispute,
+            "alice",
+            "https://audit.example/item",
+            hash3,
+            Some(fact.seq),
+        );
+        forged.dispute_seq = Some(disp.seq);
+        forged.corroboration_seq = Some(cor.seq);
+        let mut all = l.notes().to_vec();
+        all.push(forged);
+        let mut forged_l = Ledger::from_notes(all);
+        seed(&mut forged_l, HASH, "https://origin.example/item");
+        seed(&mut forged_l, HASH2, "https://verify.example/item");
+        seed(&mut forged_l, hash3, "https://audit.example/item");
+        let d = digest(&forged_l, 10, 4096);
+        assert_eq!((d.disputed, d.resolved_disputes, d.ready), (1, 0, false));
     }
 }
