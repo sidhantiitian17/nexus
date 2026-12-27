@@ -1,14 +1,11 @@
 # AI log
 
-AI assistance was used to turn the hackathon requirements into a small offline implementation plan, draft the Rust API and attack tests, and review the source for gaps.
+AI assistance was used to turn the challenge brief into an implementation plan, draft Rust tests and code, and review the code against the brief. No language model was called by the demo; the agents are deterministic Rust handlers.
 
-The first test run was red because the test crate did not yet exist (`unresolved import dumroo_agent_network`). After the first implementation it went green. Review then caught that the first version selected a team up front and calculated the same summary twice, so that design was replaced with three typed stage handlers and an independent audit algorithm. Review also caught that an ID-only credential accessor could mint a proof; it was replaced by `authenticate(id, secret)`, with invalid-secret and forged-identity tests.
+The first test run was red because the test file imported a crate that did not exist yet (`unresolved import dumroo_agent_network`). The first implementation then made the test suite green. That draft used a generic integer summary, selected the team before running any stage, and had the coordinator calculate both the proposed and audit result. Review identified that this did not show meaningful agent handoffs or independent work. It was replaced with an expense reconciliation pipeline: the validator returns a typed ledger, the reconciler returns a typed report, and the auditor derives its own totals and anomalies from the original ledger.
 
-AI-generated choices that were changed or rejected:
+The first credential API could create a proof from an agent ID alone. Review identified that an attacker could use that API to impersonate an agent. It was replaced with `authenticate(id, secret)` and tests for an invalid secret and a forged identity. The coordinator now checks agent credentials and permissions at each stage.
 
-- Replaced a generic integer summary task with expense reconciliation so the agents can detect duplicate transaction IDs and budget overruns.
-- Rejected model calls and network services because the challenge permits deterministic code and the demo needs made-up data only.
-- Rejected describing the local HMAC and owner mapping as decentralized identity; the demo's trust root is the local process and its configured test profiles.
-- Added a stop check between handler stages and removed report output on a stopped task so an unfinished result is not presented as complete.
+A stopped task originally returned an unverified report. That output was removed so the CLI says no report was released after a stop. A per-instance random key now seals the completed report and visible task history. The deliberate invalid input (`travel:-1`) is rejected with status 2 before an agent stage begins.
 
-All attack identities, expense records, owner labels, and keys are local test fixtures. No real account or user data was used.
+Test data, profiles, owners, and credentials are local fixtures. No real account or user data was used.

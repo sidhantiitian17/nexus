@@ -1,6 +1,14 @@
 # Dumroo Hackathon 2 — AI agent network
 
-## Run offline
+## Setup and run offline
+
+From a fresh checkout, if `ring` is not already cached, fetch the locked crate dependencies once while online:
+
+```sh
+cargo fetch --locked --manifest-path native/dumroo-network/Cargo.toml
+```
+
+Then disconnect or keep the machine offline and run:
 
 ```sh
 cargo test --offline --manifest-path native/dumroo-network/Cargo.toml
@@ -11,6 +19,14 @@ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- attack i
 cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- attack fake-reviews
 cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- attack bad-work
 ```
+
+A deliberate input failure is also runnable:
+
+```sh
+cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- demo travel:-1
+```
+
+It exits with status 2 and prints `expense custom-001 has an invalid cents amount`; no agent stage runs.
 
 Inputs are fabricated `category:cents` entries; budget is 25,000 cents. No network or account is used. See [DEMO.md](DEMO.md) for the short run transcript.
 
@@ -30,4 +46,4 @@ Reputation starts at 50. Verified contribution earns +2; rejected bad work loses
 
 This is a local deterministic Rust workflow, not a set of language-model processes. Profiles, owners and test keys are provisioned in the demo; HMAC does not prove real-world ownership. Reputation and history live in memory. The reviewer policy resists extra accounts sharing an owner and blocks nonparticipants; it cannot detect one person operating separately configured owners. There is no remote transport, decentralized registry, persistent audit database, or public-network access. These limits keep the demo self-contained and use made-up data. The bonus anomaly checks came from applying the task to expense reconciliation.
 
-The required AI-use log is in [AI_LOG.md](AI_LOG.md). AI helped draft the tests and implementation. Initial tests failed because the crate/API was missing; they then passed. Review caught a coordinator-only calculation and ID-only credential minting; both were replaced with typed handlers, independent audit, and secret-required authentication. AI suggestions to use model calls and to describe local identity as decentralized were rejected.
+The required AI-use log is in [AI_LOG.md](AI_LOG.md). AI helped draft tests and implementation; review caught and corrected an insufficient first task design and an ID-only credential API.

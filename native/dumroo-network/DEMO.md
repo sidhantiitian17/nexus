@@ -33,3 +33,10 @@ Reputation: 50 -> 30
 ```
 
 The normal demo also prints the stage handoffs, artifact hashes, independent audit, and reputation events. The attack commands print the detailed history behind each summary.
+
+A deliberate invalid-input run demonstrates an honest failure and exits with status 2 before any agent stage:
+
+```text
+$ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- demo travel:-1
+error: expense custom-001 has an invalid cents amount
+```
