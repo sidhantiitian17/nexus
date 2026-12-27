@@ -27,6 +27,10 @@ const ALL_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_coverage",
     "nexus_research_convergence",
     "nexus_research_synthesis",
+    "nexus_research_iteration_step",
+    "nexus_research_iteration_assign",
+    "nexus_research_iteration_cancel",
+    "nexus_research_iteration_status",
 ];
 
 const READ_RESEARCH_TOOLS: &[&str] = &[
@@ -36,6 +40,7 @@ const READ_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_coverage",
     "nexus_research_convergence",
     "nexus_research_synthesis",
+    "nexus_research_iteration_status",
 ];
 
 const WRITE_RESEARCH_TOOLS: &[&str] = &[
@@ -47,6 +52,9 @@ const WRITE_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_dispute",
     "nexus_research_doc_add",
     "nexus_research_doc_mark_read",
+    "nexus_research_iteration_step",
+    "nexus_research_iteration_assign",
+    "nexus_research_iteration_cancel",
 ];
 
 struct Kill(Child);

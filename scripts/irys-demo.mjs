@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-// IRYS / Nexus combined hackathon demo (Part 1 + Docs + Signals + Convergence).
+// IRYS / Nexus combined hackathon demo (Part 1 + Docs + Signals + Convergence + Iterations + Synthesis + Memory).
 //
 // Demonstrates against the combined `nexus` binary over stdio MCP (plus CLI
-// `nexus ledger digest` parity):
+// `nexus ledger digest` parity and CLI `nexus memory`):
 //   1. Isolated temporary NEXUS_HOME (0700) cleaned up on exit.
 //   2. Deterministic synthetic local fixtures for multiple independent
 //      .example sources served strictly on 127.0.0.1:0 (zero network access).
@@ -14,8 +14,8 @@
 //      synthetic document/resolution fixtures under public-shaped .example URLs,
 //      because production Nexus intentionally refuses loopback citations and
 //      exposes no extract-registration CLI.
-//   5. Default/read-only/pinned-writer MCP sessions (18 research tools; 7 read,
-//      11 write), spoofed-agent & unknown-arg rejections, canonical scope claim
+//   5. Default/read-only/pinned-writer MCP sessions (23 research tools; 9 read,
+//      14 write), spoofed-agent & unknown-arg rejections, canonical scope claim
 //      collision, bound FACT admission, self- and same-host corroboration
 //      rejections, independent corroboration reaching ready:true (legacy parity
 //      with convergence wrapper omitted), dispute readiness rejection, bounded
@@ -31,12 +31,21 @@
 //      LOW STALE_FINDING allows explicit reasoned EXPIRED; closing a
 //      CONTRADICTION signal referencing the disputed FACT never clears the
 //      dispute).
-//   8. Combined hard convergence gate blocked -> ready with evidence across
-//      all 4 surfaces (nexus_research_convergence, nexus_research_digest,
-//      nexus_research_status, CLI `nexus ledger digest`), priority ordering,
-//      no score/override field, tight budgetBytes enforcement, independent
-//      explicit dispute resolution with immutable audit history, and final
-//      restart persistence verified in a fresh read-only process.
+//   8. Iterative research control: open iter-0001 with unresolved question,
+//      successful pinned-agent assignment, duplicate assignment rejection
+//      (same and different agent), live carry-forward of unresolved signals
+//      and questions into iter-0002 with matching priorSnapshot, interruption
+//      recovery status, question closure blocking convergence until resolved
+//      with rationale, and STOPPED/CONVERGED terminal stop.
+//   9. Combined hard convergence gate and read-only synthesis blocked -> ready
+//      with verified citations across all 4 surfaces (nexus_research_convergence,
+//      nexus_research_digest, nexus_research_status, CLI `nexus ledger digest`),
+//      disputed fact excluded from verifiedFindings, independent explicit
+//      dispute resolution with immutable audit history, and final restart
+//      persistence verified in a fresh read-only process.
+//  10. Project-scoped `nexus memory` restart persistence, project isolation
+//      (MEMORY_PROJECT_MISMATCH + separate store isolation), and hard forget
+//      scrubbing verified in fresh CLI processes inside temporary storage only.
 //
 // Usage:
 //   node scripts/irys-demo.mjs [path-to-nexus-binary] [--json]
@@ -52,7 +61,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const REPO_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
@@ -139,10 +148,22 @@ const EXPECTED_READ_TOOLS = [
   'nexus_research_coverage',
   'nexus_research_digest',
   'nexus_research_dispute_audit',
+  'nexus_research_iteration_status',
   'nexus_research_read',
   'nexus_research_signal_list',
   'nexus_research_status',
+  'nexus_research_synthesis',
 ];
+
+const EXPECTED_SEEDED_URLS = new Set([
+  ...FIXTURE_SOURCES.map((s) => s.citationUrl),
+  DOC_SPEC_URL,
+  SYNTHETIC_SIGNAL_EVIDENCE.url,
+  SYNTHETIC_DISPUTE_RESOLUTION.url,
+]);
+
+const ITERATION_QUESTION = 'Verify R-101 erratum resolution';
+const MEMORY_FORGET_SENTINEL = 'MEM_SYNTHETIC_FORGET_9A7C';
 
 function log(msg) {
   if (!JSON_ONLY) {
@@ -280,6 +301,28 @@ function cliDigest(binPath, nexusHome, budgetBytes = 8192) {
   const parsed = JSON.parse(out.trim());
   assert.equal(parsed.ok, true, `cli ledger digest failed: ${out}`);
   return parsed.result;
+}
+
+function runMemoryCli(binPath, nexusHome, args) {
+  const res = spawnSync(binPath, ['memory', ...args], {
+    env: {
+      ...process.env,
+      NEXUS_HOME: nexusHome,
+      HOME: nexusHome,
+    },
+    cwd: nexusHome,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(res.error, undefined, `nexus memory spawn error: ${res.error}`);
+  const stdout = (res.stdout || '').trim();
+  const parsed = stdout ? JSON.parse(stdout) : null;
+  return {
+    status: res.status,
+    ok: res.status === 0 && parsed?.ok === true,
+    body: parsed,
+    stderr: (res.stderr || '').trim(),
+  };
 }
 
 class McpSession {
@@ -477,16 +520,16 @@ async function runDemo() {
     syntheticFixtures: true,
     syntheticSeededEvidence: true,
     stepsPassed: 0,
-    stepsTotal: 10,
+    stepsTotal: 12,
     steps: {},
   };
 
   try {
-    log('=== Nexus Combined IRYS Demo (Part 1 + Docs + Signals + Convergence) ===');
+    log('=== Nexus Combined IRYS Demo (Part 1 + Docs + Signals + Convergence + Iterations + Synthesis + Memory) ===');
     log(`Binary: ${summary.binaryPath} | Node: ${summary.nodeVersion} | Isolated NEXUS_HOME (0700)`);
     log('Local synthetic fixtures served on 127.0.0.1 ephemeral port (zero external requests)');
 
-    // [1/10] Real sandboxed browser extraction + real loopback evidence refusal.
+    // [1/12] Real sandboxed browser extraction + real loopback evidence refusal.
     const browser = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp'], 'browser', activeSessions);
     await browser.init();
     const defaultTools = (await browser.listTools()).map((t) => t.name);
@@ -538,9 +581,9 @@ async function runDemo() {
       defaultMcpStatusCode: defCall.envelope.error.code,
     };
     summary.stepsPassed += 1;
-    log('[1/10] Sandboxed Chrome extracted 4/4 synthetic local fixtures; loopback evidenceRecorded=false');
+    log('[1/12] Sandboxed Chrome extracted 4/4 synthetic local fixtures; loopback evidenceRecorded=false');
 
-    // [2/10] Seed clearly labeled SYNTHETIC_TEST_EVIDENCE for the 4 extracted .example fixtures.
+    // [2/12] Seed clearly labeled SYNTHETIC_TEST_EVIDENCE for the 4 extracted .example fixtures.
     const seeded = {};
     for (const src of FIXTURE_SOURCES) {
       const rec = seedSyntheticExtract(nexusHome, src.citationUrl, extracted[src.id].text, false);
@@ -555,9 +598,9 @@ async function runDemo() {
       chainFormat: 'STATE-AUTH-01 HMAC-SHA256 (state.key 0600, extracts.jsonl 0600)',
     };
     summary.stepsPassed += 1;
-    log('[2/10] SYNTHETIC_TEST_EVIDENCE seeded into extracts.jsonl (STATE-AUTH-01) for 4 .example fixtures');
+    log('[2/12] SYNTHETIC_TEST_EVIDENCE seeded into extracts.jsonl (STATE-AUTH-01) for 4 .example fixtures');
 
-    // [3/10] Read-only MCP session exposes 7 read tools and refuses writes.
+    // [3/12] Read-only MCP session exposes 9 read tools and refuses writes.
     const ro = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp', '--research'], 'readonly', activeSessions);
     await ro.init();
     const roResearchTools = (await ro.listTools())
@@ -584,6 +627,13 @@ async function runDemo() {
           extractHash: '0'.repeat(64),
         },
       ],
+      [
+        'nexus_research_iteration_step',
+        {
+          action: 'open',
+          expectedIteration: 0,
+        },
+      ],
     ]) {
       const ref = await ro.call(toolName, args);
       assert.equal(ref.isError, true, `${toolName} must be refused in read-only mode`);
@@ -597,9 +647,9 @@ async function runDemo() {
       writeRefusals,
     };
     summary.stepsPassed += 1;
-    log('[3/10] Read-only --mcp --research exposed 7 read tools; 4 write families refused (RESEARCH_AGENT_REQUIRED)');
+    log('[3/12] Read-only --mcp --research exposed 9 read tools; 5 write families refused (RESEARCH_AGENT_REQUIRED)');
 
-    // [4/10] Pinned writer MCP sessions (18 tools), spoofed-agent & unknown-arg rejections, claim collision.
+    // [4/12] Pinned writer MCP sessions (23 tools), spoofed-agent & unknown-arg rejections, claim collision.
     const alpha = spawnMcp(
       NEXUS_BIN,
       nexusHome,
@@ -631,16 +681,32 @@ async function runDemo() {
     await Promise.all([alpha.init(), beta.init(), gamma.init(), delta.init()]);
 
     const alphaToolDefs = (await alpha.listTools()).filter((t) => t.name.startsWith('nexus_research_'));
-    assert.equal(alphaToolDefs.length, 18, `expected 18 research tools, got ${alphaToolDefs.length}`);
+    assert.equal(alphaToolDefs.length, 23, `expected 23 research tools, got ${alphaToolDefs.length}`);
 
-    const convDef = alphaToolDefs.find((t) => t.name === 'nexus_research_convergence');
-    assert(convDef, 'missing nexus_research_convergence');
-    assert.equal(convDef.inputSchema.additionalProperties, false);
-    for (const forbidden of ['agent', 'path', 'ledgerPath', 'grant', 'bundle', 'op', 'id', 'score', 'override', 'ignoreSignals', 'allowPartial']) {
-      assert.equal(Object.hasOwn(convDef.inputSchema.properties, forbidden), false, `forbidden prop ${forbidden}`);
+    for (const strictName of [
+      'nexus_research_convergence',
+      'nexus_research_synthesis',
+      'nexus_research_iteration_step',
+      'nexus_research_iteration_assign',
+      'nexus_research_iteration_cancel',
+      'nexus_research_iteration_status',
+    ]) {
+      const def = alphaToolDefs.find((t) => t.name === strictName);
+      assert(def, `missing ${strictName}`);
+      assert.equal(def.inputSchema.additionalProperties, false, `${strictName} must forbid additionalProperties`);
+      for (const forbidden of ['agent', 'path', 'ledgerPath', 'grant', 'bundle', 'op', 'id', 'score', 'override', 'ignoreSignals', 'allowPartial']) {
+        assert.equal(Object.hasOwn(def.inputSchema.properties, forbidden), false, `${strictName} exposes forbidden prop ${forbidden}`);
+      }
     }
     const overrideAttempt = await alpha.callRaw('nexus_research_convergence', { override: true });
     assert.equal(overrideAttempt.error?.code, -32602);
+    const synthOverrideAttempt = await alpha.callRaw('nexus_research_synthesis', { override: true });
+    assert.equal(synthOverrideAttempt.error?.code, -32602);
+    const iterSpoofAttempt = await alpha.callRaw('nexus_research_iteration_assign', {
+      scope: 'https://alpha.example/report',
+      agent: 'worker-beta',
+    });
+    assert.equal(iterSpoofAttempt.error?.code, -32602);
 
     const spoofAttempt = await alpha.callRaw('nexus_research_claim', {
       scope: 'https://alpha.example/report',
@@ -678,15 +744,17 @@ async function runDemo() {
       researchToolCount: alphaToolDefs.length,
       spoofedAgentRpcErrorCode: spoofAttempt.error.code,
       convergenceOverrideRpcErrorCode: overrideAttempt.error.code,
+      synthesisOverrideRpcErrorCode: synthOverrideAttempt.error.code,
+      iterationSpoofRpcErrorCode: iterSpoofAttempt.error.code,
       alphaClaimed: true,
       canonicalCollisionClaimed: false,
       collisionHolder: betaCollision.envelope.result.holder,
       betaSeparateClaimed: true,
     };
     summary.stepsPassed += 1;
-    log('[4/10] 18 research tools; spoofed agent & override refused (-32602); canonical claim collision deduplicated');
+    log('[4/12] 23 research tools (9 read, 14 write); spoofed agent & override refused (-32602); canonical claim collision deduplicated');
 
-    // [5/10] Loopback FACT refusal, unbound hash refusal, bound FACT, corroboration independence, legacy parity.
+    // [5/12] Loopback FACT refusal, unbound hash refusal, bound FACT, corroboration independence, legacy parity.
     const loopbackFact = await alpha.call('nexus_research_fact', {
       scope: 'https://alpha.example/report',
       question: RESEARCH_QUESTION,
@@ -785,9 +853,9 @@ async function runDemo() {
       legacyConvergenceWrapperOmitted: true,
     };
     summary.stepsPassed += 1;
-    log('[5/10] Corroboration independence enforced; legacy ready:true matched across all 4 surfaces');
+    log('[5/12] Corroboration independence enforced; legacy ready:true matched across all 4 surfaces');
 
-    // [6/10] Dispute rejection, bounded read pagination, and Part 1 disputed restart persistence.
+    // [6/12] Dispute rejection, bounded read pagination, and Part 1 disputed restart persistence.
     const disputeCall = await gamma.call('nexus_research_dispute', {
       targetSeq: factSeq,
       text: 'Erratum gamma.example reports 72-hour settlement delay (synthetic).',
@@ -873,16 +941,16 @@ async function runDemo() {
       midRestartDigestExactMatch: true,
     };
     summary.stepsPassed += 1;
-    log(`[6/10] Dispute flipped ready:false (DISPUTED first); tight read ${tightReadBytes}B <= 512B; restart parity (${sMid.noteCount} notes)`);
+    log(`[6/12] Dispute flipped ready:false (DISPUTED first); tight read ${tightReadBytes}B <= 512B; restart parity (${sMid.noteCount} notes)`);
 
-    // Re-open writer sessions for doc revision coverage, protected signals, convergence, and resolution.
+    // Re-open writer sessions for doc revision coverage, protected signals, iterations, synthesis, convergence, and resolution.
     const alpha2 = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp', '--research', '--research-agent', 'worker-alpha'], 'worker-alpha-2', activeSessions);
     const beta2 = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp', '--research', '--research-agent', 'worker-beta'], 'worker-beta-2', activeSessions);
     const gamma2 = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp', '--research', '--research-agent', 'worker-gamma'], 'worker-gamma-2', activeSessions);
     const delta2 = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp', '--research', '--research-agent', 'worker-delta'], 'worker-delta-2', activeSessions);
     await Promise.all([alpha2.init(), beta2.init(), gamma2.init(), delta2.init()]);
 
-    // [7/10] Real MCP document revision coverage (metadata-only, CAS, unknown section, rev bump invalidation).
+    // [7/12] Real MCP document revision coverage (metadata-only, CAS, unknown section, rev bump invalidation).
     const optDoc = await alpha2.call('nexus_research_doc_add', {
       name: 'appendix-notes.md',
       text: '# Appendix (Synthetic)\nOptional synthetic note that must not block convergence.',
@@ -996,9 +1064,9 @@ async function runDemo() {
       tightCoverageBytes: tightCovBytes,
     };
     summary.stepsPassed += 1;
-    log(`[7/10] Doc revision coverage verified (no raw body, unknown section/stale CAS refused, rev 2 invalidated, tight ${tightCovBytes}B)`);
+    log(`[7/12] Doc revision coverage verified (no raw body, unknown section/stale CAS refused, rev 2 invalidated, tight ${tightCovBytes}B)`);
 
-    // [8/10] Protected signal expiry refusal + non-protected expiry + closing signal never clears dispute.
+    // [8/12] Protected signal expiry refusal + non-protected expiry + closing signal never clears dispute.
     const sigCrit = await alpha2.call('nexus_research_signal_create', {
       kind: 'KNOWLEDGE_GAP',
       severity: 'CRITICAL',
@@ -1104,9 +1172,115 @@ async function runDemo() {
       closingContradictionLeftDisputeActive: true,
     };
     summary.stepsPassed += 1;
-    log('[8/10] Protected signals refused EXPIRED (SIGNAL_TRANSITION_INVALID); STALE_FINDING expired with reason; dispute stayed active');
+    log('[8/12] Protected signals refused EXPIRED (SIGNAL_TRANSITION_INVALID); STALE_FINDING expired with reason; dispute stayed active');
 
-    // [9/10] Combined convergence gate: blocked -> ready with evidence.
+    // [9/12] Iterative research control: open, assign, duplicate rejection, carry-forward, and blocked synthesis.
+    const iterOpen1 = await alpha2.call('nexus_research_iteration_step', {
+      action: 'open',
+      expectedIteration: 0,
+      maxIterations: 4,
+      budgetUnits: 200,
+      maxNoProgress: 2,
+      questions: [ITERATION_QUESTION],
+    });
+    assert.equal(iterOpen1.isError, false, `iter open1 failed: ${JSON.stringify(iterOpen1.envelope)}`);
+    assert.equal(iterOpen1.envelope.result.iterationId, 'iter-0001');
+    assert.equal(iterOpen1.envelope.result.runState, 'OPEN');
+
+    const iterAssign1 = await alpha2.call('nexus_research_iteration_assign', {
+      scope: 'https://Source-A.Example:443/doc/?b=2&a=1',
+      question: 'Check R-101  erratum',
+      budgetReserve: 20,
+    });
+    assert.equal(iterAssign1.isError, false, `iter assign failed: ${JSON.stringify(iterAssign1.envelope)}`);
+    assert.equal(iterAssign1.envelope.result.agent, 'worker-alpha');
+    assert.equal(iterAssign1.envelope.result.iterationId, 'iter-0001');
+
+    const iterDupSame = await alpha2.call('nexus_research_iteration_assign', {
+      scope: 'https://source-a.example/doc?a=1&b=2',
+      question: 'check r-101 erratum',
+    });
+    assert.equal(iterDupSame.isError, true);
+    assert.equal(iterDupSame.envelope.error?.code, 'ITERATION_DUPLICATE_ASSIGNMENT');
+
+    const iterDupOther = await beta2.call('nexus_research_iteration_assign', {
+      scope: 'https://source-a.example/doc?a=1&b=2',
+      question: 'check r-101 erratum',
+    });
+    assert.equal(iterDupOther.isError, true);
+    assert.equal(iterDupOther.envelope.error?.code, 'ITERATION_DUPLICATE_ASSIGNMENT');
+
+    const iterStatusOpen = await beta2.call('nexus_research_iteration_status', { budgetBytes: 8192 });
+    assert.equal(iterStatusOpen.isError, false);
+    assert.equal(iterStatusOpen.envelope.result.interrupted, true);
+    assert.equal(iterStatusOpen.envelope.result.recoveryAction, 'COMPLETE_OR_CANCEL');
+    assert.deepEqual(iterStatusOpen.envelope.result.carriedForward.unresolvedQuestions, [ITERATION_QUESTION]);
+    assert(iterStatusOpen.envelope.result.carriedForward.signalSeqs.includes(critSeq));
+    assert(iterStatusOpen.envelope.result.carriedForward.criticalSignalSeqs.includes(critSeq));
+
+    const iterDone1 = await alpha2.call('nexus_research_iteration_step', {
+      action: 'complete',
+      expectedIteration: 1,
+      iterationId: 'iter-0001',
+      budgetSpend: 10,
+    });
+    assert.equal(iterDone1.isError, false, `iter complete1 failed: ${JSON.stringify(iterDone1.envelope)}`);
+    assert.equal(iterDone1.envelope.result.runState, 'BETWEEN_ITERATIONS');
+    assert.equal(iterDone1.envelope.result.stopReason, null);
+    assert.deepEqual(iterDone1.envelope.result.carriedForward.unresolvedQuestions, [ITERATION_QUESTION]);
+    assert.equal(iterDone1.envelope.result.budgetUsed, 10);
+    assert.equal(iterDone1.envelope.result.budgetRemaining, 190);
+    const snap1Hash = iterDone1.envelope.result.postSnapshot.snapshotHash;
+    assert.equal(typeof snap1Hash, 'string');
+
+    const iterOpen2 = await beta2.call('nexus_research_iteration_step', {
+      action: 'open',
+      expectedIteration: 1,
+    });
+    assert.equal(iterOpen2.isError, false, `iter open2 failed: ${JSON.stringify(iterOpen2.envelope)}`);
+    assert.equal(iterOpen2.envelope.result.iterationId, 'iter-0002');
+    assert.equal(iterOpen2.envelope.result.priorSnapshot.snapshotHash, snap1Hash);
+    assert.deepEqual(iterOpen2.envelope.result.carriedForward.unresolvedQuestions, [ITERATION_QUESTION]);
+    assert(iterOpen2.envelope.result.carriedForward.signalSeqs.includes(critSeq));
+    assert(iterOpen2.envelope.result.carriedForward.criticalSignalSeqs.includes(critSeq));
+
+    // Synthesis while blocked: disputed fact excluded from verifiedFindings, real citations only.
+    const synthBlocked = await beta2.call('nexus_research_synthesis', { budgetBytes: 16384 });
+    assert.equal(synthBlocked.isError, false, `synthesis blocked failed: ${JSON.stringify(synthBlocked.envelope)}`);
+    const sb = synthBlocked.envelope.result;
+    assert.equal(sb.readiness.ready, false);
+    assert.equal(sb.readiness.converged, false);
+    assert.equal(sb.readiness.status, 'NOT_READY');
+    assert.equal(sb.verifiedFindings.length, 0, 'disputed fact must never appear in verifiedFindings');
+    assert.equal(sb.disputes.length, 1);
+    const sbBlockerCodes = sb.remainingBlockers.map((b) => b.code);
+    assert(sbBlockerCodes.includes('DISPUTED_FACTS'), `missing DISPUTED_FACTS in ${JSON.stringify(sbBlockerCodes)}`);
+    assert(
+      sbBlockerCodes.includes('UNRESOLVED_ITERATION_QUESTIONS'),
+      `missing UNRESOLVED_ITERATION_QUESTIONS in ${JSON.stringify(sbBlockerCodes)}`,
+    );
+    for (const c of sb.citations) {
+      assert(EXPECTED_SEEDED_URLS.has(c.url), `unexpected citation URL in blocked synthesis: ${c.url}`);
+      assert.equal(c.verified, true);
+    }
+
+    summary.steps.iterationControlAndCarryForward = {
+      iter1Id: 'iter-0001',
+      iter2Id: 'iter-0002',
+      assignedAgent: iterAssign1.envelope.result.agent,
+      duplicateSameAgentCode: iterDupSame.envelope.error.code,
+      duplicateOtherAgentCode: iterDupOther.envelope.error.code,
+      interruptedDetected: true,
+      priorSnapshotMatched: true,
+      questionCarriedForward: true,
+      criticalSignalCarriedForward: true,
+      blockedSynthesisStatus: sb.readiness.status,
+      blockedSynthesisVerifiedFindings: sb.verifiedFindings.length,
+    };
+    summary.stepsPassed += 1;
+    log('[9/12] Iterations: assigned, duplicate refused (same/other agent), carried forward into iter-0002; blocked synthesis excluded disputed fact');
+
+    // [10/12] Combined convergence & synthesis gate: blocked -> ready with evidence & question closure.
     const multiBlocked = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
     const mbCodes = blockerCodes(multiBlocked.convergence);
     for (const expected of [
@@ -1115,6 +1289,7 @@ async function runDemo() {
       'MISSING_REQUIRED_EVIDENCE',
       'COVERAGE_REQUIRED_UNREAD',
       'COVERAGE_REQUIRED_UNVERIFIED',
+      'UNRESOLVED_ITERATION_QUESTIONS',
     ]) {
       assert(mbCodes.includes(expected), `missing expected blocker ${expected}: ${JSON.stringify(multiBlocked.convergence)}`);
     }
@@ -1130,7 +1305,7 @@ async function runDemo() {
       tightConv.envelope.result.blockerCount,
     );
 
-    // Clear protected signals with bound evidence -> still blocked by doc rev 2 & dispute.
+    // Clear protected signals with bound evidence -> still blocked by doc rev 2, dispute, and iteration question.
     for (const [label, seq] of [
       ['critical', critSeq],
       ['missing-evidence', missEvSeq],
@@ -1146,7 +1321,7 @@ async function runDemo() {
       await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
     }
 
-    // Verify doc rev 2 with synthetic extract + markAll -> still blocked by dispute.
+    // Verify doc rev 2 with synthetic extract + markAll -> still blocked by dispute and iteration question.
     seedSyntheticExtract(nexusHome, DOC_SPEC_URL, DOC_SPEC_V2_TEXT, false);
     const readV2 = await alpha2.call('nexus_research_doc_mark_read', {
       docId,
@@ -1156,8 +1331,11 @@ async function runDemo() {
     assert.equal(readV2.isError, false);
     assert.equal(readV2.envelope.result.readStatus, 'fully_read');
     assert.equal(readV2.envelope.result.evidenceVerified, true);
-    const onlyDispute = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
-    assert.deepEqual(blockerCodes(onlyDispute.convergence), ['DISPUTED_FACTS']);
+    const disputeAndQuestion = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
+    assert.deepEqual(
+      blockerCodes(disputeAndQuestion.convergence),
+      ['DISPUTED_FACTS', 'UNRESOLVED_ITERATION_QUESTIONS'],
+    );
 
     // Author & disputer cannot resolve the dispute (RESEARCH_NOT_INDEPENDENT).
     const resEvidence = seedSyntheticExtract(
@@ -1188,7 +1366,7 @@ async function runDemo() {
     assert.equal(disputerResTry.isError, true);
     assert.equal(disputerResTry.envelope.error?.code, 'RESEARCH_NOT_INDEPENDENT');
 
-    // Independent resolver resolves dispute -> ALL 4 surfaces converge to ready:true!
+    // Independent resolver resolves dispute -> STILL blocked solely by open iteration question!
     const resolveDispute = await delta2.call('nexus_research_resolve_dispute', {
       targetSeq: factSeq,
       disputeSeq,
@@ -1199,27 +1377,91 @@ async function runDemo() {
     });
     assert.equal(resolveDispute.isError, false);
 
+    const onlyQuestion = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
+    assert.deepEqual(blockerCodes(onlyQuestion.convergence), ['UNRESOLVED_ITERATION_QUESTIONS']);
+
+    const synthOnlyQuestion = await delta2.call('nexus_research_synthesis', { budgetBytes: 16384 });
+    assert.equal(synthOnlyQuestion.isError, false);
+    assert.equal(synthOnlyQuestion.envelope.result.readiness.ready, false);
+    assert.deepEqual(
+      synthOnlyQuestion.envelope.result.remainingBlockers.map((b) => b.code),
+      ['UNRESOLVED_ITERATION_QUESTIONS'],
+    );
+    assert.equal(synthOnlyQuestion.envelope.result.verifiedFindings.length, 1);
+
+    // Close the carried-forward iteration question with rationale -> CONVERGED & READY!
+    const iterDone2 = await delta2.call('nexus_research_iteration_step', {
+      action: 'complete',
+      expectedIteration: 2,
+      iterationId: 'iter-0002',
+      budgetSpend: 15,
+      resolvedQuestions: [ITERATION_QUESTION],
+      rationale: 'Independent delta audit resolved the R-101 erratum with bound evidence.',
+    });
+    assert.equal(iterDone2.isError, false, `iter complete2 failed: ${JSON.stringify(iterDone2.envelope)}`);
+    assert.equal(iterDone2.envelope.result.converged, true);
+    assert.equal(iterDone2.envelope.result.stopReason, 'CONVERGED');
+    assert.equal(iterDone2.envelope.result.runState, 'STOPPED');
+    assert.equal(iterDone2.envelope.result.budgetUsed, 25);
+    assert.equal(iterDone2.envelope.result.budgetRemaining, 175);
+    assert.deepEqual(iterDone2.envelope.result.carriedForward.unresolvedQuestions, []);
+
+    const stoppedOpenTry = await alpha2.call('nexus_research_iteration_step', {
+      action: 'open',
+      expectedIteration: 2,
+    });
+    assert.equal(stoppedOpenTry.isError, true);
+    assert.equal(stoppedOpenTry.envelope.error?.code, 'ITERATION_STOPPED');
+
     const converged = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, true);
     assert.equal(converged.convergence.blockerCount, 0);
     assert.equal(converged.convergence.hasExtendedEvents, true);
     assert.equal(converged.digest.disputed, 0);
     assert.equal(converged.digest.resolvedDisputes, 1);
 
+    const synthReady = await delta2.call('nexus_research_synthesis', { budgetBytes: 16384 });
+    assert.equal(synthReady.isError, false, `synthesis ready failed: ${JSON.stringify(synthReady.envelope)}`);
+    const sr = synthReady.envelope.result;
+    assert.equal(sr.readiness.ready, true);
+    assert.equal(sr.readiness.converged, true);
+    assert.equal(sr.readiness.status, 'READY');
+    assert.equal(sr.remainingBlockers.length, 0);
+    assert.equal(sr.missingInfo.length, 0);
+    assert.equal(sr.disputes.length, 0);
+    assert.equal(sr.verifiedFindings.length, 1);
+    assert.equal(sr.verifiedFindings[0].seq, factSeq);
+    assert(sr.verifiedFindings[0].citationIds.length >= 1);
+    assert(sr.citations.length >= 2);
+    for (const c of sr.citations) {
+      assert(EXPECTED_SEEDED_URLS.has(c.url), `unexpected citation URL in ready synthesis: ${c.url}`);
+      assert.equal(c.verified, true);
+    }
+    assert.equal(typeof sr.markdown, 'string');
+    assert(sr.markdown.includes('# Research Synthesis'));
+    assert(sr.markdown.includes('## Verified Findings'));
+
     const preFinalStatus = converged.status;
-    summary.steps.convergenceBlockedToReady = {
+    summary.steps.convergenceAndSynthesisReady = {
       simultaneousBlockers: mbCodes,
       firstBlockerSeverity: multiBlocked.convergence.blockers[0].severity,
       tightConvergenceBytes: tightConvBytes,
       authorResolveRefusal: authorResTry.envelope.error.code,
       disputerResolveRefusal: disputerResTry.envelope.error.code,
+      questionClosedStopReason: iterDone2.envelope.result.stopReason,
+      stoppedReopenRefusal: stoppedOpenTry.envelope.error.code,
       allFourSurfacesConverged: true,
       finalBlockerCount: 0,
       resolvedDisputes: converged.digest.resolvedDisputes,
+      readySynthesisStatus: sr.readiness.status,
+      readySynthesisVerifiedFindings: sr.verifiedFindings.length,
+      readySynthesisVerifiedCitations: sr.citations.length,
+      budgetUsed: iterDone2.envelope.result.budgetUsed,
+      budgetRemaining: iterDone2.envelope.result.budgetRemaining,
     };
     summary.stepsPassed += 1;
-    log(`[9/10] Convergence blocked->ready with evidence across all 4 surfaces (tight ${tightConvBytes}B <= 512B, 0 blockers)`);
+    log(`[10/12] Convergence & synthesis blocked->ready across all 4 surfaces (tight ${tightConvBytes}B <= 512B, 0 blockers, ${sr.citations.length} verified citations, STOPPED/CONVERGED)`);
 
-    // [10/10] Final restart persistence: converged state, doc rev 2, signals, dispute audit, cursor paging.
+    // [11/12] Final restart persistence: converged state, iterations, synthesis, doc rev 2, signals, dispute audit, cursor paging.
     await Promise.all([
       closeSession(alpha2, activeSessions),
       closeSession(beta2, activeSessions),
@@ -1266,6 +1508,19 @@ async function runDemo() {
     assert.equal(finalAudit.envelope.result.activeDisputes, 0);
     assert.equal(finalAudit.envelope.result.resolvedDisputes, 1);
 
+    const finalIter = await finalRo.call('nexus_research_iteration_status', { budgetBytes: 8192 });
+    assert.equal(finalIter.isError, false);
+    assert.equal(finalIter.envelope.result.runState, 'STOPPED');
+    assert.equal(finalIter.envelope.result.stopReason, 'CONVERGED');
+    assert.equal(finalIter.envelope.result.interrupted, false);
+    assert.deepEqual(finalIter.envelope.result.carriedForward.unresolvedQuestions, []);
+
+    const finalSynth = await finalRo.call('nexus_research_synthesis', { budgetBytes: 16384 });
+    assert.equal(finalSynth.isError, false);
+    assert.equal(finalSynth.envelope.result.readiness.ready, true);
+    assert.equal(finalSynth.envelope.result.readiness.status, 'READY');
+    assert.equal(finalSynth.envelope.result.verifiedFindings.length, 1);
+
     const seenSeqs = [];
     let cursor = 0;
     for (let guard = 0; guard < 50; guard += 1) {
@@ -1292,6 +1547,9 @@ async function runDemo() {
       pagedSeqsCount: seenSeqs.length,
       converged: true,
       ready: true,
+      iterationRunState: finalIter.envelope.result.runState,
+      iterationStopReason: finalIter.envelope.result.stopReason,
+      synthesisStatus: finalSynth.envelope.result.readiness.status,
       docRevision: 2,
       docEvidenceVerified: true,
       signalsResolved: 3,
@@ -1299,10 +1557,118 @@ async function runDemo() {
       disputeAuditResolved: 1,
     };
     summary.stepsPassed += 1;
+    log(`[11/12] Final restart verified (${finalSurfaces.status.noteCount} notes, headSeq=${finalSurfaces.status.headSeq}, STOPPED/CONVERGED, synthesis=READY, doc rev=2 verified)`);
+
+    // [12/12] Project-scoped memory: restart persistence, isolation, and hard forget (temp home only).
+    const memRootA = path.join(nexusHome, 'mem-proj-a');
+    const memRootB = path.join(nexusHome, 'mem-proj-b');
+
+    const initA = runMemoryCli(NEXUS_BIN, nexusHome, ['init', '--root', memRootA, '--project', 'proj-a']);
+    assert.equal(initA.ok, true, `memory init proj-a failed: ${JSON.stringify(initA)}`);
+    const initB = runMemoryCli(NEXUS_BIN, nexusHome, ['init', '--root', memRootB, '--project', 'proj-b']);
+    assert.equal(initB.ok, true, `memory init proj-b failed: ${JSON.stringify(initB)}`);
+
+    const memAdd = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'add',
+      '--root', memRootA,
+      '--project', 'proj-a',
+      '--scope', 'demo/r101',
+      '--kind', 'decision',
+      '--content', `Synthetic decision ${MEMORY_FORGET_SENTINEL}`,
+      '--reason', 'Demo restart isolation forget check',
+      '--source-kind', 'operator',
+      '--source-ref', 'demo:r101',
+      '--session', 'demo-sess-1',
+    ]);
+    assert.equal(memAdd.ok, true, `memory add failed: ${JSON.stringify(memAdd)}`);
+    const memId = memAdd.body.entry.id;
+    assert.equal(memAdd.body.entry.verification, 'unverified_memory');
+
+    // Fresh CLI process reads back persisted memory.
+    const memListA = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'list',
+      '--root', memRootA,
+      '--project', 'proj-a',
+      '--scope', 'demo/r101',
+    ]);
+    assert.equal(memListA.ok, true, `memory list proj-a failed: ${JSON.stringify(memListA)}`);
+    assert.equal(memListA.body.items.length, 1);
+    assert.equal(memListA.body.items[0].id, memId);
+    assert.equal(memListA.body.verification, 'unverified_memory');
+
+    // Isolation: wrong project against root A refused; root B never sees root A.
+    const memMismatch = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'list',
+      '--root', memRootA,
+      '--project', 'proj-b',
+    ]);
+    assert.equal(memMismatch.ok, false);
+    assert.equal(memMismatch.body?.error?.code, 'MEMORY_PROJECT_MISMATCH');
+
+    const memListB = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'list',
+      '--root', memRootB,
+      '--project', 'proj-b',
+    ]);
+    assert.equal(memListB.ok, true, `memory list proj-b failed: ${JSON.stringify(memListB)}`);
+    assert.equal(memListB.body.items.length, 0);
+
+    // Hard forget in proj-a scrubs content and survives restart.
+    const memForget = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'forget',
+      '--root', memRootA,
+      '--project', 'proj-a',
+      '--id', memId,
+      '--expected-revision', '1',
+    ]);
+    assert.equal(memForget.ok, true, `memory forget failed: ${JSON.stringify(memForget)}`);
+    assert.equal(memForget.body.state, 'forgotten');
+
+    const memGetAfter = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'get',
+      '--root', memRootA,
+      '--project', 'proj-a',
+      '--id', memId,
+      '--include-stale',
+    ]);
+    assert.equal(memGetAfter.ok, false);
+    assert.equal(memGetAfter.body?.error?.code, 'MEMORY_NOT_FOUND');
+
+    const memSearchAfter = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'search',
+      '--root', memRootA,
+      '--project', 'proj-a',
+      '--query', MEMORY_FORGET_SENTINEL,
+      '--include-stale',
+    ]);
+    assert.equal(memSearchAfter.ok, true, `memory search after forget failed: ${JSON.stringify(memSearchAfter)}`);
+    assert.equal(memSearchAfter.body.items.length, 0);
+
+    const memHistAfter = runMemoryCli(NEXUS_BIN, nexusHome, [
+      'history',
+      '--root', memRootA,
+      '--project', 'proj-a',
+      '--id', memId,
+    ]);
+    assert.equal(memHistAfter.ok, true, `memory history after forget failed: ${JSON.stringify(memHistAfter)}`);
+    assert.equal(JSON.stringify(memHistAfter.body).includes(MEMORY_FORGET_SENTINEL), false);
+
+    summary.steps.memoryRestartIsolationForget = {
+      tempHomeOnly: true,
+      verification: memListA.body.verification,
+      persistedAcrossRestart: true,
+      projectMismatchCode: memMismatch.body.error.code,
+      otherProjectItems: memListB.body.items.length,
+      forgetState: memForget.body.state,
+      getAfterForgetCode: memGetAfter.body.error.code,
+      searchAfterForgetItems: memSearchAfter.body.items.length,
+      sentinelLeakedInHistory: false,
+    };
+    summary.stepsPassed += 1;
     summary.elapsedMs = Date.now() - startMs;
     summary.ok = true;
 
-    log(`[10/10] Final restart verified (${finalSurfaces.status.noteCount} notes, headSeq=${finalSurfaces.status.headSeq}, converged=true, doc rev=2 verified, 3 resolved / 1 expired)`);
+    log('[12/12] Memory verified in temp home: restart persistence, project isolation (MEMORY_PROJECT_MISMATCH), hard forget scrubbed');
     if (JSON_ONLY) {
       process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     } else {

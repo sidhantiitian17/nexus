@@ -1314,6 +1314,7 @@ mod tests {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         }]);
@@ -1407,6 +1408,7 @@ mod tests {
                 dedup_key: None,
             }),
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         });
@@ -1432,6 +1434,7 @@ mod tests {
                 dedup_key: None,
             }),
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         });
@@ -1645,6 +1648,7 @@ mod tests {
                     dedup_key: None,
                 }),
                 coverage: None,
+                iteration: None,
                 prev: None,
                 mac: None,
             });

@@ -548,6 +548,7 @@ pub fn create(
                 dedup_key: Some(dedup_key.clone()),
             }),
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -681,6 +682,7 @@ pub fn update(
                 dedup_key: None,
             }),
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -1228,6 +1230,7 @@ mod tests {
                     dedup_key: None,
                 }),
                 coverage: None,
+                iteration: None,
                 prev: None,
                 mac: None,
             };

@@ -545,6 +545,119 @@ pub(crate) const RESEARCH_TOOLS: &[ResearchTool] = &[
         ],
         required: &[],
     },
+    ResearchTool {
+        name: "nexus_research_iteration_step",
+        write: true,
+        description: "Explicitly open or complete one iterative research control step with CAS \
+                      (expectedIteration), persisted caps (maxIterations, budgetUnits, \
+                      maxNoProgress), prior snapshots, carried-forward unresolved questions and \
+                      signals, code-derived stagnation detection, and deterministic stops. Never \
+                      runs an autonomous loop or browser action.",
+        props: &[
+            ("action", "string", "open | complete"),
+            (
+                "expectedIteration",
+                "integer",
+                "CAS expected iteration count (0 before iter-0001; current iteration for open/complete)",
+            ),
+            (
+                "iterationId",
+                "string",
+                "Active iteration ID (required for complete, e.g. iter-0001)",
+            ),
+            (
+                "maxIterations",
+                "integer",
+                "Max iterations cap (1..=100, default 12; initial open only)",
+            ),
+            (
+                "budgetUnits",
+                "integer",
+                "Persisted research budget units (1..=10000000, default 1000; initial open only)",
+            ),
+            (
+                "maxNoProgress",
+                "integer",
+                "Consecutive no-progress iterations before stagnation stop (1..=20, default 2; initial open only)",
+            ),
+            (
+                "budgetSpend",
+                "integer",
+                "Budget units spent by this step (default 0)",
+            ),
+            (
+                "questions",
+                "array",
+                "Unresolved questions to add and carry forward (max 16 total, open only)",
+            ),
+            (
+                "resolvedQuestions",
+                "array",
+                "Carried-forward questions closed on complete (requires rationale)",
+            ),
+            (
+                "rationale",
+                "string",
+                "Optional summary rationale (required when resolving questions; max 512 bytes)",
+            ),
+        ],
+        required: &["action", "expectedIteration"],
+    },
+    ResearchTool {
+        name: "nexus_research_iteration_assign",
+        write: true,
+        description: "Atomically assign a canonical public http(s) scope/question to the \
+                      launcher-fixed research agent in the active iteration. Refuses duplicate \
+                      assignments, active ledger claims held by another agent, and over-budget \
+                      reservations.",
+        props: &[
+            ("scope", "string", "Public http(s) URL scope"),
+            ("question", "string", "Optional research question"),
+            (
+                "budgetReserve",
+                "integer",
+                "Budget units reserved for this assignment (default 0)",
+            ),
+        ],
+        required: &["scope"],
+    },
+    ResearchTool {
+        name: "nexus_research_iteration_cancel",
+        write: true,
+        description: "Explicitly cancel the iterative research run with a mandatory reason. \
+                      Persists CANCELLED state and snapshots carried-forward signals and \
+                      questions; refuses further iteration steps or assignments.",
+        props: &[
+            ("reason", "string", "Non-empty cancellation reason (max 512 bytes)"),
+            (
+                "expectedIteration",
+                "integer",
+                "Optional CAS expected iteration count",
+            ),
+        ],
+        required: &["reason"],
+    },
+    ResearchTool {
+        name: "nexus_research_iteration_status",
+        write: false,
+        description: "Return bounded iterative research control status including active \
+                      iteration ID, interruption recovery state, prior snapshot, carried-forward \
+                      unresolved signals and questions, active assignments, persisted budget, and \
+                      deterministic stop reason.",
+        props: &[
+            (
+                "limit",
+                "integer",
+                "Max recent iteration history entries (1..=50, default 10)",
+            ),
+            (
+                "budgetBytes",
+                "integer",
+                "Serialized result byte cap (256..=65536, default 8192)",
+            ),
+        ],
+        required: &[],
+    },
 ];
 
 pub(crate) fn find_tool(name: &str) -> Option<&'static ResearchTool> {
@@ -1570,6 +1683,71 @@ fn dispatch_at(
             )?;
             synthesis_json(path, limit, budget, now)
         }
+        "nexus_research_iteration_step" => {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let questions = opt_string_vec(args, "questions")?.unwrap_or_default();
+            let resolved_questions = opt_string_vec(args, "resolvedQuestions")?.unwrap_or_default();
+            let expected_iteration = opt_u64_opt(args, "expectedIteration")?.ok_or_else(|| {
+                (
+                    "ITERATION_INVALID".to_string(),
+                    "expectedIteration is required",
+                )
+            })?;
+            crate::iterations::step(
+                path,
+                agent,
+                crate::iterations::StepRequest {
+                    action: req_str(args, "action")?,
+                    expected_iteration,
+                    iteration_id: opt_str(args, "iterationId"),
+                    max_iterations: opt_u64_opt(args, "maxIterations")?,
+                    budget_units: opt_u64_opt(args, "budgetUnits")?,
+                    max_no_progress: opt_u64_opt(args, "maxNoProgress")?,
+                    budget_spend: opt_u64(args, "budgetSpend", 0)?,
+                    questions: &questions,
+                    resolved_questions: &resolved_questions,
+                    rationale: opt_str(args, "rationale"),
+                },
+                now,
+                &stop,
+            )
+        }
+        "nexus_research_iteration_assign" => {
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            crate::iterations::assign(
+                path,
+                agent,
+                req_str(args, "scope")?,
+                opt_str(args, "question"),
+                opt_u64(args, "budgetReserve", 0)?,
+                now,
+                &stop,
+            )
+        }
+        "nexus_research_iteration_cancel" => crate::iterations::cancel(
+            path,
+            agent,
+            opt_u64_opt(args, "expectedIteration")?,
+            req_str(args, "reason")?,
+            now,
+        ),
+        "nexus_research_iteration_status" => {
+            let limit = opt_bounded_usize(
+                args,
+                "limit",
+                crate::iterations::DEFAULT_STATUS_LIMIT,
+                1,
+                crate::iterations::MAX_STATUS_LIMIT,
+            )?;
+            let budget = opt_bounded_usize(
+                args,
+                "budgetBytes",
+                crate::iterations::DEFAULT_STATUS_BUDGET_BYTES,
+                MIN_BUDGET_BYTES,
+                crate::iterations::MAX_STATUS_BUDGET_BYTES,
+            )?;
+            crate::iterations::status(path, limit, budget, now)
+        }
         _ => Err(("UNSUPPORTED_OP".to_string(), "Unknown tool")),
     }
 }
@@ -1580,7 +1758,7 @@ mod tests {
 
     #[test]
     fn schemas_never_expose_path_grant_or_agent() {
-        assert_eq!(RESEARCH_TOOLS.len(), 19);
+        assert_eq!(RESEARCH_TOOLS.len(), 23);
         for t in RESEARCH_TOOLS {
             let j = tool_json(t);
             let schema = &j["inputSchema"];

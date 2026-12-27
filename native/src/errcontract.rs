@@ -925,6 +925,46 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "refresh_coverage_and_retry",
             "Reload current document revision via nexus_research_coverage and retry with matching expectedRevision.",
         ),
+        "ITERATION_INVALID" => spec(
+            false,
+            "fix_iteration_input",
+            "Check iteration action, caps, questions, budgetSpend, budgetReserve, or rationale.",
+        ),
+        "ITERATION_NOT_FOUND" => spec(
+            false,
+            "open_iteration_first",
+            "Open an active iteration via nexus_research_iteration_step before assigning or completing.",
+        ),
+        "ITERATION_INTERRUPTED" => spec(
+            false,
+            "recover_interrupted_iteration",
+            "An iteration is already open; inspect nexus_research_iteration_status and explicitly complete or cancel it.",
+        ),
+        "ITERATION_STOPPED" => spec(
+            false,
+            "start_new_research_home",
+            "The iterative research run has already reached a deterministic stop or cancellation state.",
+        ),
+        "ITERATION_CONFLICT" => spec(
+            true,
+            "refresh_iteration_and_retry",
+            "Reload nexus_research_iteration_status and retry with matching expectedIteration and iterationId.",
+        ),
+        "ITERATION_DUPLICATE_ASSIGNMENT" => spec(
+            false,
+            "skip_duplicate_assignment",
+            "That canonical scope/question is already assigned in this iteration or claimed by another agent.",
+        ),
+        "ITERATION_BUDGET_EXHAUSTED" => spec(
+            false,
+            "stop_or_reconcile_budget",
+            "Requested spend or reservation exceeds the persisted research budget.",
+        ),
+        "ITERATION_CANCELLED" => spec(
+            false,
+            "respect_cancellation",
+            "Cooperative worker cancellation was requested; no iteration mutation was committed.",
+        ),
         _ => return None,
     })
 }

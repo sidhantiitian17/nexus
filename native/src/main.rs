@@ -29,6 +29,7 @@ mod gym_sim;
 mod human_approval;
 mod ide;
 mod ir;
+mod iterations;
 mod latency;
 mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch

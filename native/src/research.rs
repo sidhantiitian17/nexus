@@ -589,6 +589,7 @@ mod tests {
             corroboration_seq: None,
             signal: None,
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         }

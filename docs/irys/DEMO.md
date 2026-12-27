@@ -10,7 +10,7 @@ resolutions, and audit records used by this script are **explicitly labeled
 synthetic local fixtures** (`SYNTHETIC FIXTURE` / `SYNTHETIC_TEST_EVIDENCE`).
 Chrome runs strictly with its native sandbox enabled.
 
-## What It Verifies (10/10 Steps)
+## What It Verifies (12/12 Steps)
 
 1. **Sandboxed browser extraction & loopback refusal** (retained Part 1 check):
    - Creates an isolated `0700` temp `NEXUS_HOME` (also `HOME`), removed on exit.
@@ -32,22 +32,26 @@ Chrome runs strictly with its native sandbox enabled.
      `extracts.jsonl` `0600`) under the four public-shaped `.example` URLs.
    - Additional synthetic document, signal-resolution, and dispute-resolution
      extracts are seeded only at the step where each is tested.
-3. **Read-only MCP session (7 read tools)**:
-   - `--mcp --research` exposes exactly 7 read tools:
+3. **Read-only MCP session (9 read tools)**:
+   - `--mcp --research` exposes exactly 9 read tools:
      `nexus_research_convergence`, `nexus_research_coverage`,
      `nexus_research_digest`, `nexus_research_dispute_audit`,
-     `nexus_research_read`, `nexus_research_signal_list`,
-     `nexus_research_status`.
+     `nexus_research_iteration_status`, `nexus_research_read`,
+     `nexus_research_signal_list`, `nexus_research_status`,
+     `nexus_research_synthesis`.
    - Verifies write families (`nexus_research_claim`, `nexus_research_doc_add`,
-     `nexus_research_signal_create`, `nexus_research_resolve_dispute`) are
-     refused with `RESEARCH_AGENT_REQUIRED`.
-4. **Pinned writers (18 research tools), spoof/override rejection & claim collision**:
+     `nexus_research_signal_create`, `nexus_research_resolve_dispute`,
+     `nexus_research_iteration_step`) are refused with `RESEARCH_AGENT_REQUIRED`.
+4. **Pinned writers (23 research tools), spoof/override rejection & claim collision**:
    - `--mcp --research --research-agent <id>` (`worker-alpha`, `worker-beta`,
-     `worker-gamma`, `worker-delta`) exposes 18 research tools.
-   - Verifies `nexus_research_convergence` has `additionalProperties: false`,
-     exposes no `score`/`override`/`agent`/`path` fields, and rejects
-     `override: true` with JSON-RPC `-32602`.
-   - Verifies spoofed `agent` on `nexus_research_claim` fails with `-32602`.
+     `worker-gamma`, `worker-delta`) exposes 23 research tools (9 read, 14 write).
+   - Verifies `nexus_research_convergence`, `nexus_research_synthesis`, and all
+     4 `nexus_research_iteration_*` tools have `additionalProperties: false` and
+     expose no `agent`/`path`/`ledgerPath`/`grant`/`bundle`/`op`/`id`/`score`/
+     `override`/`ignoreSignals`/`allowPartial` fields.
+   - Rejects `override: true` on `nexus_research_convergence` and
+     `nexus_research_synthesis`, and spoofed `agent` on `nexus_research_claim`
+     and `nexus_research_iteration_assign`, with JSON-RPC `-32602`.
    - Verifies canonical scope claim collision (`ALPHA.example/report/` returns
      `claimed: false`, `holder: "worker-alpha"`).
 5. **Evidence-bound `FACT`, corroboration independence & legacy parity**:
@@ -101,30 +105,71 @@ Chrome runs strictly with its native sandbox enabled.
      `EXPIRED`.
    - Resolves `CONTRADICTION/HIGH` referencing the disputed `FACT` with bound
      evidence and confirms `digest.disputed === 1` and `ready === false`.
-9. **Convergence blocked to ready with evidence**:
-   - Verifies all 4 surfaces agree `ready/converged: false` under simultaneous
-     blockers (`DISPUTED_FACTS`, `CRITICAL_SIGNAL`,
-     `MISSING_REQUIRED_EVIDENCE`, `COVERAGE_REQUIRED_UNVERIFIED`,
-     `COVERAGE_REQUIRED_UNREAD`, `UNRESOLVED_TASK`), with `CRITICAL` ranked
-     first and tight `nexus_research_convergence` (`budgetBytes: 512`) staying
-     `<= 512` bytes (`329` bytes, `returned + omitted === blockerCount`).
-   - Resolves protected signals with bound evidence, seeds extract and marks
-     all read for doc rev 2, and confirms only `DISPUTED_FACTS` remains.
-   - Rejects dispute resolution by the `FACT` author (`worker-alpha`) and
-     disputer (`worker-gamma`) with `RESEARCH_NOT_INDEPENDENT`.
-   - Resolves the dispute via independent `worker-delta` with bound
-     independent evidence and existing independent corroboration; all 4
-     surfaces reach `converged/ready: true` (`blockerCount: 0`,
-     `resolvedDisputes: 1`).
-10. **Final restart persistence (converged ready state)**:
+9. **Iterative research control, assignment, duplicate rejection, carry-forward & blocked synthesis**:
+   - Opens `iter-0001` (`expectedIteration: 0`, `maxIterations: 4`,
+     `budgetUnits: 200`, `maxNoProgress: 2`, unresolved question
+     `Verify R-101 erratum resolution`).
+   - Successfully assigns a canonical scope/question to `worker-alpha`
+     (`budgetReserve: 20`), then verifies duplicate assignment rejection
+     (`ITERATION_DUPLICATE_ASSIGNMENT`) for both `worker-alpha` and
+     `worker-beta` using normalized URL/question casing and query order.
+   - Verifies `nexus_research_iteration_status` reports `interrupted: true`,
+     `recoveryAction: "COMPLETE_OR_CANCEL"`, and carried-forward unresolved
+     question and live critical signal.
+   - Completes `iter-0001` (`budgetSpend: 10`) without closing the question
+     and opens `iter-0002`, confirming `priorSnapshot.snapshotHash` parity and
+     carried-forward unresolved question + critical signal.
+   - Calls `nexus_research_synthesis` while blocked: asserts
+     `readiness.status === "NOT_READY"`, `verifiedFindings` is empty (disputed
+     fact never promoted), `disputes.length === 1`, `remainingBlockers`
+     includes `DISPUTED_FACTS` and `UNRESOLVED_ITERATION_QUESTIONS`, and all
+     citations are real verified `.example` URLs.
+10. **Convergence & synthesis blocked to ready with verified citations & question closure**:
+    - Verifies all 4 surfaces agree `ready/converged: false` under simultaneous
+      blockers (`DISPUTED_FACTS`, `CRITICAL_SIGNAL`,
+      `MISSING_REQUIRED_EVIDENCE`, `COVERAGE_REQUIRED_UNVERIFIED`,
+      `COVERAGE_REQUIRED_UNREAD`, `UNRESOLVED_TASK`,
+      `UNRESOLVED_ITERATION_QUESTIONS`), with `CRITICAL` ranked first and tight
+      `nexus_research_convergence` (`budgetBytes: 512`) staying `<= 512` bytes
+      (`329` bytes, `returned + omitted === blockerCount`).
+    - Resolves protected signals with bound evidence and verifies doc rev 2;
+      confirms `DISPUTED_FACTS` and `UNRESOLVED_ITERATION_QUESTIONS` remain.
+    - Rejects dispute resolution by the `FACT` author (`worker-alpha`) and
+      disputer (`worker-gamma`) with `RESEARCH_NOT_INDEPENDENT`.
+    - Resolves the dispute via independent `worker-delta`; confirms convergence
+      and synthesis remain blocked solely by `UNRESOLVED_ITERATION_QUESTIONS`
+      while `verifiedFindings` now contains the resolved fact.
+    - Closes `iter-0002` (`budgetSpend: 15`, `resolvedQuestions`, rationale):
+      asserts `runState: "STOPPED"`, `stopReason: "CONVERGED"`,
+      `budgetUsed: 25`, `budgetRemaining: 175`, and `open` after stop refused
+      with `ITERATION_STOPPED`.
+    - All 4 surfaces reach `converged/ready: true` (`blockerCount: 0`,
+      `resolvedDisputes: 1`), and `nexus_research_synthesis` reports
+      `status: "READY"`, `verifiedFindings: 1`, `2` verified citations (real
+      seeded `.example` URLs only), `0` disputes/missingInfo/blockers, and
+      Markdown headings `# Research Synthesis` and `## Verified Findings`.
+11. **Final restart persistence (converged ready state)**:
     - Closes all writer processes, opens a fresh read-only `--mcp --research`
       process, and confirms parity across `convergence` (`converged: true`,
       `blockerCount: 0`, `hasExtendedEvents: true`), `digest`
-      (`resolvedDisputes: 1`), `status` (`23` notes, `headSeq: 23`),
+      (`resolvedDisputes: 1`), `status` (`28` notes, `headSeq: 28`),
+      `iteration_status` (`STOPPED`/`CONVERGED`, `interrupted: false`, zero
+      unresolved questions), `synthesis` (`READY`, `1` verified finding),
       `coverage` (doc rev `2`, `fully_read`, `evidenceVerified: true`),
       `signal_list` (`3` `RESOLVED`, `1` `EXPIRED`, `0` open/acknowledged),
       `dispute_audit` (`1` total, `0` active, `1` resolved), CLI
-      `nexus ledger digest` (`ready: true`), and cursor-paged `read` (`23/23`).
+      `nexus ledger digest` (`ready: true`), and cursor-paged `read` (`28/28`).
+12. **Project-scoped `nexus memory` restart, isolation & hard forget (temp home only)**:
+    - Initializes isolated stores `<NEXUS_HOME>/mem-proj-a` (`proj-a`) and
+      `<NEXUS_HOME>/mem-proj-b` (`proj-b`).
+    - Adds a synthetic decision in `proj-a` containing a sentinel token and
+      reads it back in a fresh CLI process (`verification: "unverified_memory"`).
+    - Verifies isolation: querying `mem-proj-a` with `--project proj-b` fails
+      with `MEMORY_PROJECT_MISMATCH`; listing `mem-proj-b` returns `0` items.
+    - Runs hard `forget` (`--expected-revision 1`) in `proj-a` and confirms in
+      fresh CLI processes that `get --include-stale` returns
+      `MEMORY_NOT_FOUND`, `search --include-stale` returns `0` items, and
+      `history` does not contain the forgotten sentinel.
 
 ## Exact Run Instructions
 
@@ -149,15 +194,15 @@ done
 
 Environment: host with Chrome sandbox enabled, normal non-root permissions,
 `umask 022`, Node `v24.22.3`, Chrome `156.0.8078.47`, `CARGO_BUILD_JOBS=1`,
-locked debug binary `native/target/debug/nexus` (built offline in `1m 45s`,
+locked debug binary `native/target/debug/nexus` (built offline in `42.55s`,
 exit `0`). Timings below are raw elapsed wall-clock measurements only; no
 speed claims are made.
 
 | Run | Mode | Exit | Pass Count | Elapsed | Mid / Final Notes | Tight Read / Coverage / Convergence | Final State |
 | --- | --- | ---: | --- | ---: | --- | --- | --- |
-| 1 | `--json` | 0 | `10/10` | `1678 ms` | `7/7` / `23/23` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `converged: true`, `resolvedDisputes: 1` |
-| 2 | `--json` | 0 | `10/10` | `1645 ms` | `7/7` / `23/23` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `converged: true`, `resolvedDisputes: 1` |
-| 3 | `--json` | 0 | `10/10` | `1553 ms` | `7/7` / `23/23` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `converged: true`, `resolvedDisputes: 1` |
+| 1 | `--json` | 0 | `12/12` | `2097 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
+| 2 | `--json` | 0 | `12/12` | `1688 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
+| 3 | `--json` | 0 | `12/12` | `1772 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
 
 ## Limitations
 
@@ -178,4 +223,5 @@ speed claims are made.
   `STATE-AUTH-01` (`state.key` at `0600` beside `ledger.jsonl`) and local
   POSIX `flock`.
 - **Related docs**: [DOCUMENT_COVERAGE.md](DOCUMENT_COVERAGE.md),
-  [SIGNALS.md](../SIGNALS.md), and [CONVERGENCE.md](../CONVERGENCE.md).
+  [SIGNALS.md](../SIGNALS.md), [CONVERGENCE.md](../CONVERGENCE.md),
+  [ITERATIONS.md](../ITERATIONS.md), and [memory.md](memory.md).
