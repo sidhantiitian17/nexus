@@ -23,31 +23,72 @@ recorded in the same decision step log when that is switched on).
   deadline_compile deadline_run deadline_arm deadline_status deadline_cancel
   consent_preview consent_send consent_arm consent_hold consent_held
   consent_release consent_deny`.
-- Optional research MCP tools (opt-in only, hidden by default): pass
-  `--research` with `--mcp` to expose read-only tools (`nexus_research_read`,
-  `nexus_research_digest`, `nexus_research_status`). Add
-  `--research-agent <id>` at launch to also enable write tools
-  (`nexus_research_claim`, `nexus_research_release`, `nexus_research_note`,
+- Optional research MCP tools (opt-in only, hidden by default; **23 tools: 9
+  read, 14 write**): default `--mcp` exposes zero `nexus_research_*` tools
+  (`UNSUPPORTED_OP`). Pass `--research` with `--mcp` to expose the **9
+  read-only tools**: `nexus_research_read`, `nexus_research_digest`,
+  `nexus_research_status`, `nexus_research_signal_list`,
+  `nexus_research_dispute_audit`, `nexus_research_coverage`,
+  `nexus_research_convergence`, `nexus_research_synthesis`, and
+  `nexus_research_iteration_status`. Add `--research-agent <id>` at launch to
+  pin writer identity and also enable the **14 write tools**:
+  `nexus_research_claim`, `nexus_research_release`, `nexus_research_note`,
   `nexus_research_fact`, `nexus_research_corroborate`,
-  `nexus_research_dispute`). Compared with the `nexus ledger` CLI, the MCP
-  face pins writer identity at launch, adds bounded read paging
-  (`nexus_research_read`) and a bounded status summary
-  (`nexus_research_status`), and shares the same locked ledger. Write tools
-  never accept an `agent` argument, and no research tool accepts `path`,
-  `ledgerPath`, `grant`, `bundle`, `op`, or `id`. Current real-binary tests
-  seed synthetic `.example` extracts because loopback citations are refused
-  and no extract-registration CLI exists; no cross-envelope payload or
-  cold-vs-warm latency percentages are claimed. On the host with Chrome's
-  sandbox enabled (`umask 022`, Node `v24.22.3`, Chrome `156.0.8078.47`,
-  `RUST_TEST_THREADS=1`), `engine::sends_tests::no_page_action_places_an_order`
-  passed `3/3` in isolation and full `bash scripts/gate.sh` passed all stages
-  (`reports/baseline-logs/host-serial.log`; `bin nexus` `1360/0/8`,
-  `research_mcp` `8/8`, `node unit` `57/57`, `node e2e` `2/2`, `node worker`
-  `30/30`, replay controls pass). A prior parallel host run without
-  `RUST_TEST_THREADS=1` (`reports/baseline-logs/research-mcp-host.log`) hit
-  an intermittent failure in `no_page_action_places_an_order` (`press Enter`
-  on `#xhr`: neither refused nor reported), which remains unfixed. See
-  `docs/RESEARCH.md` for full verified counts and sandbox limits.
+  `nexus_research_dispute`, `nexus_research_signal_create`,
+  `nexus_research_signal_update`, `nexus_research_resolve_dispute`,
+  `nexus_research_doc_add`, `nexus_research_doc_mark_read`,
+  `nexus_research_iteration_step`, `nexus_research_iteration_assign`, and
+  `nexus_research_iteration_cancel`. Every tool enforces
+  `additionalProperties: false`; write tools never accept an `agent` argument
+  (JSON-RPC `-32602`), and no research tool accepts `path`, `ledgerPath`,
+  `grant`, `bundle`, `op`, `id`, `score`, `override`, `ignoreSignals`, or
+  `allowPartial`. Compared with the `nexus ledger` CLI, MCP pins writer
+  identity at launch, adds bounded read paging (`nexus_research_read`),
+  status/coverage/convergence/synthesis/iteration views, and shares the same
+  locked `STATE-AUTH-01` ledger (`flock` + HMAC chain):
+  - **Document coverage**: versioned metadata-only registration (raw body never
+    persisted), per-agent section reads, revision-bump invalidation, CAS checks,
+    and separate extract verification
+    ([docs/irys/DOCUMENT_COVERAGE.md](docs/irys/DOCUMENT_COVERAGE.md)).
+  - **Signals & dispute resolution**: structured signals where protected
+    blockers (`CRITICAL`, `MISSING_EVIDENCE`, `MISSING_CITATION`, `HIGH`
+    `CONTRADICTION`/`SOURCE_CONFLICT`) refuse `EXPIRED` and require
+    evidence-backed `RESOLVED`; explicit independent dispute resolution with
+    immutable audit history ([docs/SIGNALS.md](docs/SIGNALS.md)).
+  - **Convergence gate**: unified hard readiness gate across CLI
+    `nexus ledger digest` and MCP `digest`/`status`/`convergence` with no
+    scoring override ([docs/CONVERGENCE.md](docs/CONVERGENCE.md)).
+  - **Synthesis**: deterministic, bounded, read-only JSON + escaped Markdown
+    synthesis (`nexus_research_synthesis`) with real verified citations only;
+    disputed/unconfirmed/unverified facts stay excluded from
+    `verifiedFindings` ([docs/SYNTHESIS.md](docs/SYNTHESIS.md)).
+  - **Iterations**: explicit CAS-guarded `open`/`complete`/`assign`/`cancel`
+    steps (no autonomous loop or background thread), duplicate assignment
+    rejection, carry-forward of unresolved signals and questions, interruption
+    recovery, and deterministic stops (`CONVERGED`, exhaustion, stagnation,
+    `CANCELLED`) ([docs/ITERATIONS.md](docs/ITERATIONS.md)).
+  - **Visualization (CLI-only, read-only)**: `nexus ledger visualize --format
+    json|markdown|mermaid|html` writes bounded, deterministic, sanitized output
+    to stdout only with zero disk writes, no scripts, and no active links
+    ([docs/VISUALIZATION.md](docs/VISUALIZATION.md)).
+  - **Memory (experimental CLI-only, separate from ledger)**: `nexus memory`
+    provides operator-root project-isolated storage (`--root`, `--project`,
+    `unverified_memory`, hard `forget` scrubbing) with zero MCP exposure and no
+    reads/writes to `ledger.jsonl` ([docs/irys/memory.md](docs/irys/memory.md),
+    [docs/irys/MEMORY_INTEGRATION.md](docs/irys/MEMORY_INTEGRATION.md)).
+  - **End-to-end demo & limits**: repeatable offline synthetic demo
+    ([docs/irys/DEMO.md](docs/irys/DEMO.md), [scripts/irys-demo.mjs](scripts/irys-demo.mjs))
+    verifies `13/13` steps on host sandboxed Chrome (`3x` consecutive runs).
+    Limitations: loopback citations are refused by `ledger::evidence_ok` and
+    no extract-registration CLI exists (tests/demo seed explicitly labeled
+    `SYNTHETIC_TEST_EVIDENCE` `.example` extracts); extract hashes prove
+    recorded provenance rather than semantic entailment; HTML visualization is
+    static-only (no JS/interactive pan-zoom/active links); `activeClaims` is
+    point-in-time; memory is CLI-only with escaped `LIKE` search and scrubs
+    SQLite/WAL only; `STATE-AUTH-01` uses a same-UID `0600` key and local
+    `flock`; outer container sandboxes blocking user namespaces cannot launch
+    sandboxed Chrome. See [docs/RESEARCH.md](docs/RESEARCH.md) for current
+    verification counts and details.
 - Consent approval is **human-only** on every face, JSONL included:
   `consent_approve` answers `CONSENT_HUMAN_ONLY` and is never executed. The
   person approves with a root command that asks for their password
@@ -73,18 +114,6 @@ recorded in the same decision step log when that is switched on).
 - Tool results: `content[0].text` is the compact JSONL reply; `isError` is true
   when the reply has `ok:false`. Protocol errors carry the Nexus error contract
   (`code`, `message`, `retryable`, `details.nextStep`) in `error.data`.
-- Opt-in research MCP (`--mcp --research [--research-agent <id>]`, 18 tools:
-  7 read, 11 write) also exposes structured signals with protected-blocker
-  expiry refusal (`CRITICAL` signals, `MISSING_EVIDENCE`, `MISSING_CITATION`,
-  and `HIGH` `CONTRADICTION`/`SOURCE_CONFLICT` reject `EXPIRED` and require
-  evidence-backed `RESOLVED`), explicit dispute resolution
-  ([docs/SIGNALS.md](docs/SIGNALS.md)), versioned per-agent document coverage
-  (`nexus_research_doc_add`, `nexus_research_doc_mark_read`,
-  `nexus_research_coverage`;
-  [docs/irys/DOCUMENT_COVERAGE.md](docs/irys/DOCUMENT_COVERAGE.md)), and the
-  unified Section 9 hard convergence gate (`nexus_research_convergence`;
-  [docs/CONVERGENCE.md](docs/CONVERGENCE.md)) on the authenticated swarm
-  ledger. End-to-end synthetic demo: [docs/irys/DEMO.md](docs/irys/DEMO.md).
 - Input lines are capped at 1 MiB; an oversize line gets an error and the stream
   keeps going. Tool replies use the same 512 KiB cap as JSONL output: an
   oversize reply becomes `isError: true` with `OUTPUT_TOO_LARGE`, never a

@@ -2,7 +2,8 @@
 // IRYS / Nexus combined hackathon demo (Part 1 + Docs + Signals + Convergence + Iterations + Synthesis + Memory).
 //
 // Demonstrates against the combined `nexus` binary over stdio MCP (plus CLI
-// `nexus ledger digest` parity and CLI `nexus memory`):
+// `nexus ledger digest`, read-only `nexus ledger visualize`, and CLI
+// `nexus memory`):
 //   1. Isolated temporary NEXUS_HOME (0700) cleaned up on exit.
 //   2. Deterministic synthetic local fixtures for multiple independent
 //      .example sources served strictly on 127.0.0.1:0 (zero network access).
@@ -43,7 +44,11 @@
 //      disputed fact excluded from verifiedFindings, independent explicit
 //      dispute resolution with immutable audit history, and final restart
 //      persistence verified in a fresh read-only process.
-//  10. Project-scoped `nexus memory` restart persistence, project isolation
+//  10. Read-only `nexus ledger visualize --format json|markdown|mermaid|html`
+//      CLI across all 4 formats after readiness: byte-for-byte deterministic
+//      repeated exports (3x per format), strict byte budgets, HTML/Mermaid
+//      safety checks (no scripts/active links/directives), and zero disk writes.
+//  11. Project-scoped `nexus memory` restart persistence, project isolation
 //      (MEMORY_PROJECT_MISMATCH + separate store isolation), and hard forget
 //      scrubbing verified in fresh CLI processes inside temporary storage only.
 //
@@ -303,6 +308,44 @@ function cliDigest(binPath, nexusHome, budgetBytes = 8192) {
   return parsed.result;
 }
 
+function dirSnapshot(dir) {
+  const entries = [];
+  if (!fs.existsSync(dir)) return entries;
+  for (const name of fs.readdirSync(dir).sort()) {
+    const full = path.join(dir, name);
+    const st = fs.lstatSync(full);
+    if (st.isDirectory()) {
+      for (const sub of dirSnapshot(full)) {
+        entries.push([`${name}/${sub[0]}`, sub[1]]);
+      }
+    } else if (st.isFile()) {
+      entries.push([name, fs.readFileSync(full).toString('hex')]);
+    }
+  }
+  return entries;
+}
+
+function runVisualizeCli(binPath, nexusHome, format) {
+  const res = spawnSync(binPath, ['ledger', 'visualize', '--format', format], {
+    env: {
+      ...process.env,
+      NEXUS_HOME: nexusHome,
+      HOME: nexusHome,
+      NO_COLOR: '1',
+    },
+    encoding: null,
+    timeout: 15_000,
+    maxBuffer: 1024 * 1024,
+  });
+  assert.equal(res.error, undefined, `nexus ledger visualize (${format}) spawn error: ${res.error}`);
+  assert.equal(
+    res.status,
+    0,
+    `nexus ledger visualize (${format}) failed (status=${res.status}): ${res.stderr?.toString('utf8') || ''}`,
+  );
+  return res.stdout;
+}
+
 function runMemoryCli(binPath, nexusHome, args) {
   const res = spawnSync(binPath, ['memory', ...args], {
     env: {
@@ -520,12 +563,12 @@ async function runDemo() {
     syntheticFixtures: true,
     syntheticSeededEvidence: true,
     stepsPassed: 0,
-    stepsTotal: 12,
+    stepsTotal: 13,
     steps: {},
   };
 
   try {
-    log('=== Nexus Combined IRYS Demo (Part 1 + Docs + Signals + Convergence + Iterations + Synthesis + Memory) ===');
+    log('=== Nexus Combined IRYS Demo (Part 1 + Docs + Signals + Convergence + Iterations + Synthesis + Visualize + Memory) ===');
     log(`Binary: ${summary.binaryPath} | Node: ${summary.nodeVersion} | Isolated NEXUS_HOME (0700)`);
     log('Local synthetic fixtures served on 127.0.0.1 ephemeral port (zero external requests)');
 
@@ -581,7 +624,7 @@ async function runDemo() {
       defaultMcpStatusCode: defCall.envelope.error.code,
     };
     summary.stepsPassed += 1;
-    log('[1/12] Sandboxed Chrome extracted 4/4 synthetic local fixtures; loopback evidenceRecorded=false');
+    log('[1/13] Sandboxed Chrome extracted 4/4 synthetic local fixtures; loopback evidenceRecorded=false');
 
     // [2/12] Seed clearly labeled SYNTHETIC_TEST_EVIDENCE for the 4 extracted .example fixtures.
     const seeded = {};
@@ -598,7 +641,7 @@ async function runDemo() {
       chainFormat: 'STATE-AUTH-01 HMAC-SHA256 (state.key 0600, extracts.jsonl 0600)',
     };
     summary.stepsPassed += 1;
-    log('[2/12] SYNTHETIC_TEST_EVIDENCE seeded into extracts.jsonl (STATE-AUTH-01) for 4 .example fixtures');
+    log('[2/13] SYNTHETIC_TEST_EVIDENCE seeded into extracts.jsonl (STATE-AUTH-01) for 4 .example fixtures');
 
     // [3/12] Read-only MCP session exposes 9 read tools and refuses writes.
     const ro = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp', '--research'], 'readonly', activeSessions);
@@ -647,7 +690,7 @@ async function runDemo() {
       writeRefusals,
     };
     summary.stepsPassed += 1;
-    log('[3/12] Read-only --mcp --research exposed 9 read tools; 5 write families refused (RESEARCH_AGENT_REQUIRED)');
+    log('[3/13] Read-only --mcp --research exposed 9 read tools; 5 write families refused (RESEARCH_AGENT_REQUIRED)');
 
     // [4/12] Pinned writer MCP sessions (23 tools), spoofed-agent & unknown-arg rejections, claim collision.
     const alpha = spawnMcp(
@@ -752,7 +795,7 @@ async function runDemo() {
       betaSeparateClaimed: true,
     };
     summary.stepsPassed += 1;
-    log('[4/12] 23 research tools (9 read, 14 write); spoofed agent & override refused (-32602); canonical claim collision deduplicated');
+    log('[4/13] 23 research tools (9 read, 14 write); spoofed agent & override refused (-32602); canonical claim collision deduplicated');
 
     // [5/12] Loopback FACT refusal, unbound hash refusal, bound FACT, corroboration independence, legacy parity.
     const loopbackFact = await alpha.call('nexus_research_fact', {
@@ -853,7 +896,7 @@ async function runDemo() {
       legacyConvergenceWrapperOmitted: true,
     };
     summary.stepsPassed += 1;
-    log('[5/12] Corroboration independence enforced; legacy ready:true matched across all 4 surfaces');
+    log('[5/13] Corroboration independence enforced; legacy ready:true matched across all 4 surfaces');
 
     // [6/12] Dispute rejection, bounded read pagination, and Part 1 disputed restart persistence.
     const disputeCall = await gamma.call('nexus_research_dispute', {
@@ -941,7 +984,7 @@ async function runDemo() {
       midRestartDigestExactMatch: true,
     };
     summary.stepsPassed += 1;
-    log(`[6/12] Dispute flipped ready:false (DISPUTED first); tight read ${tightReadBytes}B <= 512B; restart parity (${sMid.noteCount} notes)`);
+    log(`[6/13] Dispute flipped ready:false (DISPUTED first); tight read ${tightReadBytes}B <= 512B; restart parity (${sMid.noteCount} notes)`);
 
     // Re-open writer sessions for doc revision coverage, protected signals, iterations, synthesis, convergence, and resolution.
     const alpha2 = spawnMcp(NEXUS_BIN, nexusHome, ['--mcp', '--research', '--research-agent', 'worker-alpha'], 'worker-alpha-2', activeSessions);
@@ -1064,7 +1107,7 @@ async function runDemo() {
       tightCoverageBytes: tightCovBytes,
     };
     summary.stepsPassed += 1;
-    log(`[7/12] Doc revision coverage verified (no raw body, unknown section/stale CAS refused, rev 2 invalidated, tight ${tightCovBytes}B)`);
+    log(`[7/13] Doc revision coverage verified (no raw body, unknown section/stale CAS refused, rev 2 invalidated, tight ${tightCovBytes}B)`);
 
     // [8/12] Protected signal expiry refusal + non-protected expiry + closing signal never clears dispute.
     const sigCrit = await alpha2.call('nexus_research_signal_create', {
@@ -1172,7 +1215,7 @@ async function runDemo() {
       closingContradictionLeftDisputeActive: true,
     };
     summary.stepsPassed += 1;
-    log('[8/12] Protected signals refused EXPIRED (SIGNAL_TRANSITION_INVALID); STALE_FINDING expired with reason; dispute stayed active');
+    log('[8/13] Protected signals refused EXPIRED (SIGNAL_TRANSITION_INVALID); STALE_FINDING expired with reason; dispute stayed active');
 
     // [9/12] Iterative research control: open, assign, duplicate rejection, carry-forward, and blocked synthesis.
     const iterOpen1 = await alpha2.call('nexus_research_iteration_step', {
@@ -1278,7 +1321,7 @@ async function runDemo() {
       blockedSynthesisVerifiedFindings: sb.verifiedFindings.length,
     };
     summary.stepsPassed += 1;
-    log('[9/12] Iterations: assigned, duplicate refused (same/other agent), carried forward into iter-0002; blocked synthesis excluded disputed fact');
+    log('[9/13] Iterations: assigned, duplicate refused (same/other agent), carried forward into iter-0002; blocked synthesis excluded disputed fact');
 
     // [10/12] Combined convergence & synthesis gate: blocked -> ready with evidence & question closure.
     const multiBlocked = await assertAllSurfacesAgree(NEXUS_BIN, nexusHome, delta2, false);
@@ -1459,7 +1502,7 @@ async function runDemo() {
       budgetRemaining: iterDone2.envelope.result.budgetRemaining,
     };
     summary.stepsPassed += 1;
-    log(`[10/12] Convergence & synthesis blocked->ready across all 4 surfaces (tight ${tightConvBytes}B <= 512B, 0 blockers, ${sr.citations.length} verified citations, STOPPED/CONVERGED)`);
+    log(`[10/13] Convergence & synthesis blocked->ready across all 4 surfaces (tight ${tightConvBytes}B <= 512B, 0 blockers, ${sr.citations.length} verified citations, STOPPED/CONVERGED)`);
 
     // [11/12] Final restart persistence: converged state, iterations, synthesis, doc rev 2, signals, dispute audit, cursor paging.
     await Promise.all([
@@ -1557,9 +1600,101 @@ async function runDemo() {
       disputeAuditResolved: 1,
     };
     summary.stepsPassed += 1;
-    log(`[11/12] Final restart verified (${finalSurfaces.status.noteCount} notes, headSeq=${finalSurfaces.status.headSeq}, STOPPED/CONVERGED, synthesis=READY, doc rev=2 verified)`);
+    log(`[11/13] Final restart verified (${finalSurfaces.status.noteCount} notes, headSeq=${finalSurfaces.status.headSeq}, STOPPED/CONVERGED, synthesis=READY, doc rev=2 verified)`);
 
-    // [12/12] Project-scoped memory: restart persistence, isolation, and hard forget (temp home only).
+    // [12/13] Read-only `nexus ledger visualize` CLI across all 4 formats after readiness.
+    const vizFormats = ['json', 'markdown', 'mermaid', 'html'];
+    const vizBefore = dirSnapshot(nexusHome);
+    const vizSizes = {};
+    for (const fmt of vizFormats) {
+      const runs = [];
+      for (let r = 0; r < 3; r += 1) {
+        runs.push(runVisualizeCli(NEXUS_BIN, nexusHome, fmt));
+      }
+      assert.equal(Buffer.compare(runs[0], runs[1]), 0, `visualize ${fmt} run 1 != run 2`);
+      assert.equal(Buffer.compare(runs[1], runs[2]), 0, `visualize ${fmt} run 2 != run 3`);
+      assert(runs[0].length > 0, `visualize ${fmt} output empty`);
+      assert(runs[0].length <= 32 * 1024, `visualize ${fmt} exceeded default 32 KiB budget: ${runs[0].length}`);
+      const text = runs[0].toString('utf8');
+      assert.equal(text.includes(DOC_SPEC_V1_SENTINEL), false, `visualize ${fmt} leaked raw doc v1 body`);
+      assert.equal(text.includes(DOC_SPEC_V2_SENTINEL), false, `visualize ${fmt} leaked raw doc v2 body`);
+      vizSizes[fmt] = runs[0].length;
+
+      if (fmt === 'json') {
+        const v = JSON.parse(text);
+        assert.equal(v.schemaVersion, 1);
+        assert.equal(v.readiness.ready, true);
+        assert.equal(v.readiness.converged, true);
+        assert.equal(v.readiness.blockerCount, 0);
+        assert.equal(v.facts.length, 1);
+        assert(v.corroborations.length >= 1);
+        assert.equal(v.disputes.length, 0);
+        assert.equal(v.resolvedDisputes.length, 1);
+        assert.equal(v.coverage.documents.length, 2);
+        assert.equal(v.iterations.runState, 'STOPPED');
+        assert.equal(v.iterations.stopReason, 'CONVERGED');
+        assert.equal(typeof v.omissions, 'object');
+        assert.equal(v.truncated, false);
+      } else if (fmt === 'markdown') {
+        for (const heading of ['Readiness', 'Ownership', 'Disputes', 'Document Coverage', 'Iterations', 'Omissions']) {
+          assert(text.includes(heading), `visualize markdown missing ${heading}`);
+        }
+        assert.equal(text.toLowerCase().includes('<script'), false, 'visualize markdown contained <script');
+      } else if (fmt === 'mermaid') {
+        assert(text.startsWith('flowchart TD\n'), 'visualize mermaid must start with flowchart TD');
+        assert(text.includes('Omissions'), 'visualize mermaid missing Omissions');
+        for (const banned of ['click ', 'href', '%%{init', '<script']) {
+          assert.equal(text.toLowerCase().includes(banned), false, `visualize mermaid contained ${banned}`);
+        }
+        for (const line of text.split('\n')) {
+          const trimmed = line.trim();
+          const bracketIdx = trimmed.indexOf('[');
+          if (bracketIdx > 0 && !trimmed.startsWith('%%')) {
+            const left = trimmed.slice(0, bracketIdx);
+            assert.match(left, /^[a-z0-9_]+$/, `unsafe mermaid node id in line: ${line}`);
+          }
+        }
+      } else if (fmt === 'html') {
+        const lower = text.toLowerCase();
+        assert(lower.startsWith('<!doctype html>'), 'visualize html missing doctype');
+        assert(lower.includes('content-security-policy'), 'visualize html missing CSP');
+        for (const section of ['Readiness', 'Ownership', 'Disputes', 'Document Coverage', 'Iterations', 'Omissions']) {
+          assert(text.includes(section), `visualize html missing ${section}`);
+        }
+        for (const banned of ['<script', '</script', '<link ', '<a ', '<img ', '<iframe', '<object', '<embed', 'javascript:', '@import', 'url(']) {
+          assert.equal(lower.includes(banned), false, `visualize html contained ${banned}`);
+        }
+        let rest = lower;
+        while (true) {
+          const start = rest.indexOf('<');
+          if (start === -1) break;
+          const after = rest.slice(start + 1);
+          const end = after.indexOf('>');
+          assert(end !== -1, 'unclosed HTML tag in visualize html');
+          const tag = after.slice(0, end);
+          for (const attr of ['href=', 'src=', 'onerror=', 'onload=', 'onclick=']) {
+            assert.equal(tag.includes(attr), false, `active attribute ${attr} in tag: <${tag}>`);
+          }
+          rest = after.slice(end + 1);
+        }
+      }
+    }
+    const vizAfter = dirSnapshot(nexusHome);
+    assert.deepEqual(vizAfter, vizBefore, 'nexus ledger visualize mutated NEXUS_HOME');
+
+    summary.steps.visualizeExports = {
+      formats: vizFormats,
+      runsPerFormat: 3,
+      allDeterministic: true,
+      readOnlyDiskUnchanged: true,
+      budgetBytes: 32768,
+      bytesByFormat: vizSizes,
+      rawDocBodiesAbsent: true,
+    };
+    summary.stepsPassed += 1;
+    log(`[12/13] Read-only visualize CLI verified 4/4 formats x3 (deterministic, disk unchanged: json=${vizSizes.json}B md=${vizSizes.markdown}B mmd=${vizSizes.mermaid}B html=${vizSizes.html}B)`);
+
+    // [13/13] Project-scoped memory: restart persistence, isolation, and hard forget (temp home only).
     const memRootA = path.join(nexusHome, 'mem-proj-a');
     const memRootB = path.join(nexusHome, 'mem-proj-b');
 
@@ -1668,7 +1803,7 @@ async function runDemo() {
     summary.elapsedMs = Date.now() - startMs;
     summary.ok = true;
 
-    log('[12/12] Memory verified in temp home: restart persistence, project isolation (MEMORY_PROJECT_MISMATCH), hard forget scrubbed');
+    log('[13/13] Memory verified in temp home: restart persistence, project isolation (MEMORY_PROJECT_MISMATCH), hard forget scrubbed');
     if (JSON_ONLY) {
       process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
     } else {

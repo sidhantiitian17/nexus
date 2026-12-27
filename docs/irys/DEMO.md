@@ -2,15 +2,16 @@
 
 Repeatable, offline, zero-network end-to-end demonstration of the combined
 Nexus stateful research workflow running against the locked debug `nexus`
-binary (`native/target/debug/nexus`) over stdio MCP and CLI
-`nexus ledger digest`.
+binary (`native/target/debug/nexus`) over stdio MCP, CLI
+`nexus ledger digest`, read-only CLI `nexus ledger visualize`, and CLI
+`nexus memory`.
 
 All local HTTP fixtures, `.example` citation URLs, document texts, signal
 resolutions, and audit records used by this script are **explicitly labeled
 synthetic local fixtures** (`SYNTHETIC FIXTURE` / `SYNTHETIC_TEST_EVIDENCE`).
 Chrome runs strictly with its native sandbox enabled.
 
-## What It Verifies (12/12 Steps)
+## What It Verifies (13/13 Steps)
 
 1. **Sandboxed browser extraction & loopback refusal** (retained Part 1 check):
    - Creates an isolated `0700` temp `NEXUS_HOME` (also `HOME`), removed on exit.
@@ -159,7 +160,22 @@ Chrome runs strictly with its native sandbox enabled.
       `signal_list` (`3` `RESOLVED`, `1` `EXPIRED`, `0` open/acknowledged),
       `dispute_audit` (`1` total, `0` active, `1` resolved), CLI
       `nexus ledger digest` (`ready: true`), and cursor-paged `read` (`28/28`).
-12. **Project-scoped `nexus memory` restart, isolation & hard forget (temp home only)**:
+12. **Read-only `nexus ledger visualize` CLI across all 4 formats (after readiness)**:
+    - Snapshots `NEXUS_HOME` before running exports, then executes
+      `nexus ledger visualize --format json|markdown|mermaid|html` **3
+      consecutive times** per format against the converged ledger.
+    - Verifies byte-for-byte deterministic repeated exports, non-empty output
+      within the default `32768`-byte budget, absence of raw v1/v2 document
+      body sentinels, and zero disk mutations (directory snapshot unchanged).
+    - Validates `json` (`schemaVersion: 1`, `ready: true`, `converged: true`,
+      `blockerCount: 0`, `1` fact, `>= 1` corroboration, `0` active disputes,
+      `1` resolved dispute, `2` coverage docs, `STOPPED`/`CONVERGED`,
+      `truncated: false`), `markdown` (required sections, no `<script`),
+      `mermaid` (`flowchart TD`, safe lowercase node IDs, `Omissions`, no
+      `click `/`href`/`%%{init`/`<script`), and `html` (`<!doctype html>`,
+      strict CSP meta header, required sections, no active tags/attributes/CSS
+      `url()`/`@import`/`javascript:`).
+13. **Project-scoped `nexus memory` restart, isolation & hard forget (temp home only)**:
     - Initializes isolated stores `<NEXUS_HOME>/mem-proj-a` (`proj-a`) and
       `<NEXUS_HOME>/mem-proj-b` (`proj-b`).
     - Adds a synthetic decision in `proj-a` containing a sentinel token and
@@ -194,15 +210,18 @@ done
 
 Environment: host with Chrome sandbox enabled, normal non-root permissions,
 `umask 022`, Node `v24.22.3`, Chrome `156.0.8078.47`, `CARGO_BUILD_JOBS=1`,
-locked debug binary `native/target/debug/nexus` (built offline in `42.55s`,
+locked offline debug binary `native/target/debug/nexus` (built in `1m 15s`,
 exit `0`). Timings below are raw elapsed wall-clock measurements only; no
 speed claims are made.
 
-| Run | Mode | Exit | Pass Count | Elapsed | Mid / Final Notes | Tight Read / Coverage / Convergence | Final State |
-| --- | --- | ---: | --- | ---: | --- | --- | --- |
-| 1 | `--json` | 0 | `12/12` | `2097 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
-| 2 | `--json` | 0 | `12/12` | `1688 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
-| 3 | `--json` | 0 | `12/12` | `1772 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
+| Run | Mode | Exit | Pass Count | Elapsed | Mid / Final Notes | Tight Read / Coverage / Convergence | Visualize Exports (3x deterministic) | Final State |
+| --- | --- | ---: | --- | ---: | --- | --- | --- | --- |
+| 1 | `--json` | 0 | `13/13` | `2262 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `json` `6485 B`, `md` `1973 B`, `mmd` `2425 B`, `html` `5882 B` | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
+| 2 | `--json` | 0 | `13/13` | `2443 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `json` `6485 B`, `md` `1973 B`, `mmd` `2425 B`, `html` `5882 B` | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
+| 3 | `--json` | 0 | `13/13` | `2729 ms` | `7/7` / `28/28` | `427 B` / `444 B` / `329 B` (all `<= 512 B`) | `json` `6485 B`, `md` `1973 B`, `mmd` `2425 B`, `html` `5882 B` | `STOPPED/CONVERGED`, `READY`, `2` verified citations, `resolvedDisputes: 1` |
+
+`scripts/irys-demo.mjs` writes no persistent output files by default; all
+exports in step 12 stay on stdout inside the isolated temporary `NEXUS_HOME`.
 
 ## Limitations
 
@@ -224,4 +243,6 @@ speed claims are made.
   POSIX `flock`.
 - **Related docs**: [DOCUMENT_COVERAGE.md](DOCUMENT_COVERAGE.md),
   [SIGNALS.md](../SIGNALS.md), [CONVERGENCE.md](../CONVERGENCE.md),
-  [ITERATIONS.md](../ITERATIONS.md), and [memory.md](memory.md).
+  [SYNTHESIS.md](../SYNTHESIS.md), [ITERATIONS.md](../ITERATIONS.md),
+  [VISUALIZATION.md](../VISUALIZATION.md), [memory.md](memory.md), and
+  [MEMORY_INTEGRATION.md](MEMORY_INTEGRATION.md).

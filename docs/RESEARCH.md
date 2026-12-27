@@ -66,18 +66,38 @@ also compares different semantics rather than identical payloads.
 ## MCP Face (`--mcp --research`)
 
 The swarm research ledger is exposed over stdio MCP strictly behind an
-explicit launch opt-in (`--mcp --research`). Default `--mcp` hides all
+explicit launch opt-in (`--mcp --research`). Default `--mcp` hides all **23**
 `nexus_research_*` tools and refuses calls to them with `UNSUPPORTED_OP`.
 
-- **Read-only opt-in**: `--mcp --research` lists
-  `nexus_research_read`, `nexus_research_digest`, and
-  `nexus_research_status`. Calling any write tool returns
-  `RESEARCH_AGENT_REQUIRED`.
-- **Read-write opt-in**: `--mcp --research --research-agent <id>` validates
-  `<id>` with `ledger::valid_agent_id` at launch and additionally lists
+- **Read-only opt-in (`9` read tools)**: `--mcp --research` lists
+  `nexus_research_read`, `nexus_research_digest`, `nexus_research_status`,
+  `nexus_research_signal_list`, `nexus_research_dispute_audit`,
+  `nexus_research_coverage`, `nexus_research_convergence`,
+  `nexus_research_synthesis`, and `nexus_research_iteration_status`. Calling
+  any write tool returns `RESEARCH_AGENT_REQUIRED`.
+- **Read-write opt-in (`23` total: `9` read, `14` write)**:
+  `--mcp --research --research-agent <id>` validates `<id>` with
+  `ledger::valid_agent_id` at launch and additionally lists
   `nexus_research_claim`, `nexus_research_release`, `nexus_research_note`,
-  `nexus_research_fact`, `nexus_research_corroborate`, and
-  `nexus_research_dispute`.
+  `nexus_research_fact`, `nexus_research_corroborate`,
+  `nexus_research_dispute`, `nexus_research_signal_create`,
+  `nexus_research_signal_update`, `nexus_research_resolve_dispute`,
+  `nexus_research_doc_add`, `nexus_research_doc_mark_read`,
+  `nexus_research_iteration_step`, `nexus_research_iteration_assign`, and
+  `nexus_research_iteration_cancel`.
+- **Related components & local docs**:
+  - Document coverage: [DOCUMENT_COVERAGE.md](irys/DOCUMENT_COVERAGE.md)
+  - Structured signals & explicit dispute resolution: [SIGNALS.md](SIGNALS.md)
+  - Hard convergence gate: [CONVERGENCE.md](CONVERGENCE.md)
+  - Read-only deterministic synthesis: [SYNTHESIS.md](SYNTHESIS.md)
+  - Explicit iterative research control: [ITERATIONS.md](ITERATIONS.md)
+  - Read-only CLI visualization (`nexus ledger visualize`):
+    [VISUALIZATION.md](VISUALIZATION.md)
+  - Project-scoped CLI memory (`nexus memory`, separate from research ledger):
+    [memory.md](irys/memory.md) and
+    [MEMORY_INTEGRATION.md](irys/MEMORY_INTEGRATION.md)
+  - Combined offline synthetic demo: [DEMO.md](irys/DEMO.md) and
+    [scripts/irys-demo.mjs](../scripts/irys-demo.mjs)
 - **Identity & strict schemas**: Every tool enforces
   `additionalProperties: false`. Write tools inject the launcher-fixed agent
   identity and reject spoofed `agent` arguments with JSON-RPC `-32602`. No
@@ -107,8 +127,8 @@ protocol-level bounding, identity pinning, and a status view on the same
 locked ledger:
 
 - **Launcher-pinned writer identity**: CLI write commands accept a
-  caller-supplied `--agent <id>`. Over MCP, default `--mcp` hides all 9
-  `nexus_research_*` tools (`UNSUPPORTED_OP`); `--research` exposes only the 3
+  caller-supplied `--agent <id>`. Over MCP, default `--mcp` hides all 23
+  `nexus_research_*` tools (`UNSUPPORTED_OP`); `--research` exposes only the 9
   read tools (`RESEARCH_AGENT_REQUIRED` on writes); `--research-agent <id>`
   pins the writer at launch and rejects spoofed `agent` arguments with
   JSON-RPC `-32602`.
@@ -135,17 +155,33 @@ locked ledger:
   lifecycles. Raw single-run observations remain in
   `reports/baseline-logs/research-mcp-release-bench.json` for reference only.
 
-Verified enforcement checks (from `native/tests/research_mcp.rs` and
-`reports/baseline-logs/research-mcp-release-bench.json`):
+Verified enforcement checks (from [research_mcp.rs](../native/tests/research_mcp.rs)
+and [scripts/irys-demo.mjs](../scripts/irys-demo.mjs)):
 
 - Default `--mcp`: `0` research tools listed; calls fail with
   `UNSUPPORTED_OP`.
-- Read-only `--mcp --research`: `3` read tools listed; write calls fail with
+- Read-only `--mcp --research`: `9` read tools listed; write calls fail with
   `RESEARCH_AGENT_REQUIRED`.
-- Read-write `--mcp --research --research-agent <id>`: `9` research tools
-  listed; spoofed `agent` argument fails with JSON-RPC `-32602`.
+- Read-write `--mcp --research --research-agent <id>`: `23` research tools
+  listed (`9` read, `14` write); spoofed `agent` argument fails with JSON-RPC
+  `-32602`.
 - Human-only approvals stay refused: `consent_approve` (`CONSENT_HUMAN_ONLY`)
   and `trade_approve` (`TRADE_HUMAN_ONLY`).
+
+### Combined Integration Verification (2026-12-27)
+
+Run with locked offline debug build (`umask 022 CARGO_BUILD_JOBS=1`, `1m 15s`,
+exit `0`), Node `v24.22.3`, and host sandboxed Chrome `156.0.8078.47`:
+
+- **Integration suites (`9` suites × `3` consecutive runs, `58` tests/run, `174/174` passed)**:
+  `convergence_mcp` `6/6`, `coverage_mcp` `5/5`, `iterations_mcp` `10/10`,
+  `memory_cli` `9/9`, `memory_research_integration` `2/2`, `research_mcp` `8/8`,
+  `signals_mcp` `9/9`, `synthesis_mcp` `6/6`, `visualize_cli` `3/3` (every run).
+- **Combined demo ([scripts/irys-demo.mjs](../scripts/irys-demo.mjs), `3` consecutive host runs)**:
+  `13/13` passed on runs 1–3 (`2262 ms`, `2443 ms`, `2729 ms`), including
+  `nexus ledger visualize --format json|markdown|mermaid|html` (`3x`
+  byte-for-byte deterministic, zero disk writes: `json` `6485 B`, `markdown`
+  `1973 B`, `mermaid` `2425 B`, `html` `5882 B`). See [DEMO.md](irys/DEMO.md).
 
 ### Verification Results & Environment Limits (2026-12-26)
 
@@ -201,9 +237,12 @@ Run with nvm Node `v24.22.3`, `npm ci --offline` (`0` vulnerabilities), and
   intentionally provides no extract-registration CLI. Real-binary tests in
   `native/tests/research_mcp.rs` therefore verify loopback rejection directly
   and seed HMAC-chained synthetic `.example` extracts inside isolated temp
-  `NEXUS_HOME` directories without weakening evidence binding. Live browser
-  extraction flowing into bound `FACT` / corroboration / digest over stdio
-  MCP has not been exercised end-to-end in this sandbox.
+  `NEXUS_HOME` directories without weakening evidence binding. In
+  [scripts/irys-demo.mjs](../scripts/irys-demo.mjs) (run on the host with
+  sandboxed Chrome), browser extraction on loopback is verified separately
+  alongside explicitly labeled `SYNTHETIC_TEST_EVIDENCE` `.example` extracts
+  for evidence-bound `FACT`, corroboration, dispute, coverage, signal,
+  convergence, iteration, synthesis, and visualize flows.
 
 ### Host Serial Gate Verification (2026-12-26)
 
@@ -254,6 +293,9 @@ edited.
   a human/frontier spot-check via `delta` verifies meaning.
 - Paraphrased duplicate facts are not merged; corroboration is by
   explicit target seq, not semantic matching.
-- Disputes have no resolution workflow yet: a disputed fact blocks
-  `ready` until a future resolve note (frontier/human) lands.
+- Independent dispute resolution is implemented via
+  `nexus_research_resolve_dispute` with immutable audit history via
+  `nexus_research_dispute_audit` ([SIGNALS.md](SIGNALS.md)); closing a
+  `CONTRADICTION` signal referencing a disputed `FACT` never clears the
+  dispute.
 - One machine, like the ledger (flock). Cross-machine needs SWARM-02.
