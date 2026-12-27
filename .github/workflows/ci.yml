@@ -36,3 +36,25 @@ jobs:
             -o "$profile"
           test "$(git hash-object "$profile")" = fddc05fb520affb145404e6f6f647ca96af8087d
           docker run --rm --security-opt "seccomp=$profile" nexus-gate
+
+  irys-demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build gate image (pinned Chrome for Testing)
+        run: docker build -t nexus-gate .
+
+      - name: Run IRYS demo CI gate (3x deterministic, sandboxed Chrome)
+        # Same pinned Playwright seccomp profile, verified by git blob hash,
+        # as the existing gate job. Chrome sandbox stays ON in a
+        # least-privilege container.
+        run: |
+          profile="$RUNNER_TEMP/nexus-chromium-seccomp.json"
+          curl --fail --silent --show-error --location --max-time 30 \
+            https://raw.githubusercontent.com/microsoft/playwright/3c14ce782706e0a5c474a7034e5eafbd4fe0b7a4/utils/docker/seccomp_profile.json \
+            -o "$profile"
+          test "$(git hash-object "$profile")" = fddc05fb520affb145404e6f6f647ca96af8087d
+          docker run --rm --security-opt "seccomp=$profile" nexus-gate \
+            sh -c 'bash scripts/check-chrome.sh && node --test test/irys-demo-ci.test.js && node scripts/irys-demo-ci.mjs native/target/release/nexus'
