@@ -77,7 +77,7 @@ On 25 independently corroborated facts (50 HMAC-chained notes):
 - Raw `nexus_research_read` (`limit: 200`): **21,075 B**
 - `nexus_research_synthesis` (`budgetBytes: 16384`): **16,123 B** (-23.5%, `truncated: true`, 336.96 ms)
 - `nexus_research_synthesis` (`budgetBytes: 4096`): **3,833 B** (-81.8%, `truncated: true`, 360.32 ms)
-- `nexus_research_synthesis` (`budgetBytes: 1200` / `256`): **209 B** minimal envelope (-99.0%, `truncated: true`, 404.09 ms / 369.61 ms)
+- `nexus_research_synthesis` (`budgetBytes: 1200` / `256`, **historical** — measured before minimal envelope markdown was shortened): **209 B** minimal envelope (-99.0%, `truncated: true`, 404.09 ms / 369.61 ms); current minimal envelope is bounded at **255 B worst case** (not constant — varies with `status`, `ready`/`converged`, optional `evidenceRegistryCorrupt`, and `omitted` digits; max at `NOT_READY`, `evidenceRegistryCorrupt: true`, `omitted: usize::MAX`).
 
 ## Exact Commands
 
@@ -96,8 +96,11 @@ umask 022 && CARGO_BUILD_JOBS=2 cargo test --offline --locked --manifest-path na
   similar prose claims, or verify that an extract semantically entails a claim.
 - **Metadata floor near ~1.2 KiB**: when the full `readiness` + `counts` +
   `truncation.sections` + `coverage.summary` header exceeds a tight budget
-  (e.g., `budgetBytes: 256` or `1200`), output degrades safely to the 209 B
-  minimal envelope with `truncated: true` and `minimalEnvelopeOnly: true`.
+  (e.g., `budgetBytes: 256` or `1200`), output degrades safely to the minimal
+  envelope (**<= 255 B worst case**, not constant — varies with `status`,
+  `ready`/`converged`, optional `evidenceRegistryCorrupt`, and `omitted`
+  digits; prior 209 B measurement was historical, before minimal markdown was
+  shortened) with `truncated: true` and `minimalEnvelopeOnly: true`.
 - **Same-UID trust boundary**: inherited from `state.key` beside `ledger.jsonl`.
 - **Git status check**: `.git` gitfile was inaccessible in this sandbox; no git
   writes were performed.
