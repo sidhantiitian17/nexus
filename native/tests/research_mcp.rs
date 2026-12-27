@@ -26,6 +26,7 @@ const ALL_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_doc_mark_read",
     "nexus_research_coverage",
     "nexus_research_convergence",
+    "nexus_research_synthesis",
 ];
 
 const READ_RESEARCH_TOOLS: &[&str] = &[
@@ -34,6 +35,7 @@ const READ_RESEARCH_TOOLS: &[&str] = &[
     "nexus_research_status",
     "nexus_research_coverage",
     "nexus_research_convergence",
+    "nexus_research_synthesis",
 ];
 
 const WRITE_RESEARCH_TOOLS: &[&str] = &[
