@@ -24,10 +24,14 @@
 //!      - `STALE_FINDING` (`STALE_EVIDENCE`)
 //!      - `FOLLOW_UP` / `UNRESOLVED_QUESTION` / `KNOWLEDGE_GAP` /
 //!        `CONTRADICTION` / `SOURCE_CONFLICT` (`UNRESOLVED_TASK`)
+//!   4. Pending iteration questions projected purely from `NoteKind::Iteration`
+//!      via `iterations::project_state` (`UNRESOLVED_ITERATION_QUESTIONS`), with
+//!      `evaluate_from_facts_with_open_questions` accepting a prospective count
+//!      for atomic `open`/`complete` snapshot computation without recursion.
 //! - **Legacy compatibility**: when no extended events (`DOC_REGISTER`,
-//!   `DOC_READ`, `SIGNAL`, `SIGNAL_UPDATE`) exist and the extract registry is
-//!   intact, `has_extended_events` is `false` and `digest`/`status` omit the
-//!   optional `convergence` object so legacy workflows stay byte-identical.
+//!   `DOC_READ`, `SIGNAL`, `SIGNAL_UPDATE`, `ITERATION`) exist and the extract
+//!   registry is intact, `has_extended_events` is `false` and `digest`/`status`
+//!   omit the optional `convergence` object so legacy workflows stay byte-identical.
 //! - **Bounded machine-readable blockers**: sorted highest severity first,
 //!   capped by `limit` and `budgetBytes`, with concise bounded explanations.
 
@@ -100,10 +104,18 @@ pub struct SignalGateSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct IterationGateSummary {
+    pub open_questions: usize,
+    pub complete: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GateSummary {
     pub facts: FactGateSummary,
     pub documents: DocumentGateSummary,
     pub signals: SignalGateSummary,
+    pub iterations: IterationGateSummary,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +171,8 @@ fn priority_rank(code: &str) -> u8 {
         "UNCONFIRMED_FACTS" => 9,
         "ACTIVE_CLAIMS" => 10,
         "UNRESOLVED_TASK" => 11,
-        "NO_FACTS" => 12,
+        "UNRESOLVED_ITERATION_QUESTIONS" => 12,
+        "NO_FACTS" => 13,
         _ => 20,
     }
 }
@@ -173,6 +186,7 @@ fn has_extended_ledger_events(ledger: &Ledger) -> bool {
                     | NoteKind::DocRead
                     | NoteKind::Signal
                     | NoteKind::SignalUpdate
+                    | NoteKind::Iteration
             )
         })
 }
@@ -180,7 +194,22 @@ fn has_extended_ledger_events(ledger: &Ledger) -> bool {
 /// Sole canonical readiness/convergence decision reused across CLI digest,
 /// MCP digest, MCP status, and MCP convergence.
 pub(crate) fn evaluate_from_facts(ledger: &Ledger, facts: &FactEval) -> ConvergenceDecision {
-    let has_extended_events = has_extended_ledger_events(ledger);
+    let open_iteration_questions = crate::iterations::project_state(ledger)
+        .unresolved_questions
+        .len();
+    evaluate_from_facts_with_open_questions(ledger, facts, open_iteration_questions)
+}
+
+/// Evaluate convergence with a prospective pending iteration question count
+/// (used by `iterations::compute_snapshot` before appending an `Open`/`Complete`
+/// event so closing the last pending question can converge in the same step
+/// without recursing back into `evaluate_from_facts`).
+pub(crate) fn evaluate_from_facts_with_open_questions(
+    ledger: &Ledger,
+    facts: &FactEval,
+    open_iteration_questions: usize,
+) -> ConvergenceDecision {
+    let has_extended_events = has_extended_ledger_events(ledger) || open_iteration_questions > 0;
     let mut blockers: Vec<ConvergenceBlocker> = Vec::new();
 
     // 1. Existing hard gates (always enforced identically to RESEARCH-01).
@@ -401,6 +430,20 @@ pub(crate) fn evaluate_from_facts(ledger: &Ledger, facts: &FactEval) -> Converge
         }
     }
 
+    // 4. Pending iteration questions gate (projected purely from `NoteKind::Iteration`).
+    if open_iteration_questions > 0 {
+        blockers.push(ConvergenceBlocker {
+            code: "UNRESOLVED_ITERATION_QUESTIONS".to_string(),
+            category: "iteration".to_string(),
+            severity: "MEDIUM".to_string(),
+            ref_id: "iterations".to_string(),
+            explanation: format!(
+                "{} pending iteration question(s) remain unresolved; resolve each with rationale in an iteration complete step.",
+                open_iteration_questions
+            ),
+        });
+    }
+
     // Deterministic priority ordering: highest severity / critical gates first.
     blockers.sort_by(|a, b| {
         (priority_rank(&a.code), &a.code, &a.ref_id).cmp(&(
@@ -443,6 +486,10 @@ pub(crate) fn evaluate_from_facts(ledger: &Ledger, facts: &FactEval) -> Converge
             active_required_evidence,
             active_stale_evidence,
             active_unresolved_tasks,
+        },
+        iterations: IterationGateSummary {
+            open_questions: open_iteration_questions,
+            complete: open_iteration_questions == 0,
         },
     };
 
@@ -632,6 +679,7 @@ mod tests {
                 dedup_key: None,
             }),
             coverage: None,
+            iteration: None,
             prev: None,
             mac: None,
         };
@@ -821,5 +869,88 @@ mod tests {
         let out = truncate_utf8(&s, 40);
         assert!(out.len() <= 40);
         assert!(out.ends_with("..."));
+    }
+
+    #[test]
+    fn pending_iteration_questions_block_convergence_and_clear_when_resolved() {
+        use crate::ledger::{IterationEvent, IterationSnapshot};
+
+        let (mut l, _) = base_ledger();
+        // Baseline without iteration events keeps legacy behavior.
+        let base = evaluate(&l, 100);
+        assert!(base.converged);
+        assert!(!base.has_extended_events);
+
+        let dummy_snap = IterationSnapshot {
+            ledger_head_seq: l.head_seq(),
+            facts_total: 1,
+            corroborated: 1,
+            disputed: 0,
+            resolved_disputes: 0,
+            unverified: 0,
+            unconfirmed: 0,
+            active_claims: 0,
+            docs_fully_read: 0,
+            docs_verified: 0,
+            signals_resolved: 0,
+            signals_expired: 0,
+            blocker_count: 1,
+            open_questions_count: 1,
+            converged: false,
+            snapshot_hash: "0000000000000000".to_string(),
+        };
+        l.push_iteration_event(
+            "alice",
+            "iteration:control",
+            None,
+            IterationEvent::Open {
+                iteration_id: "iter-0001".to_string(),
+                iteration: 1,
+                max_iterations: 4,
+                budget_units: 100,
+                max_no_progress: 2,
+                budget_spend: 0,
+                added_questions: vec!["Check tax rate".to_string()],
+                carried_signal_seqs: Vec::new(),
+                critical_signal_seqs: Vec::new(),
+                prior_snapshot: dummy_snap.clone(),
+            },
+            40,
+        )
+        .unwrap();
+
+        let blocked = evaluate(&l, 100);
+        assert!(!blocked.converged);
+        assert!(blocked.has_extended_events);
+        assert_eq!(codes(&blocked), vec!["UNRESOLVED_ITERATION_QUESTIONS"]);
+
+        // Prospective zero count allows closing the last pending question to converge in the same step.
+        let (facts, _) = research::evaluate_facts(&l, 100);
+        let prospective = evaluate_from_facts_with_open_questions(&l, &facts, 0);
+        assert!(prospective.converged);
+        assert!(prospective.blockers.is_empty());
+
+        // Persisting the resolved question clears the gate on standard evaluate().
+        l.push_iteration_event(
+            "alice",
+            "iteration:control",
+            Some("answered"),
+            IterationEvent::Complete {
+                iteration_id: "iter-0001".to_string(),
+                iteration: 1,
+                budget_spend: 5,
+                progress_made: false,
+                no_progress_rounds: 1,
+                resolved_questions: vec!["Check tax rate".to_string()],
+                stop_reason: Some("CONVERGED".to_string()),
+                post_snapshot: dummy_snap,
+            },
+            41,
+        )
+        .unwrap();
+        let cleared = evaluate(&l, 100);
+        assert!(cleared.converged);
+        assert!(cleared.blockers.is_empty());
+        assert!(cleared.has_extended_events);
     }
 }
