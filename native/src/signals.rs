@@ -1200,34 +1200,25 @@ mod tests {
             (high_conflict_seq, "https://p5.example/doc"),
             (low_seq, "https://p6.example/doc"),
         ]) {
-            let note = Note {
-                seq: next_seq,
-                ts: 1005,
-                kind: NoteKind::SignalUpdate,
-                agent: "legacy-agent".to_string(),
-                scope: scope.to_string(),
-                text: Some("older reasoned expiry".to_string()),
-                citation_url: None,
-                extract_hash: None,
-                lease_expiry: None,
-                target_seq: Some(target),
-                dispute_seq: None,
-                corroboration_seq: None,
-                signal: Some(SignalData {
-                    kind: None,
-                    severity: None,
-                    status: "EXPIRED".to_string(),
-                    fact_refs: vec![],
-                    source_refs: if target == crit_seq {
-                        vec!["https://injected.example/ignored".to_string()]
-                    } else {
-                        vec![]
-                    },
-                    dedup_key: None,
-                }),
-                prev: None,
-                mac: None,
+            let signal = if target == crit_seq {
+                json!({
+                    "status": "EXPIRED",
+                    "sourceRefs": ["https://injected.example/ignored"],
+                })
+            } else {
+                json!({ "status": "EXPIRED" })
             };
+            let note: Note = serde_json::from_value(json!({
+                "seq": next_seq,
+                "ts": 1005,
+                "kind": "SIGNAL_UPDATE",
+                "agent": "legacy-agent",
+                "scope": scope,
+                "text": "older reasoned expiry",
+                "targetSeq": target,
+                "signal": signal,
+            }))
+            .unwrap();
             ledger::append_note(&ledger_path, &note).unwrap();
         }
 
