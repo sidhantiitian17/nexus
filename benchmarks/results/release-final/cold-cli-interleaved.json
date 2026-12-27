@@ -1,0 +1,400 @@
+{
+  "recorded_at_utc": "2026-12-27T00:37:04.658Z",
+  "environment": {
+    "node_version": "v24.22.3",
+    "platform": "linux",
+    "kernel_release": "6.8.0-1060-aws",
+    "arch": "x64",
+    "cpu_count": 2,
+    "cpu_model": "Intel(R) Xeon(R) Processor",
+    "total_memory_mib": 7932,
+    "percentile_method": "linear interpolation (type 7)"
+  },
+  "command": [
+    "<BIN>",
+    "ledger",
+    "digest"
+  ],
+  "isolation": "fresh empty mkdtempSync dir per invocation as NEXUS_HOME and HOME; minimal env (PATH, NEXUS_HOME, HOME, TZ=UTC); removed immediately after exit",
+  "schedule": "15 alternating paired runs: odd pairs baseline->integration, even pairs integration->baseline",
+  "binaries": {
+    "baseline": {
+      "label": "nexus-baseline",
+      "revision": "b7f1b6b",
+      "bytes": 16535240,
+      "sha256": "a57755ad1a793480a9f1a48c3e4136151acde474aeb1c0f88a5cc0ecf69633b9"
+    },
+    "integration": {
+      "label": "nexus-integration",
+      "revision": "cefbf3e (native d5bd78b)",
+      "bytes": 18066168,
+      "sha256": "c9fdc6ff7422c088b6936401b6d8d3107b356171f8151e762b78ded8e0b6bdba"
+    }
+  },
+  "summary": {
+    "baseline_ms": {
+      "count": 15,
+      "min": 2.305,
+      "max": 3.839,
+      "mean": 2.664,
+      "stdev": 0.382,
+      "p50": 2.559,
+      "p95": 3.204
+    },
+    "integration_ms": {
+      "count": 15,
+      "min": 2.358,
+      "max": 3.266,
+      "mean": 2.717,
+      "stdev": 0.25,
+      "p50": 2.747,
+      "p95": 3.057
+    },
+    "paired_delta_ms_integration_minus_baseline": {
+      "count": 15,
+      "min": -1.281,
+      "max": 0.643,
+      "mean": 0.053,
+      "stdev": 0.457,
+      "p50": 0.097,
+      "p95": 0.496
+    },
+    "paired_ratio_integration_over_baseline": {
+      "count": 15,
+      "min": 0.666,
+      "max": 1.279,
+      "mean": 1.035,
+      "stdev": 0.148,
+      "p50": 1.04,
+      "p95": 1.213
+    },
+    "integration_slower_pairs": 11,
+    "baseline_slower_pairs": 4,
+    "tied_pairs": 0,
+    "all_exit_zero": true,
+    "all_empty_ready_false": true,
+    "stdout_bytes_baseline": [
+      211
+    ],
+    "stdout_bytes_integration": [
+      211
+    ]
+  },
+  "pairs": [
+    {
+      "pair": 1,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 3.839,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 2.558,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": -1.281,
+      "ratio_integration_over_baseline": 0.666
+    },
+    {
+      "pair": 2,
+      "order": [
+        "integration",
+        "baseline"
+      ],
+      "integration": {
+        "ms": 2.911,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "baseline": {
+        "ms": 2.559,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.352,
+      "ratio_integration_over_baseline": 1.138
+    },
+    {
+      "pair": 3,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 2.305,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 2.948,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.643,
+      "ratio_integration_over_baseline": 1.279
+    },
+    {
+      "pair": 4,
+      "order": [
+        "integration",
+        "baseline"
+      ],
+      "integration": {
+        "ms": 2.747,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "baseline": {
+        "ms": 2.932,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": -0.185,
+      "ratio_integration_over_baseline": 0.937
+    },
+    {
+      "pair": 5,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 2.792,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 2.967,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.175,
+      "ratio_integration_over_baseline": 1.063
+    },
+    {
+      "pair": 6,
+      "order": [
+        "integration",
+        "baseline"
+      ],
+      "integration": {
+        "ms": 2.686,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "baseline": {
+        "ms": 2.615,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.071,
+      "ratio_integration_over_baseline": 1.027
+    },
+    {
+      "pair": 7,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 2.822,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 2.398,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": -0.424,
+      "ratio_integration_over_baseline": 0.85
+    },
+    {
+      "pair": 8,
+      "order": [
+        "integration",
+        "baseline"
+      ],
+      "integration": {
+        "ms": 2.358,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "baseline": {
+        "ms": 2.532,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": -0.174,
+      "ratio_integration_over_baseline": 0.931
+    },
+    {
+      "pair": 9,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 2.91,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 3.266,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.356,
+      "ratio_integration_over_baseline": 1.122
+    },
+    {
+      "pair": 10,
+      "order": [
+        "integration",
+        "baseline"
+      ],
+      "integration": {
+        "ms": 2.841,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "baseline": {
+        "ms": 2.568,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.273,
+      "ratio_integration_over_baseline": 1.106
+    },
+    {
+      "pair": 11,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 2.419,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 2.516,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.097,
+      "ratio_integration_over_baseline": 1.04
+    },
+    {
+      "pair": 12,
+      "order": [
+        "integration",
+        "baseline"
+      ],
+      "integration": {
+        "ms": 2.539,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "baseline": {
+        "ms": 2.467,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.072,
+      "ratio_integration_over_baseline": 1.029
+    },
+    {
+      "pair": 13,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 2.349,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 2.782,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.433,
+      "ratio_integration_over_baseline": 1.184
+    },
+    {
+      "pair": 14,
+      "order": [
+        "integration",
+        "baseline"
+      ],
+      "integration": {
+        "ms": 2.775,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "baseline": {
+        "ms": 2.465,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.31,
+      "ratio_integration_over_baseline": 1.126
+    },
+    {
+      "pair": 15,
+      "order": [
+        "baseline",
+        "integration"
+      ],
+      "baseline": {
+        "ms": 2.379,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "integration": {
+        "ms": 2.456,
+        "exit_code": 0,
+        "stdout_bytes": 211,
+        "ready": false
+      },
+      "delta_ms_integration_minus_baseline": 0.077,
+      "ratio_integration_over_baseline": 1.032
+    }
+  ]
+}
