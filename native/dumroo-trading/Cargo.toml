@@ -1,0 +1,15 @@
+[package]
+name = "dumroo-trading"
+version = "0.1.0"
+edition = "2021"
+description = "Offline five-factor AAPL paper backtest for Dumroo Hackathon 1"
+
+[lib]
+name = "dumroo_trading"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dumroo-trading"
+path = "src/main.rs"
+
+[dependencies]

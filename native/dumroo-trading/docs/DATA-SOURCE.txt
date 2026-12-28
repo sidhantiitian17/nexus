@@ -1,0 +1,6 @@
+Dataset file: data/aapl-2013-2018.csv (AAPL-only subset, all_stocks_5yr.csv schema)
+Source URL: https://raw.githubusercontent.com/plotly/datasets/master/all_stocks_5yr.csv
+Repository license: MIT, copyright Plotly Technologies Inc. (2019-2024)
+Retrieval date: 2026-12-27
+Included rows: 1,259 sessions, 2013-02-08 through 2018-02-07 (1,825 elapsed days; one day before the 2018-02-08 five-calendar-year endpoint because the interval includes leap day)
+The repository's sample data does not identify its original upstream source. This project preserves that uncertainty and uses only the documented repository attribution/license.
