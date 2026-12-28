@@ -1,0 +1,246 @@
+{
+  "normalized_path": "<PROJECT_DIR>/.blackboard/<BB_ID>/exports/<FILE_TIMESTAMP>-blackboard.html",
+  "normalized_html_bytes": 141320,
+  "normalized_html_sha256": "4b83f123c17928cfc12b2366de40f7667d1937f44dd3fa0c9d65c7f0264b5df1",
+  "checks": {
+    "starts_with_doctype": true,
+    "ends_with_html_close": true,
+    "has_canvas_graph": true,
+    "has_synthetic_task": true,
+    "has_synthetic_label": true,
+    "has_embedded_bb_state": true,
+    "omits_document_full_text": true,
+    "no_raw_project_dir_leak": true,
+    "no_raw_bb_id_leak": true
+  },
+  "embedded_bb_state": {
+    "id": "<BB_ID>",
+    "task": "Evaluate synthetic Service North vs Service South cache migration",
+    "iteration": 1,
+    "entries": [
+      {
+        "id": "e1",
+        "type": "observation",
+        "label": "North peak latency spike",
+        "content": "Synthetic Service North hit 185 ms p99 latency during retry amplification.",
+        "source": {
+          "document": "doc_1",
+          "section": "Throughput",
+          "evidence": "185 ms p99"
+        },
+        "confidence": 0.75,
+        "status": "disputed",
+        "tags": [
+          "synthetic",
+          "latency"
+        ],
+        "created_by": "synth-worker-a",
+        "iteration": 0,
+        "opens_questions": [
+          "Does North retry storm trigger failover?"
+        ],
+        "supports_entries": [],
+        "contradicts_entries": [],
+        "supersedes_entries": [],
+        "addresses_signals": []
+      },
+      {
+        "id": "e2",
+        "type": "observation",
+        "label": "South steady p99 budget",
+        "content": "Synthetic Service South stayed at 42 ms p99 latency during the replay.",
+        "source": {
+          "document": "doc_2",
+          "section": "Latency",
+          "evidence": "42 ms p99"
+        },
+        "confidence": 0.9,
+        "status": "active",
+        "tags": [
+          "synthetic",
+          "latency"
+        ],
+        "created_by": "synth-worker-a",
+        "iteration": 0,
+        "opens_questions": [],
+        "supports_entries": [],
+        "contradicts_entries": [],
+        "supersedes_entries": [],
+        "addresses_signals": []
+      },
+      {
+        "id": "e3",
+        "type": "observation",
+        "label": "North monthly compute cost",
+        "content": "North projected monthly compute spend is $14,200.",
+        "source": {
+          "document": "doc_1",
+          "section": "Cost",
+          "evidence": "$14,200"
+        },
+        "confidence": 0.8,
+        "status": "active",
+        "tags": [
+          "synthetic",
+          "cost"
+        ],
+        "created_by": "synth-worker-a",
+        "iteration": 0,
+        "opens_questions": [],
+        "supports_entries": [],
+        "contradicts_entries": [],
+        "supersedes_entries": [],
+        "addresses_signals": []
+      },
+      {
+        "id": "e4",
+        "type": "calculation",
+        "label": "South lowers monthly spend",
+        "content": "South saves $3,400 per month (23.9%) relative to North.",
+        "source": {
+          "document": "doc_2",
+          "section": "Overview",
+          "evidence": "$10,800"
+        },
+        "confidence": 0.88,
+        "status": "active",
+        "tags": [
+          "synthetic",
+          "cost"
+        ],
+        "created_by": "synth-worker-a",
+        "iteration": 0,
+        "opens_questions": [],
+        "supports_entries": [
+          "e2"
+        ],
+        "contradicts_entries": [],
+        "supersedes_entries": [],
+        "addresses_signals": []
+      },
+      {
+        "id": "e5",
+        "type": "analysis",
+        "label": "North latency disputes SLA",
+        "content": "North burst latency violates the synthetic 100 ms p99 SLA budget.",
+        "source": null,
+        "confidence": 0.72,
+        "status": "active",
+        "tags": [
+          "synthetic",
+          "sla"
+        ],
+        "created_by": "agent",
+        "iteration": 0,
+        "opens_questions": [],
+        "supports_entries": [],
+        "contradicts_entries": [
+          "e1"
+        ],
+        "supersedes_entries": [],
+        "addresses_signals": []
+      },
+      {
+        "id": "e6",
+        "type": "strategy",
+        "label": "Phase rollout to South",
+        "content": "Pilot synthetic traffic migration to South after retry failover check.",
+        "source": null,
+        "confidence": 0.78,
+        "status": "active",
+        "tags": [
+          "synthetic",
+          "plan"
+        ],
+        "created_by": "agent",
+        "iteration": 0,
+        "opens_questions": [],
+        "supports_entries": [],
+        "contradicts_entries": [],
+        "supersedes_entries": [],
+        "addresses_signals": [
+          "s1"
+        ]
+      },
+      {
+        "id": "e7",
+        "type": "gap",
+        "label": "Missing cold-start benchmark",
+        "content": "No synthetic cold-start recovery measurement exists for South.",
+        "source": {
+          "document": "doc_2",
+          "section": "Risks",
+          "evidence": "not yet been benchmarked"
+        },
+        "confidence": 0.5,
+        "status": "active",
+        "tags": [
+          "synthetic",
+          "gap"
+        ],
+        "created_by": "agent",
+        "iteration": 0,
+        "opens_questions": [],
+        "supports_entries": [],
+        "contradicts_entries": [],
+        "supersedes_entries": [],
+        "addresses_signals": []
+      }
+    ],
+    "signals": [
+      {
+        "id": "s1",
+        "type": "question",
+        "content": "Does North retry storm trigger failover?",
+        "origin_entry": "e1",
+        "priority": "medium",
+        "status": "addressed",
+        "addressed_by": "e6",
+        "iteration_created": 0
+      },
+      {
+        "id": "s2",
+        "type": "source_gap",
+        "content": "Verify synthetic cold-start recovery time",
+        "origin_entry": "e7",
+        "priority": "critical",
+        "status": "open",
+        "addressed_by": null,
+        "iteration_created": 0
+      }
+    ],
+    "documents": [
+      {
+        "id": "doc_1",
+        "name": "synthetic-north-notes.md",
+        "sections": [
+          "Synthetic North Cache Notes",
+          "Summary",
+          "Throughput",
+          "Cost"
+        ],
+        "sections_read": [
+          "Summary"
+        ],
+        "read_status": "partially_read"
+      },
+      {
+        "id": "doc_2",
+        "name": "synthetic-south-notes.md",
+        "sections": [
+          "Overview",
+          "Latency",
+          "Risks"
+        ],
+        "sections_read": [
+          "Overview",
+          "Latency",
+          "Risks"
+        ],
+        "read_status": "fully_read"
+      }
+    ],
+    "created_at": "<ISO_TIMESTAMP>",
+    "updated_at": "<ISO_TIMESTAMP>"
+  }
+}
