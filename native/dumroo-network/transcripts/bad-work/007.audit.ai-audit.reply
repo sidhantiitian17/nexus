@@ -1,0 +1,4 @@
+AGENT ai-audit
+VERDICT fail
+WHY Software is 4999 + 2900 = 7899, not 7989, and the travel lines add up to 26768, not 26678; the two errors cancel, so the 73200 total still matches.
+SIGNATURE 03491c858e073e6bfd90c4b8cfb1884b28531ad502dba3b329875f0900e386fb448d05e58b6e0127c0e34c246a33daab1ba54d63bee6739bae4df4b5bd17db03

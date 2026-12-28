@@ -19,3 +19,27 @@ A second AI review on 28 December, checked against the challenge brief, found pr
 - A stop requested after the audit was ignored, and the command line offered no real way for a person to stop the agents.
 - The auditor could share an owner with the agent it audited.
 
+
+## 28 December: a real AI agent in the network
+
+The entrant asked for a Claude subagent to be plugged in as the AI agent. Until then the three agents were fixed Rust code.
+
+**What was live and what is replay.** One Claude subagent, not an API call, answered through a file mailbox (`agents/mailbox.sh`). It played every role, including the attacker, and then audited its own attack. It had also read the source first. So this is not a blind test. Its arithmetic over 18 lines was correct every time. `transcripts/` holds the recorded requests and replies; `demo --replay` signs them again with new keys and runs them with no model.
+
+**Its red team found, and each now has a failing-then-passing test:**
+
+- Deleting the stop file undid a stop. Once seen, a stop now stays.
+- A stopped agent's child processes kept running. The process group is killed.
+- The same ledger with a budget one cent higher earned reputation again.
+- Padded fields (`" travel"`) made an honest agent look wrong.
+- An UPPERCASE copy of a public key joined as a second agent.
+- Junk replies cost nothing while silence cost 5. A replayed reply was free to the attacker.
+- A punished owner could join a fresh agent at 50, or change the owner name's capitals.
+- A rejected worker could still review its replacement.
+- A reply with two different totals was accepted, and an agent's own reason read like a fact. It is now labelled "not checked".
+
+The live runs were recorded before these fixes. Replayed now, the outcomes are the same except that the replay attack costs 5.
+
+**Left as it is:** mailbox write access equals the key, and the limits listed in [SUBMISSION.md](SUBMISSION.md).
+
+`agents/llm.sh` was tested with a stand-in command only, never with a real model.

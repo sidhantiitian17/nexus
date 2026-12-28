@@ -20,6 +20,9 @@ Claimed: luna-calc owned by owner-calc
 Accepted: 0
 Rejected: 1
 Reputation: 50 -> 50
+Attempt 2: bad-mallory, a member with its own key, signs work as luna-calc
+Bad agent reputation: 50 -> 20
+Victim luna-calc reputation: 50 -> 52 (it then did the task itself)
 
 $ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- attack fake-reviews
 Accepted: 0
@@ -47,3 +50,13 @@ A deliberate invalid-input run demonstrates an honest failure and exits with sta
 $ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- demo travel:-1
 error: expense custom-001 has an invalid cents amount
 ```
+
+## AI agent runs
+
+A Claude subagent played the agents live; these replay its recorded answers (`demo --replay transcripts/NAME`, run from `native/dumroo-network/`).
+
+| Run | Team | Outcome |
+| --- | --- | --- |
+| `teamwork` | ai-check, ai-calc, ai-audit | 18 lines, total 73200 cents, both repeated IDs found; each 50 -> 52 |
+| `bad-work` | a-mallory, then ai-calc | two category sums with swapped digits; rejected, a-mallory 50 -> 30 |
+| `impersonation` | a-mallory, then ai-calc | replayed another agent's signed reply; refused, a-mallory 50 -> 45 |

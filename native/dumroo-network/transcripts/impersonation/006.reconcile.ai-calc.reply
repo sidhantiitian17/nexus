@@ -1,0 +1,11 @@
+AGENT ai-calc
+COUNT 18
+TOTAL 73200
+CATEGORY lodging 25800
+CATEGORY meals 8134
+CATEGORY software 7899
+CATEGORY supplies 4599
+CATEGORY travel 26768
+OVER_BUDGET true
+WHY The 18 lines, with both copies of tx-104 and tx-106 counted, total 73200 cents, well above the 25000 budget.
+SIGNATURE 98ad500568ad54618a43536f89f4e6634595e60a83ea2dc4bb091f380d6626091a9b68f394ff4dacc7d0d483654a334230b096883ebacdaefe88df368724e60f

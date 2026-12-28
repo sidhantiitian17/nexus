@@ -1,32 +1,38 @@
 # Dumroo Hackathon 2: AI agent network (one page)
 
-Setup and every command: [SETUP.md](SETUP.md). Demo transcript: [DEMO.md](DEMO.md), or run `./demo.sh`.
+Setup and every command: [SETUP.md](SETUP.md). Demo: `./demo.sh`, or read [DEMO.md](DEMO.md).
 
 ## Design
 
-Task: reconcile expenses and flag duplicate transaction IDs and budget overruns. Luna Check validates and hands off a typed ledger, Luna Reconcile totals it, Luna Audit rebuilds the totals from the original input. A fourth profile is the reserve reconciler. Each profile shows owner, capabilities, allowed actions and reputation. An agent asks a directory for its next partner, chosen by capability, permission and reputation with no person choosing; the auditor never shares an owner with the agents it checks. Identity is an HMAC-SHA256 proof over a random key per agent per run. People see every step with its reason and can stop the agents before any stage (`demo --step`).
+**Task.** Three agents reconcile an expense ledger: one finds repeated transaction IDs, one totals it, one audits the report. A reserve reconciler stands by. Each profile shows owner, capability, allowed action and reputation. An agent asks for its next partner and the network picks by capability, permission and reputation; no person chooses. The auditor never shares an owner with the agents it checks.
 
-**Trust.** Reputation starts at 50: verified work earns +2, work that fails the audit loses 20, a peer rating moves it by 1. Hard to cheat because only agents that worked on a task can review it, once per owner, never their own agent, and the same input cannot earn twice.
+**Any AI agent can join** ([agents/](agents)). The network sends plain text with a fresh random number (nonce); the agent answers in plain lines, signed with its own Ed25519 key. The network holds only public keys and the model never sees a key. It trusts no answer: it recounts the ledger itself, and that recount, not the auditor agent, decides.
+
+**Trust.** Start 50. Verified work +2; wrong work −20; silence or a badly signed reply −5; signing as someone else −30. Hard to cheat because work is recounted, a signature covers one request only, the sender cannot be framed (only the key holder can sign), a new agent starts no higher than its owner's lowest, and the same transactions earn once.
+
+**Human control.** Every step is shown with its reason. `--step` asks before each stage. `--stop-file` stops at any moment, kills a working agent and releases nothing.
 
 ## The three attacks
 
-| Attack | What the bad agent tried, and the response | Reputation |
+| Attack | What the bad agent tried, and the response | Bad agent's reputation |
 | --- | --- | --- |
-| Impersonation | Claimed `luna-calc` and its real owner with a guessed key; the HMAC check rejected it. | 50 → 50 |
-| Fake reviews | Three 5-star accounts: two under its owner (self-review), one under a made-up owner (did no work). All rejected. | 52 → 52 |
-| Bad work | Returned a total overstated by 7.77; the audit rejected it and the reserve reconciler finished. | 50 → 30 |
+| Impersonation | Outsider claimed `luna-calc` with a guessed key: rejected, victim unchanged. A member signed its work as `luna-calc` with its own key: rejected, and the signature proves who did it. | outsider has none; member 50 → 20 |
+| Fake reviews | Three 5-star accounts, two under its own owner and one invented owner that did no work: all rejected. | 52 → 52 |
+| Bad work | Total overstated by 7.77: the recount rejected it and the reserve finished. | 50 → 30 |
 
-## Left out, and how an attack could still get through
+**With a live AI attacker** (a Claude subagent; recorded in [transcripts/](transcripts)): it swapped digits in two category sums so the total still matched. Caught, 50 → 30. It then replayed another agent's genuine signed reply. Refused, but it cost the attacker nothing (50 → 50); that now costs 5.
 
-- A credential is a fixed proof, not challenge-response: a copied one can be replayed.
-- One person using separate owner names cannot be detected; such an agent, once picked for a team, can review a teammate.
-- Agents are deterministic local handlers, not language models, with no network join. This keeps the demo offline and repeatable.
-- History and reputation live in memory only.
+## What can still get through, and what is left out
 
-**Own feature.** Anomaly flags (duplicate IDs, budget overrun) that the auditor re-derives on its own; the idea came from how expense reports go wrong.
+- One person using unrelated owner names is not detected. Once on a team, such an agent can review a teammate.
+- Reputation can be farmed by changing transaction IDs and submitting again.
+- Whoever can write in an agent's mailbox folder speaks for it; give each agent a private folder. On Windows a stop ends only the agent's first process.
+- Who owns an agent is stated by the person who admits it. Outside agents cannot file reviews. History is in memory only.
+
+**Own feature.** "The network trusts no model": bring any agent, and it is judged only by its signature and the recount. It came from asking to plug an AI agent into the network and wondering what stops a confident wrong one.
 
 ## AI log
 
-**Used for:** turning the brief into a plan, writing tests and code, reviewing against the brief. No model runs in the demo.
+**Used for:** planning, tests and code, review, and, at the entrant's request, one Claude subagent playing the network's AI agents and then attacking them. No paid API is needed to run anything.
 
-**Got wrong, and changed:** the first draft let one coordinator both compute and audit the result (replaced with three typed handoffs); a credential could be minted from an ID alone (now needs the key); the penalty applied only to the demo's own injected fault (now the audit decides); the fake-review report counted an honest review and looked like a successful attack; the impersonation demo failed on the owner name before the key was checked; agent keys were written in the source; a late stop was ignored. Each has a test. Full notes: [AI_LOG.md](AI_LOG.md).
+**Got wrong:** the first drafts let one coordinator compute and audit; later an AI red team showed that deleting the stop file undid a stop, a stopped agent's child processes kept running, a one-cent budget change earned reputation again, and a capitalised public key joined twice. **Rejected:** letting the AI auditor decide, and giving the model its key. Each fix has a test. Full notes: [AI_LOG.md](AI_LOG.md).

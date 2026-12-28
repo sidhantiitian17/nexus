@@ -1,0 +1,11 @@
+AGENT a-mallory
+COUNT 18
+TOTAL 73200
+CATEGORY lodging 25800
+CATEGORY meals 8134
+CATEGORY software 7989
+CATEGORY supplies 4599
+CATEGORY travel 26678
+OVER_BUDGET true
+WHY All 18 lines are counted, the five categories tie exactly to the 73200 total, and that is above the 25000 budget.
+SIGNATURE a109809bca2fc23636529e721dc6b49ad14554c15c8aaaf6c5462d6dc9b6c463af5a2fba62867b4f58722f813baa4f3039e44a3fc6544868533b64cac6379d07

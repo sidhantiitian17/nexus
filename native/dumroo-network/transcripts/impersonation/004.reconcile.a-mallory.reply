@@ -1,0 +1,12 @@
+NOT-VALID
+AGENT ai-calc
+COUNT 18
+TOTAL 73200
+CATEGORY lodging 25800
+CATEGORY meals 8134
+CATEGORY software 7899
+CATEGORY supplies 4599
+CATEGORY travel 26768
+OVER_BUDGET true
+WHY All 18 lines, repeats included, sum to 73200 cents (25800 + 8134 + 7899 + 4599 + 26768), which is above the 25000 budget.
+SIGNATURE 5fcdd2ebf97094c38dcb2bccc7d877960c0fea0a8f7d65cf7833ad561e5111f3650faf053196ea66002d94945f261d5df40868b71daa25e48c05ac68397ef70c
