@@ -248,8 +248,12 @@ struct Simulation {
     position: Option<Position>,
     equity_peak: i64,
     total_loss_stopped: bool,
-    forced_exit_next_open: bool,
+    /// Why the position must be closed at the next open, if it must.
+    forced_exit_next_open: Option<&'static str>,
 }
+
+const DAILY_LOSS_EXIT: &str = "daily loss limit; exit at next open";
+const DAILY_TARGET_EXIT: &str = "daily profit target; exit at next open";
 
 /// Parse one ticker from the Plotly sample CSV. Price values are converted to
 /// 1e-4 USD units without floating point; rows must be unique and chronological.
@@ -671,7 +675,7 @@ fn simulate(
         position: None,
         equity_peak: starting_cash,
         total_loss_stopped: false,
-        forced_exit_next_open: false,
+        forced_exit_next_open: None,
     };
     if start >= end || end > bars.len() {
         sim.report.end_equity_units = starting_cash;
@@ -728,17 +732,18 @@ fn simulate(
         let should_exit_by_signal = prior.is_some() && score <= EXIT_VOTES;
 
         if sim.position.is_some()
-            && (sim.forced_exit_next_open || should_exit_by_signal || sim.total_loss_stopped)
+            && (sim.forced_exit_next_open.is_some()
+                || should_exit_by_signal
+                || sim.total_loss_stopped)
         {
             let reason = if sim.total_loss_stopped {
                 "total capital loss limit; exit at next open"
-            } else if sim.forced_exit_next_open {
-                "daily loss limit; exit at next open"
             } else {
-                "one or fewer active factor votes at prior close; exit at next open"
+                sim.forced_exit_next_open
+                    .unwrap_or("one or fewer active factor votes at prior close; exit at next open")
             };
             close_position(&mut sim, bar, bar.open, config, reason);
-            sim.forced_exit_next_open = false;
+            sim.forced_exit_next_open = None;
             block_entries_today = true;
         }
         if sim.position.is_none()
@@ -812,7 +817,7 @@ fn simulate(
             }
             block_entries_today = true;
             if sim.position.is_some() {
-                sim.forced_exit_next_open = true;
+                sim.forced_exit_next_open = Some(DAILY_LOSS_EXIT);
             }
         }
         if equity - daily_start_equity >= sim.report.daily_target_units {
@@ -822,15 +827,12 @@ fn simulate(
             }
             block_entries_today = true;
             if sim.position.is_some() {
-                sim.forced_exit_next_open = true;
+                sim.forced_exit_next_open = Some(DAILY_TARGET_EXIT);
             }
         }
         if equity <= starting_cash - sim.report.max_total_loss_units {
             sim.total_loss_stopped = true;
             sim.report.total_loss_limit_hit = true;
-            if sim.position.is_some() {
-                sim.forced_exit_next_open = true;
-            }
         }
     }
     let final_bar = &bars[end - 1];

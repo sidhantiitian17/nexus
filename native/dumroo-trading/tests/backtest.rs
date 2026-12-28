@@ -273,3 +273,30 @@ fn sample_bar_type_remains_integer_price_safe() {
     };
     assert!(bar.high > bar.open && bar.close >= bar.low);
 }
+
+/// Every trade must carry the true reason it ended.
+#[test]
+fn an_exit_forced_by_the_profit_target_says_so() {
+    let bars = parse_csv(&sample_csv(), "AAPL").unwrap();
+    // A one-cent daily target on a steady uptrend: reached long before 2R,
+    // and no day loses money.
+    let cfg = BacktestConfig {
+        daily_profit_target_bps: 1,
+        ..BacktestConfig::default()
+    };
+    let report = backtest(&bars, &cfg, None);
+    let reasons: Vec<&str> = report
+        .development
+        .closed_trades
+        .iter()
+        .map(|trade| trade.exit_reason.as_str())
+        .collect();
+    assert!(
+        reasons.contains(&"daily profit target; exit at next open"),
+        "{reasons:?}"
+    );
+    assert!(
+        !reasons.iter().any(|r| r.starts_with("daily loss limit")),
+        "{reasons:?}"
+    );
+}
