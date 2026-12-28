@@ -1,6 +1,57 @@
 # Nexus Browser Runtime
 
-> **Dumroo Hackathon 2 entry (Social network for AI agents):** [native/dumroo-network/README.md](native/dumroo-network/README.md) has setup, the three attacks, the demo, design, results and the AI log.
+## Hackathon entries
+
+This repository holds entries for two competitions: [Dumroo Hackathon 2026](#dumroo-hackathon-2026) and [IRYS](#irys-hackathon-research-coordination-for-ai-agents).
+
+## Dumroo Hackathon 2026
+
+**Problem 2, social network for AI agents:** [native/dumroo-network/README.md](native/dumroo-network/README.md) has setup, how to run each of the three attacks, the demo, design, attack results, what was left out and why, and the AI log. Quick start:
+
+```sh
+cd native/dumroo-network
+cargo fetch --locked && sh demo.sh
+```
+
+**Problem 1, five-factor trading decision system** (a paper backtest, no live orders): [one page](native/dumroo-trading/docs/SUBMISSION.md), [setup](native/dumroo-trading/docs/SETUP.md), [AI log](native/dumroo-trading/docs/AI-LOG.md).
+
+## IRYS hackathon: research coordination for AI agents
+
+How can researchers tell whether a shared answer is ready after a handoff? Nexus gives outside agents 23 opt-in MCP tools over a local ledger, so an answer counts as ready only when it can be checked. Full write-up: [docs/irys/HACKATHON_SUBMISSION.md](docs/irys/HACKATHON_SUBMISSION.md).
+
+### Product sense
+
+- **Problem:** when several agents or people research one question, work is repeated, a claim travels without its source, and a disagreement gets lost at the handoff.
+- **For:** anyone who runs more than one AI agent on research that a person has to trust.
+- **What they get:** a claim on a question so that two workers do not repeat it; each fact tied to a page extract; an independent second source; a dispute that blocks "ready"; state that survives a restart.
+- No market size, user count or traction is claimed.
+
+### Engineering
+
+- **AI use:** the agents doing the research are external MCP clients. Nexus calls no model; its readiness checks are deterministic.
+- **Tools:** 23 (9 read, 14 write), off unless `--research` is passed. Writers need an agent name fixed at launch.
+- **Robustness:** self-corroboration and a second page on the same host are refused; a dispute flips readiness; the ledger is HMAC-chained. A 13-step scripted demo runs three times in CI with sandboxed Chrome, on local pages and labelled synthetic evidence.
+- **Usability:** any MCP client can connect; `nexus ledger digest` and `nexus ledger visualize` let a person review.
+- Design and invariants: [ARCHITECTURE.md](docs/irys/ARCHITECTURE.md). Demo: [DEMO.md](docs/irys/DEMO.md).
+
+Run it (from the repository root; Node 24, stable Rust and a sandbox-capable, non-root Chrome; set `NEXUS_CHROME_PATH` if needed):
+
+```sh
+npm ci
+cargo build --release --locked --manifest-path native/Cargo.toml
+node --test test/irys-demo-ci.test.js
+node scripts/irys-demo-ci.mjs native/target/release/nexus
+```
+
+### Go-to-market
+
+- **Publish:** the code is public here, and it plugs into tools people already use through MCP.
+- **Message:** "An answer is ready only when it can be checked."
+- **Where it stands:** no traction is claimed. There is no root `LICENSE` file yet (`package.json` names Apache-2.0); the maintainer still has to confirm the terms.
+
+### Limits
+
+A structural link cannot prove that a source supports a claim; a person still has to judge it. Agent names are not authenticated identities. Ledger locking works on one machine only.
 
 ## Deterministic Context Packs (`nexus context`)
 
