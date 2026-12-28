@@ -2685,6 +2685,43 @@ impl Chrome {
         }
     }
 
+    /// IDLE-SERVE-01: between two commands the page still runs, and with a
+    /// permission every request it makes waits for an answer. Waits up to
+    /// `wait_ms` for `input` (the next command) and answers what the page
+    /// asks meanwhile, by the same rules. False: nothing was waited for
+    /// (Chrome is gone), so the caller waits on its own.
+    pub fn serve_idle(&mut self, input: RawFd, wait_ms: i32) -> bool {
+        let Some(own) = self.read_fd.as_ref().map(|p| p.as_raw()) else {
+            return false;
+        };
+        if self.closed {
+            return false;
+        }
+        let watch = |fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut fds = [watch(input), watch(own)];
+        // SAFETY: two valid pollfd entries that live through the call.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
+        if rc <= 0 || fds[0].revents != 0 {
+            return rc >= 0;
+        }
+        // A frame cut off by the short deadline stays buffered.
+        match self.read_frame_deadline(Instant::now() + Duration::from_millis(20)) {
+            Ok(msg) => {
+                if msg.get("method").is_some() {
+                    if let Some(ev) = self.handle_incoming(msg) {
+                        self.push_event(ev);
+                    }
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Consumes sanitized `Network.responseReceived` Document events and returns
     /// the final HTTP status matching `(frame_id, loader_id)` if present.
     pub fn take_document_status(

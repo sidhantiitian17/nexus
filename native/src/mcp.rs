@@ -1000,11 +1000,13 @@ pub(crate) fn step(
 
 /// stdin reader that wakes every 100 ms to honour SIGINT/SIGTERM
 /// (the term flag), reporting EOF once it is set.
-struct PollStdin<'a> {
+struct PollStdin<'a, F: FnMut() -> bool> {
     stop: &'a AtomicBool,
+    /// Serves the open page while no command runs; true if it waited.
+    idle: F,
 }
 
-impl Read for PollStdin<'_> {
+impl<F: FnMut() -> bool> Read for PollStdin<'_, F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.stop.load(Ordering::Relaxed) {
@@ -1015,7 +1017,8 @@ impl Read for PollStdin<'_> {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+            let wait = if (self.idle)() { 0 } else { 100 };
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait) };
             if rc < 0 {
                 if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
@@ -1041,10 +1044,14 @@ impl Read for PollStdin<'_> {
 /// first browser tool; initialize/tools/list/ping never launch it.
 pub fn run(engine: &mut crate::engine::Engine, stop: &AtomicBool) -> std::process::ExitCode {
     let mut recorder = crate::decision::Recorder::open_if_enabled(&crate::decision::decision_dir());
-    let reader = io::BufReader::with_capacity(64 * 1024, PollStdin { stop });
+    // Never borrowed twice: a command runs only when no input is awaited.
+    let shared = std::cell::RefCell::new(&mut *engine);
+    let idle = || shared.borrow_mut().serve_idle(libc::STDIN_FILENO, 100);
+    let reader = io::BufReader::with_capacity(64 * 1024, PollStdin { stop, idle });
     let mut out = io::stdout().lock();
     {
-        let mut server = Server::new(|cmd: &Value| step(engine, &mut recorder, stop, cmd));
+        let mut server =
+            Server::new(|cmd: &Value| step(&mut shared.borrow_mut(), &mut recorder, stop, cmd));
         serve(reader, &mut out, &mut server, stop);
     }
     let _ = engine.execute(&json!({"op": "exit"}));

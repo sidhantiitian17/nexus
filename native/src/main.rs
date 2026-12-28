@@ -3360,7 +3360,11 @@ enum LineRead {
     Interrupted,
 }
 
-fn read_stdin_line(buf: &mut Vec<u8>, term_flag: &AtomicBool) -> LineRead {
+fn read_stdin_line(
+    engine: &mut engine::Engine,
+    buf: &mut Vec<u8>,
+    term_flag: &AtomicBool,
+) -> LineRead {
     let mut discarding = false;
     loop {
         if term_flag.load(Ordering::Relaxed) {
@@ -3398,7 +3402,10 @@ fn read_stdin_line(buf: &mut Vec<u8>, term_flag: &AtomicBool) -> LineRead {
             events: libc::POLLIN,
             revents: 0,
         };
-        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, 100) };
+        // The page may ask for something while no command runs.
+        let waited = engine.serve_idle(libc::STDIN_FILENO, 100);
+        let wait = if waited { 0 } else { 100 };
+        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, wait) };
         if rc < 0 {
             let err = io::Error::last_os_error().raw_os_error();
             if err == Some(libc::EINTR) {
@@ -3475,7 +3482,7 @@ fn run_stream_mode(
     }
 
     loop {
-        let line = match read_stdin_line(&mut buf, term_flag) {
+        let line = match read_stdin_line(engine, &mut buf, term_flag) {
             LineRead::Line(l) => l,
             LineRead::TooLong => {
                 let resp = make_error_response(

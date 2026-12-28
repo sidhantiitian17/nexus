@@ -13,6 +13,7 @@ const PAGE: &str = r##"<!doctype html><title>Shop</title>
 <button id=sock onclick="try{new WebSocket('ws://'+location.host+'/order')}catch(e){document.title='refused'}">Live</button>
 <form id=f method=post action=/order><input id=q name=q value=1><button id=submit>Help</button></form>
 <button id=search onclick="fetch('/search',{method:'POST',body:'x'}).then(()=>document.title='found')">Search</button>
+<button id=soon onclick="setTimeout(()=>fetch('/search',{method:'POST',body:'x'}).then(()=>document.title='found'),300)">Soon</button>
 <button id=plain onclick="document.title='plain'">Plain</button>
 <a id=link href=/other>Other page</a>"##;
 
@@ -140,6 +141,39 @@ fn no_page_action_places_an_order() {
         r["result"]["bundle"]["fetchBlocked"]["sends"].as_u64() >= Some(7),
         "{r}"
     );
+}
+
+/// IDLE-SERVE-01: what the page asks for between two commands is answered
+/// then, by the same rules, and not held until the next command. A held
+/// order looks like one that never went out, and gets sent again.
+#[test]
+fn between_commands_the_page_is_served_by_the_same_rules() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: Chrome refuses root");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (port, seen) = shop();
+    let mut e = session(dir.path(), port);
+    let (quiet, _keep) = std::os::unix::net::UnixStream::pair().unwrap();
+    let wait = |e: &mut Engine| {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < end {
+            assert!(e.serve_idle(std::os::fd::AsRawFd::as_raw_fd(&quiet), 100));
+        }
+    };
+    let r = e.execute(&json!({"id":"1","op":"click","selector":"#soon"}));
+    assert_eq!(r["ok"], true, "{r}");
+    wait(&mut e);
+    assert_eq!(*seen.lock().unwrap(), ["POST /search"]);
+
+    let r = e.execute(&json!({"id":"2","op":"click","selector":"#late"}));
+    assert_eq!(r["ok"], true, "{r}");
+    wait(&mut e);
+    assert_eq!(*seen.lock().unwrap(), ["POST /search"]);
+    let r = e.execute(&json!({"id":"3","op":"extract","selector":"#plain"}));
+    assert_eq!(r["result"]["sendsStoppedSinceLastAnswer"], 1, "{r}");
 }
 
 /// Without any permission the same holds for every site. Only pages on this
