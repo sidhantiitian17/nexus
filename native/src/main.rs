@@ -8,6 +8,9 @@ mod bundle;
 mod cdp;
 mod consent;
 mod consent_hold;
+mod context_pack;
+mod convergence;
+mod coverage;
 mod cpu_cost;
 mod deadline;
 mod deadline_sched;
@@ -27,11 +30,13 @@ mod gym_sim;
 mod human_approval;
 mod ide;
 mod ir;
+mod iterations;
 mod latency;
 mod ledger;
 #[allow(dead_code)] // MANDATE-01 prototype, not yet wired into dispatch
 mod mandate;
 mod mcp;
+mod memory;
 mod module;
 mod ocr;
 #[allow(dead_code)] // OUTBOX-01 transactional outbox, not yet wired into dispatch
@@ -49,11 +54,14 @@ mod proxy;
 mod replay_guard;
 mod replay_journal;
 mod research;
+mod research_mcp;
 mod schedule;
 mod secret;
+mod signals;
 mod stacks;
 mod stateauth;
 mod strategy;
+mod synthesis;
 #[allow(dead_code)]
 // TATKAL-01 protocol library; CLI wires plan/simulate/status, executor wiring pending
 mod tatkal;
@@ -71,6 +79,7 @@ mod trade_setup;
 mod tradecore;
 mod trust;
 mod upstox_live;
+mod visualize;
 mod worker;
 mod workflow;
 
@@ -100,6 +109,7 @@ enum Mode {
     Bridge,
     Schedule,
     Ledger,
+    Context,
     Bundle,
     ApiSpec,
     Pay,
@@ -121,6 +131,7 @@ enum Mode {
     Trust,
     Tatkal,
     Avatar,
+    Memory,
     Help,
     Version,
 }
@@ -141,6 +152,8 @@ struct CliOpts {
     worker_grant: Option<String>,
     fixture_api: bool,
     mcp: bool,
+    research: bool,
+    research_agent: Option<String>,
     policy: Option<protection::Policy>,
     precision: bool,
     eager: bool,
@@ -153,6 +166,7 @@ struct CliOpts {
     trust_peers: Vec<std::net::IpAddr>,
     schedule_args: Vec<String>,
     ledger_args: Vec<String>,
+    context_args: Vec<String>,
     bundle_args: Vec<String>,
     apispec_args: Vec<String>,
     pay_args: Vec<String>,
@@ -174,6 +188,7 @@ struct CliOpts {
     trust_args: Vec<String>,
     tatkal_args: Vec<String>,
     avatar_args: Vec<String>,
+    memory_args: Vec<String>,
     avatar_hud: bool,
     bundle_id: Option<String>,
     bundle_origin: Option<String>,
@@ -366,6 +381,9 @@ Usage:
   nexus ledger corroborate --agent <id> --target <seq> --citation <url> --hash <sha256> [--text <t>]
   nexus ledger dispute --agent <id> --target <seq> --text <reason> [--citation <url> --hash <sha256>]
   nexus ledger digest [--budget-bytes <n>]   Frontier digest: disputed-first, ready gate
+  nexus ledger visualize --format <json|markdown|mermaid|html> [--budget-bytes <n>] [--max-nodes <n>] [--max-edges <n>] [--max-items <n>] [--max-label-bytes <n>] [--direction <TD|LR>]   Read-only bounded research visualization
+  nexus context pack --query <q> (--manifest <m.json> | --file <p>...) [--root <dir>] [--budget-bytes <n>] [--budget-tokens <n>] [--max-spans <n>] [--format json|compact] [--intent answer|explore|find_all]   Deterministic source-bound context pack (no ML/network/ledger)
+  nexus context open --file <p> --start-byte <n> [--end-byte <m>] [--max-bytes <k>] [--expect-sha256 <64hex>]   Verify and read exact UTF-8 byte range
   nexus bundle declare --file <manifest.json>   Permission bundle: chunks mein declare, approval text print (optional observeFields: {fields, maxObserves, maxBytes} on exact origins)
   nexus bundle approve --id <id>                Tumhare sudo wale sign ko lagata hai; khud approve nahi karta
   nexus bundle check --id <id> --action <op> --site <host>
@@ -605,8 +623,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     };
     let mut fixture_api = false;
     let mut mcp = false;
+    let mut research = false;
+    let mut research_agent: Option<String> = None;
     let mut schedule_args: Vec<String> = Vec::new();
     let mut ledger_args: Vec<String> = Vec::new();
+    let mut context_args: Vec<String> = Vec::new();
     let mut apispec_args: Vec<String> = Vec::new();
     let mut bundle_args: Vec<String> = Vec::new();
     let mut pay_args: Vec<String> = Vec::new();
@@ -628,6 +649,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     let mut trust_args: Vec<String> = Vec::new();
     let mut tatkal_args: Vec<String> = Vec::new();
     let mut avatar_args: Vec<String> = Vec::new();
+    let mut memory_args: Vec<String> = Vec::new();
     let mut bundle_id: Option<String> = None;
     let mut bundle_origin: Option<String> = None;
     let mut worker_grant: Option<String> = None;
@@ -682,6 +704,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "ledger" if mode.is_none() => {
                 mode = Some(Mode::Ledger);
                 ledger_args = args[i + 1..].to_vec();
+                break;
+            }
+            "context" if mode.is_none() => {
+                mode = Some(Mode::Context);
+                context_args = args[i + 1..].to_vec();
                 break;
             }
             "bundle" if mode.is_none() => {
@@ -787,6 +814,11 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
             "avatar" if mode.is_none() => {
                 mode = Some(Mode::Avatar);
                 avatar_args = args[i + 1..].to_vec();
+                break;
+            }
+            "memory" if mode.is_none() => {
+                mode = Some(Mode::Memory);
+                memory_args = args[i + 1..].to_vec();
                 break;
             }
             "--allow-non-loopback" => {
@@ -931,6 +963,31 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
                 }
                 set_mode(&mut mode, Mode::Jsonl)?;
                 mcp = true;
+            }
+            "--research" => {
+                if !seen_singletons.insert("--research") {
+                    return Err(dup("--research"));
+                }
+                research = true;
+            }
+            "--research-agent" => {
+                if !seen_singletons.insert("--research-agent") {
+                    return Err(dup("--research-agent"));
+                }
+                i += 1;
+                let id = args.get(i).ok_or_else(|| {
+                    (
+                        "MALFORMED_INPUT".to_string(),
+                        "Missing agent id for --research-agent".to_string(),
+                    )
+                })?;
+                if id.is_empty() || id.starts_with('-') || !ledger::valid_agent_id(id) {
+                    return Err((
+                        "MALFORMED_INPUT".to_string(),
+                        "Invalid agent id for --research-agent".to_string(),
+                    ));
+                }
+                research_agent = Some(id.clone());
             }
             "--compact" => {
                 if !seen_singletons.insert("--compact") {
@@ -1129,6 +1186,18 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     if mcp && (compact || terse) {
         return Err(bad());
     }
+    if !info_mode && research && !mcp {
+        return Err((
+            "MALFORMED_INPUT".to_string(),
+            "--research requires --mcp".to_string(),
+        ));
+    }
+    if !info_mode && research_agent.is_some() && !research {
+        return Err((
+            "MALFORMED_INPUT".to_string(),
+            "--research-agent requires --research".to_string(),
+        ));
+    }
     if !info_mode && params_seen && resolved_mode != Mode::Replay {
         return Err(bad());
     }
@@ -1321,6 +1390,8 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
     }
     Ok(CliOpts {
         mcp,
+        research,
+        research_agent,
         policy,
         precision,
         eager,
@@ -1345,6 +1416,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         params_seen,
         schedule_args,
         ledger_args,
+        context_args,
         bundle_args,
         apispec_args,
         pay_args,
@@ -1366,6 +1438,7 @@ fn parse_args_from(args: Vec<String>) -> Result<CliOpts, (String, String)> {
         trust_args,
         tatkal_args,
         avatar_args,
+        memory_args,
         avatar_hud,
         bundle_id,
         bundle_origin,
@@ -3360,7 +3433,11 @@ enum LineRead {
     Interrupted,
 }
 
-fn read_stdin_line(buf: &mut Vec<u8>, term_flag: &AtomicBool) -> LineRead {
+fn read_stdin_line(
+    engine: &mut engine::Engine,
+    buf: &mut Vec<u8>,
+    term_flag: &AtomicBool,
+) -> LineRead {
     let mut discarding = false;
     loop {
         if term_flag.load(Ordering::Relaxed) {
@@ -3398,7 +3475,10 @@ fn read_stdin_line(buf: &mut Vec<u8>, term_flag: &AtomicBool) -> LineRead {
             events: libc::POLLIN,
             revents: 0,
         };
-        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, 100) };
+        // The page may ask for something while no command runs.
+        let waited = engine.serve_idle(libc::STDIN_FILENO, 100);
+        let wait = if waited { 0 } else { 100 };
+        let rc = unsafe { libc::poll(&mut pfd as *mut libc::pollfd, 1, wait) };
         if rc < 0 {
             let err = io::Error::last_os_error().raw_os_error();
             if err == Some(libc::EINTR) {
@@ -3475,7 +3555,7 @@ fn run_stream_mode(
     }
 
     loop {
-        let line = match read_stdin_line(&mut buf, term_flag) {
+        let line = match read_stdin_line(engine, &mut buf, term_flag) {
             LineRead::Line(l) => l,
             LineRead::TooLong => {
                 let resp = make_error_response(
@@ -4297,6 +4377,21 @@ fn validate_ledger_args(args: &[String]) -> Result<(), String> {
         ),
         Some("delta") | Some("list") => validate_flag_args(rest, &["--since"], &[], 0),
         Some("digest") => validate_flag_args(rest, &["--budget-bytes"], &[], 0),
+        Some("visualize") => require_exact(
+            rest,
+            &[
+                "--format",
+                "--budget-bytes",
+                "--max-nodes",
+                "--max-edges",
+                "--max-items",
+                "--max-label-bytes",
+                "--direction",
+            ],
+            &[],
+            0,
+            &["--format"],
+        ),
         Some("search") => require_exact(rest, &[], &[], 1, &[]),
         Some("anchor") => {
             validate_flag_args(rest, &["--expect-ledger", "--expect-extracts"], &[], 0)
@@ -4697,6 +4792,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
     match opts.mode {
         Mode::Schedule => Some(("schedule", &opts.schedule_args)),
         Mode::Ledger => Some(("ledger", &opts.ledger_args)),
+        Mode::Context => Some(("context", &opts.context_args)),
         Mode::Bundle => Some(("bundle", &opts.bundle_args)),
         Mode::ApiSpec => Some(("api-spec", &opts.apispec_args)),
         Mode::Pay => Some(("pay", &opts.pay_args)),
@@ -4718,6 +4814,7 @@ fn subcommand_args(opts: &CliOpts) -> Option<(&'static str, &[String])> {
         Mode::Trust => Some(("trust", &opts.trust_args)),
         Mode::Tatkal => Some(("tatkal", &opts.tatkal_args)),
         Mode::Avatar => Some(("avatar", &opts.avatar_args)),
+        Mode::Memory => Some(("memory", &opts.memory_args)),
         _ => None,
     }
 }
@@ -5893,11 +5990,10 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
     }
     let path = ledger::ledger_path();
     let now = schedule::now_unix();
-    let scope_of = |out: &mut io::StdoutLock<'_>| -> Result<String, ExitCode> {
+    let scope_raw = |out: &mut io::StdoutLock<'_>| -> Result<(String, Option<String>), ExitCode> {
         let raw = opt("--scope")
             .ok_or_else(|| fail(out, "LEDGER_INVALID", "ledger needs --scope <url>"))?;
-        ledger::scope_key(&raw, opt("--question").as_deref())
-            .map_err(|code| fail(out, &code, "scope must be an http(s) URL"))
+        Ok((raw, opt("--question")))
     };
     match args.first().map(String::as_str) {
         Some("claim") => {
@@ -5905,7 +6001,7 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                 Some(a) => a,
                 None => return fail(&mut out, "LEDGER_INVALID", "ledger claim needs --agent"),
             };
-            let scope = match scope_of(&mut out) {
+            let (raw_scope, question) = match scope_raw(&mut out) {
                 Ok(s) => s,
                 Err(code) => return code,
             };
@@ -5919,22 +6015,7 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                     )
                 }
             };
-            let result =
-                ledger::with_locked_ledger(&path, |l| match l.claim(&agent, &scope, lease, now) {
-                    Ok(note) => Ok((
-                        json!({"claimed": true, "scope": scope, "holder": agent,
-                               "leaseExpiry": note.lease_expiry, "seq": note.seq}),
-                        Some(note),
-                    )),
-                    Err(ledger::ClaimError::Conflict(conflict)) => Ok((
-                        json!({"claimed": false, "scope": scope,
-                               "holder": conflict.holder,
-                               "leaseExpiry": conflict.lease_expiry}),
-                        None,
-                    )),
-                    Err(ledger::ClaimError::Invalid(code)) => Err(code),
-                });
-            match result {
+            match research_mcp::claim(&path, &agent, &raw_scope, question.as_deref(), lease, now) {
                 Ok(result) => {
                     write_json_line(
                         &mut out,
@@ -5943,7 +6024,7 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                     );
                     ExitCode::SUCCESS
                 }
-                Err(code) => fail(&mut out, &code, "Ledger unreadable; refusing to reset it"),
+                Err((code, msg)) => fail(&mut out, &code, msg),
             }
         }
         Some("release") => {
@@ -5951,25 +6032,20 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                 Some(a) => a,
                 None => return fail(&mut out, "LEDGER_INVALID", "ledger release needs --agent"),
             };
-            let scope = match scope_of(&mut out) {
+            let (raw_scope, question) = match scope_raw(&mut out) {
                 Ok(s) => s,
                 Err(code) => return code,
             };
-            let result = ledger::with_locked_ledger(&path, |l| {
-                let note = l.release(&agent, &scope, now)?;
-                Ok((note.seq, Some(note)))
-            });
-            match result {
-                Ok(seq) => {
+            match research_mcp::release(&path, &agent, &raw_scope, question.as_deref(), now) {
+                Ok(result) => {
                     write_json_line(
                         &mut out,
                         &json!({"ok": true, "op": "ledger-release",
-                                "result": {"released": true, "scope": scope, "seq": seq},
-                                "modelCalls": 0}),
+                                "result": result, "modelCalls": 0}),
                     );
                     ExitCode::SUCCESS
                 }
-                Err(code) => fail(&mut out, &code, "Only the claim holder can release"),
+                Err((code, msg)) => fail(&mut out, &code, msg),
             }
         }
         Some("note") => {
@@ -5983,43 +6059,31 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                     )
                 }
             };
-            let kind = match ledger::NoteKind::parse(&kind_raw) {
-                Ok(k) => k,
-                Err(code) => {
-                    return fail(&mut out, &code, "kind must be FACT|FAIL|OBSERVED|RESULT (CORROBORATE/DISPUTE have their own commands)")
-                }
-            };
-            let scope = match scope_of(&mut out) {
+            let (raw_scope, question) = match scope_raw(&mut out) {
                 Ok(s) => s,
                 Err(code) => return code,
             };
             let (text, citation, hash) = (opt("--text"), opt("--citation"), opt("--hash"));
-            let result = ledger::with_locked_ledger(&path, |l| {
-                let note = l.note(
-                    kind,
-                    &agent,
-                    &scope,
-                    text.as_deref(),
-                    citation.as_deref(),
-                    hash.as_deref(),
-                    now,
-                )?;
-                Ok((note.clone(), Some(note)))
-            });
-            match result {
-                Ok(note) => {
+            match research_mcp::note(
+                &path,
+                &agent,
+                &kind_raw,
+                &raw_scope,
+                question.as_deref(),
+                text.as_deref(),
+                citation.as_deref(),
+                hash.as_deref(),
+                now,
+            ) {
+                Ok(result) => {
                     write_json_line(
                         &mut out,
                         &json!({"ok": true, "op": "ledger-note",
-                                "result": {"note": note}, "modelCalls": 0}),
+                                "result": result, "modelCalls": 0}),
                     );
                     ExitCode::SUCCESS
                 }
-                Err(code) => fail(
-                    &mut out,
-                    &code,
-                    "FACT needs --citation <url> and --hash <sha256> of an extract Nexus recorded (run extract first; LEDGER_EVIDENCE_UNBOUND means no recorded extract matches)",
-                ),
+                Err((code, msg)) => fail(&mut out, &code, msg),
             }
         }
         Some("delta") | Some("list") => {
@@ -6074,43 +6138,38 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                 }
             };
             let (text, citation, hash) = (opt("--text"), opt("--citation"), opt("--hash"));
-            let result = ledger::with_locked_ledger(&path, |l| {
-                let note = if dispute {
-                    l.dispute(
-                        &agent,
-                        target,
-                        text.as_deref(),
-                        citation.as_deref(),
-                        hash.as_deref(),
-                        now,
-                    )?
-                } else {
-                    l.corroborate(
-                        &agent,
-                        target,
-                        citation.as_deref(),
-                        hash.as_deref(),
-                        text.as_deref(),
-                        now,
-                    )?
-                };
-                Ok((note.clone(), Some(note)))
-            });
+            let result = if dispute {
+                research_mcp::dispute(
+                    &path,
+                    &agent,
+                    target,
+                    text.as_deref(),
+                    citation.as_deref(),
+                    hash.as_deref(),
+                    now,
+                )
+            } else {
+                research_mcp::corroborate(
+                    &path,
+                    &agent,
+                    target,
+                    citation.as_deref(),
+                    hash.as_deref(),
+                    text.as_deref(),
+                    now,
+                )
+            };
             match result {
-                Ok(note) => {
+                Ok(result) => {
                     write_json_line(
                         &mut out,
                         &json!({"ok": true,
                                 "op": if dispute { "ledger-dispute" } else { "ledger-corroborate" },
-                                "result": {"note": note}, "modelCalls": 0}),
+                                "result": result, "modelCalls": 0}),
                     );
                     ExitCode::SUCCESS
                 }
-                Err(code) => fail(
-                    &mut out,
-                    &code,
-                    "Corroboration needs a different agent + independent-host evidence; dispute needs a reason",
-                ),
+                Err((code, msg)) => fail(&mut out, &code, msg),
             }
         }
         Some("digest") => {
@@ -6124,9 +6183,8 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                     )
                 }
             };
-            match ledger::load_ledger(&path) {
-                Ok(l) => {
-                    let digest = research::digest(&l, now, budget);
+            match research_mcp::digest_json(&path, budget, now) {
+                Ok(digest) => {
                     write_json_line(
                         &mut out,
                         &json!({"ok": true, "op": "ledger-digest",
@@ -6134,6 +6192,71 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
                     );
                     ExitCode::SUCCESS
                 }
+                Err((code, msg)) => fail(&mut out, &code, msg),
+            }
+        }
+        Some("visualize") => {
+            let fmt_raw = match opt("--format") {
+                Some(f) => f,
+                None => return fail(&mut out, "LEDGER_INVALID", "ledger visualize needs --format"),
+            };
+            let format = match visualize::Format::parse(&fmt_raw) {
+                Ok(f) => f,
+                Err(msg) => return fail(&mut out, "LEDGER_INVALID", msg),
+            };
+            let direction = match opt("--direction") {
+                Some(raw) => match visualize::Direction::parse(&raw) {
+                    Ok(d) => d,
+                    Err(msg) => return fail(&mut out, "LEDGER_INVALID", msg),
+                },
+                None => visualize::Direction::Td,
+            };
+            let parse_usize = |name: &str, default: usize| -> Result<usize, ExitCode> {
+                match ledger_opt_u64(args, name, default as u64) {
+                    Ok(v) => usize::try_from(v).map_err(|_| {
+                        ExitCode::from(2)
+                    }),
+                    Err(()) => Err(ExitCode::from(2)),
+                }
+            };
+            let opts = match (
+                parse_usize("--budget-bytes", visualize::DEFAULT_BUDGET_BYTES),
+                parse_usize("--max-nodes", visualize::DEFAULT_MAX_NODES),
+                parse_usize("--max-edges", visualize::DEFAULT_MAX_EDGES),
+                parse_usize("--max-items", visualize::DEFAULT_MAX_ITEMS),
+                parse_usize("--max-label-bytes", visualize::DEFAULT_MAX_LABEL_BYTES),
+            ) {
+                (Ok(budget_bytes), Ok(max_nodes), Ok(max_edges), Ok(max_items), Ok(max_label_bytes)) => {
+                    visualize::ExportOptions {
+                        format,
+                        budget_bytes,
+                        max_nodes,
+                        max_edges,
+                        max_items,
+                        max_label_bytes,
+                        direction,
+                    }
+                }
+                _ => {
+                    return fail(
+                        &mut out,
+                        "LEDGER_INVALID",
+                        "ledger visualize numeric bound invalid",
+                    )
+                }
+            };
+            match ledger::load_ledger(&path) {
+                Ok(l) => match visualize::export_ledger(&l, opts, now) {
+                    Ok(rendered) => {
+                        let _ = out.write_all(rendered.as_bytes());
+                        if !rendered.ends_with('\n') {
+                            let _ = out.write_all(b"\n");
+                        }
+                        let _ = out.flush();
+                        ExitCode::SUCCESS
+                    }
+                    Err((code, msg)) => fail(&mut out, code, msg),
+                },
                 Err(code) => fail(&mut out, &code, "Ledger unreadable; refusing to reset it"),
             }
         }
@@ -6203,8 +6326,35 @@ fn run_ledger_mode(args: &[String]) -> ExitCode {
         _ => fail(
             &mut out,
             "LEDGER_INVALID",
-            "Usage: ledger claim|release|note|corroborate|dispute|digest|delta|list|search|anchor",
+            "Usage: ledger claim|release|note|corroborate|dispute|digest|visualize|delta|list|search|anchor",
         ),
+    }
+}
+
+fn run_context_mode(args: &[String]) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let cmd = match context_pack::parse_command(args) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            write_json_line(
+                &mut out,
+                &make_error_response(None, Some("context"), code, &msg, None),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    match context_pack::execute(cmd) {
+        Ok(val) => {
+            write_json_line(&mut out, &val);
+            ExitCode::SUCCESS
+        }
+        Err((code, msg)) => {
+            write_json_line(
+                &mut out,
+                &make_error_response(None, Some("context"), code, &msg, None),
+            );
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -7391,6 +7541,7 @@ fn main() -> ExitCode {
         Mode::Bridge => run_bridge_mode(opts),
         Mode::Schedule => run_schedule_mode(&opts.schedule_args),
         Mode::Ledger => run_ledger_mode(&opts.ledger_args),
+        Mode::Context => run_context_mode(&opts.context_args),
         Mode::Bundle => run_bundle_mode(&opts.bundle_args),
         Mode::ApiSpec => run_apispec_mode(&opts.apispec_args),
         Mode::Pay => run_pay_mode(&opts.pay_args),
@@ -7447,6 +7598,7 @@ fn main() -> ExitCode {
         Mode::Trust => run_trust_mode(&opts.trust_args),
         Mode::Tatkal => run_tatkal_mode(&opts.tatkal_args),
         Mode::Avatar => avatar::run_avatar_mode(&opts.avatar_args),
+        Mode::Memory => memory::run_memory_mode(&opts.memory_args),
         Mode::Replay | Mode::Jsonl | Mode::Interactive => {
             let term_flag = Arc::new(AtomicBool::new(false));
             let _ = flag::register(SIGINT, Arc::clone(&term_flag));
@@ -7476,7 +7628,12 @@ fn main() -> ExitCode {
             }
             match opts.mode {
                 Mode::Replay => run_replay_mode(&mut engine, &opts, &term_flag),
-                Mode::Jsonl if opts.mcp => mcp::run(&mut engine, &term_flag),
+                Mode::Jsonl if opts.mcp => {
+                    let research_cfg = opts.research.then(|| research_mcp::ResearchConfig {
+                        agent: opts.research_agent.clone(),
+                    });
+                    mcp::run(&mut engine, &term_flag, research_cfg)
+                }
                 Mode::Jsonl => run_stream_mode(
                     &mut engine,
                     false,

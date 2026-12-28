@@ -824,6 +824,152 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "fix_replay_preflight",
             "Fix details.invalidSteps; zero steps executed, then send the corrected replay.",
         ),
+        // Ledger & research MCP codes (SWARM-01 / RESEARCH-01).
+        "LEDGER_INVALID" | "RESEARCH_INVALID" => spec(
+            false,
+            "fix_input",
+            "Fix the invalid ledger or research argument and resend.",
+        ),
+        "LEDGER_NOT_HOLDER" => spec(
+            false,
+            "check_claim_holder",
+            "Only the current claim holder can release this scope.",
+        ),
+        "LEDGER_FACT_UNVERIFIED" => spec(
+            false,
+            "provide_bound_evidence",
+            "Provide a public http(s) citation URL and 64-hex extract SHA-256.",
+        ),
+        "LEDGER_EVIDENCE_UNBOUND" => spec(
+            false,
+            "extract_before_fact",
+            "Extract the cited page through Nexus. For signal resolution use the exact URL and hash from a linked FACT or independent corroboration.",
+        ),
+        "LEDGER_CORRUPT" | "EXTRACT_REGISTRY_CORRUPT" => spec(
+            false,
+            "inspect_ledger_integrity",
+            "Ledger or extract registry failed integrity verification; do not reset it automatically.",
+        ),
+        "EXTRACT_NOT_RECORDABLE" => spec(
+            false,
+            "use_public_extract",
+            "Only non-empty extracts from public http(s) URLs can be recorded as evidence.",
+        ),
+        "RESEARCH_TARGET_INVALID" => spec(
+            false,
+            "check_target_seq",
+            "targetSeq must reference an existing FACT note.",
+        ),
+        "RESEARCH_SELF_CORROBORATION" | "RESEARCH_NOT_INDEPENDENT" => spec(
+            false,
+            "use_independent_source",
+            "Corroboration requires a different agent, registrable host, and extract hash.",
+        ),
+        "RESEARCH_DUPLICATE" => spec(
+            false,
+            "skip_duplicate_vote",
+            "This agent has already recorded that judgement for the target FACT.",
+        ),
+        "RESEARCH_AGENT_REQUIRED" => spec(
+            false,
+            "configure_launcher",
+            "Relaunch with --mcp --research --research-agent <id> to enable research writes.",
+        ),
+        "SIGNAL_INVALID" => spec(
+            false,
+            "fix_input",
+            "Check signal fields and text (<=512 bytes). RESOLVED requires rationale and 1-8 original FACT refs or exact scope if none.",
+        ),
+        "SIGNAL_NOT_FOUND" => spec(
+            false,
+            "check_target_seq",
+            "Use the creation seq of an existing structured signal note.",
+        ),
+        "SIGNAL_TRANSITION_INVALID" => spec(
+            false,
+            "fix_input",
+            "Check current status and protection. Resolve active signals with linked evidence and rationale. Clear disputes before critical resolution. Only unprotected active signals allow reasoned expiry.",
+        ),
+        "RESEARCH_CORROBORATION_REQUIRED" => spec(
+            false,
+            "use_independent_source",
+            "Record an independent verified CORROBORATE note on the FACT before resolving a dispute or critical signal.",
+        ),
+        "RESEARCH_DISPUTE_INVALID" => spec(
+            false,
+            "check_target_seq",
+            "Pass the seq of an existing DISPUTE note targeting the specified FACT.",
+        ),
+        "COVERAGE_INVALID" => spec(
+            false,
+            "fix_coverage_input",
+            "Fix the document coverage argument (name, contentHash+textBytes, sections, or markAll).",
+        ),
+        "COVERAGE_DUPLICATE_SECTION" => spec(
+            false,
+            "deduplicate_sections",
+            "Remove duplicate section identifiers from the sections array.",
+        ),
+        "COVERAGE_UNKNOWN_SECTION" => spec(
+            false,
+            "use_registered_section_id",
+            "Use section IDs returned when registering the current document revision.",
+        ),
+        "COVERAGE_DOC_NOT_FOUND" => spec(
+            false,
+            "register_document_first",
+            "Register the document with nexus_research_doc_add before marking sections read.",
+        ),
+        "COVERAGE_REQUIRED_LOCKED" => spec(
+            false,
+            "keep_document_required",
+            "Only the agent that made this document required can make it optional.",
+        ),
+        "COVERAGE_REVISION_CONFLICT" => spec(
+            true,
+            "refresh_coverage_and_retry",
+            "Reload current document revision via nexus_research_coverage and retry with matching expectedRevision.",
+        ),
+        "ITERATION_INVALID" => spec(
+            false,
+            "fix_iteration_input",
+            "Check iteration action, caps, questions, budgetSpend, budgetReserve, or rationale.",
+        ),
+        "ITERATION_NOT_FOUND" => spec(
+            false,
+            "open_iteration_first",
+            "Open an active iteration via nexus_research_iteration_step before assigning or completing.",
+        ),
+        "ITERATION_INTERRUPTED" => spec(
+            false,
+            "recover_interrupted_iteration",
+            "An iteration is already open; inspect nexus_research_iteration_status and explicitly complete or cancel it.",
+        ),
+        "ITERATION_STOPPED" => spec(
+            false,
+            "start_new_research_home",
+            "The iterative research run has already reached a deterministic stop or cancellation state.",
+        ),
+        "ITERATION_CONFLICT" => spec(
+            true,
+            "refresh_iteration_and_retry",
+            "Reload nexus_research_iteration_status and retry with matching expectedIteration and iterationId.",
+        ),
+        "ITERATION_DUPLICATE_ASSIGNMENT" => spec(
+            false,
+            "skip_duplicate_assignment",
+            "That canonical scope/question is already assigned in this iteration or claimed by another agent.",
+        ),
+        "ITERATION_BUDGET_EXHAUSTED" => spec(
+            false,
+            "stop_or_reconcile_budget",
+            "Requested spend or reservation exceeds the persisted research budget.",
+        ),
+        "ITERATION_CANCELLED" => spec(
+            false,
+            "respect_cancellation",
+            "Cooperative worker cancellation was requested; no iteration mutation was committed.",
+        ),
         _ => return None,
     })
 }
@@ -1194,6 +1340,7 @@ mod tests {
             include_str!("deadline_sched_tests.rs"),
         ),
         ("mcp.rs", include_str!("mcp.rs")),
+        ("research_mcp.rs", include_str!("research_mcp.rs")),
         ("engine/warm_reset.rs", include_str!("engine/warm_reset.rs")),
         ("cdp/warm_context.rs", include_str!("cdp/warm_context.rs")),
         ("cpu_cost.rs", include_str!("cpu_cost.rs")),

@@ -1,5 +1,17 @@
 # Nexus Browser Runtime
 
+## Deterministic Context Packs (`nexus context`)
+
+`nexus context pack` builds byte-for-byte deterministic, source-bound context
+packs over an explicit local file allow-list or manifest (no ML, no encoder,
+no network, zero `NEXUS_HOME`/ledger writes, zero new Cargo dependencies).
+`nexus context open` verifies and reads exact UTF-8 byte ranges for omission
+recovery. On an 8-file 23,462 B workload (debug binary, n=5), `json` @ 8192 B
+delivered 5,242 B (-77.7%, 100% oracle retention, 4/4 SHA-256 citations) and
+`compact` @ 8192 B delivered 4,913 B (-79.1% vs raw, -6.3% vs `json`).
+See [docs/CONTEXT.md](docs/CONTEXT.md) for schema, tokenizer documentation,
+full benchmark table, honest limits, and verification commands.
+
 ## MCP (Model Context Protocol)
 
 `bin/nexus --mcp` serves MCP over stdio (newline-delimited JSON-RPC 2.0,
@@ -23,6 +35,80 @@ recorded in the same decision step log when that is switched on).
   deadline_compile deadline_run deadline_arm deadline_status deadline_cancel
   consent_preview consent_send consent_arm consent_hold consent_held
   consent_release consent_deny`.
+- Optional research MCP tools (opt-in only, hidden by default; **23 tools: 9
+  read, 14 write**): default `--mcp` exposes zero `nexus_research_*` tools
+  (`UNSUPPORTED_OP`). Pass `--research` with `--mcp` to expose the **9
+  read-only tools**: `nexus_research_read`, `nexus_research_digest`,
+  `nexus_research_status`, `nexus_research_signal_list`,
+  `nexus_research_dispute_audit`, `nexus_research_coverage`,
+  `nexus_research_convergence`, `nexus_research_synthesis`, and
+  `nexus_research_iteration_status`. Add `--research-agent <id>` at launch to
+  pin writer identity and also enable the **14 write tools**:
+  `nexus_research_claim`, `nexus_research_release`, `nexus_research_note`,
+  `nexus_research_fact`, `nexus_research_corroborate`,
+  `nexus_research_dispute`, `nexus_research_signal_create`,
+  `nexus_research_signal_update`, `nexus_research_resolve_dispute`,
+  `nexus_research_doc_add`, `nexus_research_doc_mark_read`,
+  `nexus_research_iteration_step`, `nexus_research_iteration_assign`, and
+  `nexus_research_iteration_cancel`. Every tool enforces
+  `additionalProperties: false`; write tools never accept an `agent` argument
+  (JSON-RPC `-32602`), and no research tool accepts `path`, `ledgerPath`,
+  `grant`, `bundle`, `op`, `id`, `score`, `override`, `ignoreSignals`, or
+  `allowPartial`. Compared with the `nexus ledger` CLI, MCP pins writer
+  identity at launch, adds bounded read paging (`nexus_research_read`),
+  status/coverage/convergence/synthesis/iteration views, and shares the same
+  locked `STATE-AUTH-01` ledger (`flock` + HMAC chain):
+  - **Document coverage**: versioned metadata-only registration (raw body never
+    persisted), per-agent section reads, revision-bump invalidation, CAS checks,
+    and separate extract verification
+    ([docs/irys/DOCUMENT_COVERAGE.md](docs/irys/DOCUMENT_COVERAGE.md)).
+  - **Signal escalation and resolution**. Duplicate reports retain the highest
+    active severity across restarts. Critical signals, missing evidence or
+    citations, and high-severity contradictions or source conflicts require
+    resolution. Supply a rationale, linked FACT sequences and the exact URL
+    and hash from a supporting fact or independent corroboration. Critical
+    cases require a different resolver from the creator and independent
+    corroboration for each undisputed supporting fact. These checks establish
+    structural linkage only. [Signal contract](docs/SIGNALS.md)
+  - **Convergence gate**: unified hard readiness gate across CLI
+    `nexus ledger digest` and MCP `digest`/`status`/`convergence` with no
+    scoring override ([docs/CONVERGENCE.md](docs/CONVERGENCE.md)).
+  - **Synthesis**: deterministic, bounded, read-only JSON + escaped Markdown
+    synthesis (`nexus_research_synthesis`) with real verified citations only;
+    disputed/unconfirmed/unverified facts stay excluded from
+    `verifiedFindings` ([docs/SYNTHESIS.md](docs/SYNTHESIS.md)).
+  - **Iterations**: explicit CAS-guarded `open`/`complete`/`assign`/`cancel`
+    steps (no autonomous loop or background thread), duplicate assignment
+    rejection, carry-forward of unresolved signals and questions, interruption
+    recovery, and deterministic stops (`CONVERGED`, exhaustion, stagnation,
+    `CANCELLED`) ([docs/ITERATIONS.md](docs/ITERATIONS.md)).
+  - **Visualization (CLI-only, read-only)**: `nexus ledger visualize --format
+    json|markdown|mermaid|html` writes bounded, deterministic, sanitized output
+    to stdout only with zero disk writes, no scripts, and no active links
+    ([docs/VISUALIZATION.md](docs/VISUALIZATION.md)).
+  - **Memory (experimental CLI-only, separate from ledger)**: `nexus memory`
+    provides operator-root project-isolated storage (`--root`, `--project`,
+    `unverified_memory`, hard `forget` scrubbing) with zero MCP exposure and no
+    reads/writes to `ledger.jsonl` ([docs/irys/memory.md](docs/irys/memory.md),
+    [docs/irys/MEMORY_INTEGRATION.md](docs/irys/MEMORY_INTEGRATION.md)).
+  - **Reproducible demo**. CI runs a scripted 13-stage research scenario
+    three times against the locked release binary with sandboxed Chrome,
+    real stdio MCP and synthetic evidence. [Demo guide](docs/irys/DEMO.md)
+  - **Separate external AI exercise**. The parent selected HTTP 204 as the
+    topic. The child chose sources and relayed the parent's review. Two
+    facts and four citations reached ready status after restart. Agent
+    labels lack identity authentication and the sandbox probe was
+    unverified for that run. [Submission draft](docs/irys/HACKATHON_SUBMISSION.md)
+  - **Limits**. Loopback citations are refused by `ledger::evidence_ok` and
+    no extract-registration CLI exists (tests/demo seed explicitly labeled
+    `SYNTHETIC_TEST_EVIDENCE` `.example` extracts); extract hashes prove
+    recorded provenance rather than semantic entailment; HTML visualization is
+    static-only (no JS/interactive pan-zoom/active links); `activeClaims` is
+    point-in-time; memory is CLI-only with escaped `LIKE` search and scrubs
+    SQLite/WAL only; `STATE-AUTH-01` uses a same-UID `0600` key and local
+    `flock`; outer container sandboxes blocking user namespaces cannot launch
+    sandboxed Chrome. See [docs/RESEARCH.md](docs/RESEARCH.md) for current
+    verification counts and details.
 - Consent approval is **human-only** on every face, JSONL included:
   `consent_approve` answers `CONSENT_HUMAN_ONLY` and is never executed. The
   person approves with a root command that asks for their password

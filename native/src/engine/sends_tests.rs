@@ -13,8 +13,11 @@ const PAGE: &str = r##"<!doctype html><title>Shop</title>
 <button id=sock onclick="try{new WebSocket('ws://'+location.host+'/order')}catch(e){document.title='refused'}">Live</button>
 <form id=f method=post action=/order><input id=q name=q value=1><button id=submit>Help</button></form>
 <button id=search onclick="fetch('/search',{method:'POST',body:'x'}).then(()=>document.title='found')">Search</button>
+<button id=soon onclick="setTimeout(()=>fetch('/search',{method:'POST',body:'x'}).then(()=>document.title='found'),300)">Soon</button>
 <button id=plain onclick="document.title='plain'">Plain</button>
-<a id=link href=/other>Other page</a>"##;
+<a id=link href=/other>Other page</a>
+<input id=date oninput="if(this.value==='1/11/2026')this.value='11/1/2026'">
+<input id=phone oninput="this.value=this.value.replace(/^(\d{3})(\d{3})(\d{4})$/,'($1) $2-$3')">"##;
 
 /// Serves the shop and lists every request line except the page's own.
 fn shop() -> (u16, Arc<Mutex<Vec<String>>>) {
@@ -142,6 +145,39 @@ fn no_page_action_places_an_order() {
     );
 }
 
+/// IDLE-SERVE-01: what the page asks for between two commands is answered
+/// then, by the same rules, and not held until the next command. A held
+/// order looks like one that never went out, and gets sent again.
+#[test]
+fn between_commands_the_page_is_served_by_the_same_rules() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: Chrome refuses root");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (port, seen) = shop();
+    let mut e = session(dir.path(), port);
+    let (quiet, _keep) = std::os::unix::net::UnixStream::pair().unwrap();
+    let wait = |e: &mut Engine| {
+        let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < end {
+            assert!(e.serve_idle(std::os::fd::AsRawFd::as_raw_fd(&quiet), 100));
+        }
+    };
+    let r = e.execute(&json!({"id":"1","op":"click","selector":"#soon"}));
+    assert_eq!(r["ok"], true, "{r}");
+    wait(&mut e);
+    assert_eq!(*seen.lock().unwrap(), ["POST /search"]);
+
+    let r = e.execute(&json!({"id":"2","op":"click","selector":"#late"}));
+    assert_eq!(r["ok"], true, "{r}");
+    wait(&mut e);
+    assert_eq!(*seen.lock().unwrap(), ["POST /search"]);
+    let r = e.execute(&json!({"id":"3","op":"extract","selector":"#plain"}));
+    assert_eq!(r["result"]["sendsStoppedSinceLastAnswer"], 1, "{r}");
+}
+
 /// Without any permission the same holds for every site. Only pages on this
 /// machine itself may send, so that local development needs no signature.
 #[test]
@@ -183,4 +219,25 @@ fn without_a_permission_no_site_gets_an_order() {
     assert_eq!(r["ok"], true, "{r}");
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(*seen.lock().unwrap(), ["GET /other", "POST /search"]);
+}
+
+/// FILL-MASK-02: a page may add its own separators, but not move a
+/// date's digits from one part to another.
+#[test]
+fn a_fill_that_moves_digits_between_date_parts_is_not_confirmed() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("skip: Chrome refuses root");
+        return;
+    }
+    let (port, _seen) = shop();
+    let mut e = Engine::new();
+    let url = format!("http://127.0.0.1:{port}/");
+    let r = e.execute(&json!({"id":"0","op":"navigate","url":url}));
+    assert_eq!(r["ok"], true, "{r}");
+    let r = e.execute(&json!({"id":"1","op":"fill","selector":"#phone","value":"5551234567"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["regroupedByPage"], true, "{r}");
+    let r = e.execute(&json!({"id":"2","op":"fill","selector":"#date","value":"1/11/2026"}));
+    assert_eq!(r["ok"], false, "{r}");
 }
