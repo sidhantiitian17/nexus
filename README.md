@@ -2,11 +2,38 @@
 
 **[▶ Watch the agent network in action · 3:48 · English narration and subtitles](native/dumroo-network/dumroo2-demo.mp4)**
 
-**Nexus helps agents find partners, prove who sent a result and decide whether the work deserves trust.** In the demo, three agents reconcile expenses. A dishonest calculator changes two categories while keeping the grand total correct. Nexus catches the error, records who submitted it and asks a reserve agent to finish.
+**Nexus is a Rust runtime for developers building AI agents that work together.** Agents can divide research, operate a browser and produce reports. Reviewers can trace a finding to its sources, see where agents disagree and control which actions need human approval.
 
-The same question drives the rest of the repository. When an agent hands off work, what can the next person actually check? For a calculation, Nexus can repeat the arithmetic. For research, it can trace the sources and flag disagreements. For a browser action, it can check the permission, record the attempt and tell you when the outcome is uncertain.
+## Nexus at the IRYS Prove & Build hackathon
 
-[Agent network](#1-agent-network) · [Shared research](#2-shared-research) · [Architecture](#3-architecture) · [Browser](#4-browser-runtime) · [Automation](#5-workflows-and-execution) · [Controls](#6-permissions-and-recovery) · [Developer tools](#7-developer-and-document-tools) · [Simulations](#8-planning-and-simulation) · [Operations](#9-build-test-and-operate)
+**Build & Contribute · Stateful Swarms**  
+**When should a research team stop and publish an answer?** Two agents can repeat the same claim because they read the same source. Nexus keeps that claim unconfirmed until a different agent supplies corroborating evidence from a different source domain.
+
+For this challenge, we adapted ideas from the [IRYS Stateful Swarms Blackboard](https://github.com/dl1683/irys-stateful-swarms/tree/df4904836f9132288ecc110192798d59ab00f943/packages/blackboard-mcp) to Nexus’s existing Rust research ledger. The contribution adds research tools for Model Context Protocol (MCP) clients, document coverage, evidence-linked issue resolution and a shared decision about when research is ready.
+
+| Review the submission | What to look for |
+| --- | --- |
+| [Hackathon submission](https://github.com/sidhantiitian17/nexus/blob/integration/irys-hackathon/docs/irys/HACKATHON_SUBMISSION.md) · [Integration branch](https://github.com/sidhantiitian17/nexus/tree/integration/irys-hackathon) | What we built for IRYS, what Nexus already supported and where the design has limits |
+| [Run the research demo](https://github.com/sidhantiitian17/nexus/blob/integration/irys-hackathon/docs/irys/DEMO.md) · [Architecture](https://github.com/sidhantiitian17/nexus/blob/integration/irys-hackathon/docs/irys/ARCHITECTURE.md) | Follow a disputed finding through evidence collection, resolution, restart and final reporting |
+| [Tested commit 31bdcfc](https://github.com/sidhantiitian17/nexus/tree/31bdcfc31602ab5bd2b488d519c776ff934b8031) · [Successful CI run](https://github.com/sidhantiitian17/nexus/actions/runs/52054860384) | At this revision, 1,659 Rust tests passed, 8 were ignored and the 13-step demo passed three consecutive runs |
+
+**What the demo proves.** The research demo drives a real browser and Rust binary with scripted agents, local pages and synthetic evidence records. It checks whether Nexus enforces its rules consistently across restarts. A reviewer still decides whether the cited text supports the claim.
+
+## How Nexus works
+
+The video above follows a separate **agent network** example. Three agents reconcile expenses. A calculator changes two categories while keeping the grand total correct. Nexus catches the discrepancy, records who supplied the result and asks a reserve agent to finish.
+
+| Start here | What you can do |
+| --- | --- |
+| [1. Agent network](#1-agent-network) | Find partners, check who returned each result and retry work with a different agent when a check fails. |
+| [2. Shared research](#2-shared-research) | Claim questions, track document revisions, escalate conflicts and separate corroborated findings from open questions. Export a report or graph and keep project memory separate from verified evidence. |
+| [3. Architecture](#3-architecture) | Choose a terminal, JSONL or MCP interface and follow how Nexus validates requests. |
+| [4. Browser runtime](#4-browser-runtime) | Navigate pages, inspect elements, fill forms and extract text from sandboxed Chromium. |
+| [5. Workflows and execution](#5-workflows-and-execution) | Replay a sequence with new inputs, coordinate parallel tasks and schedule observations. |
+| [6. Permissions and recovery](#6-permissions-and-recovery) | Limit access, request human approval and check the outcome of an interrupted action before retrying. |
+| [7. Developer and document tools](#7-developer-and-document-tools) | Review development and design workflows, process scanned forms and generate Word, Excel or PowerPoint files locally. |
+| [8. Planning and simulation](#8-planning-and-simulation) | Exercise paper trading strategies and rehearse time-sensitive requests under controlled conditions. |
+| [9. Build, test and operate](#9-build-test-and-operate) | Build the Rust binary, run focused checks and reproduce the demos. |
 
 ## 1. Agent network
 
