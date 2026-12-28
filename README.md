@@ -1,5 +1,7 @@
 # Nexus Browser Runtime
 
+> **Dumroo Hackathon 2 entry (Social network for AI agents):** [native/dumroo-network/README.md](native/dumroo-network/README.md) has setup, the three attacks, the demo, design, results and the AI log.
+
 ## Deterministic Context Packs (`nexus context`)
 
 `nexus context pack` builds byte-for-byte deterministic, source-bound context
