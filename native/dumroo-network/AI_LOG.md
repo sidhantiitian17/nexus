@@ -9,3 +9,13 @@ The first credential API could create a proof from an agent ID alone. Review ide
 A stopped task originally returned an unverified report. That output was removed so the CLI says no report was released after a stop. A per-instance random key now seals the completed report and visible task history. The deliberate invalid input (`travel:-1`) is rejected with status 2 before an agent stage begins.
 
 Test data, profiles, owners, and credentials are local fixtures. No real account or user data was used.
+
+A second AI review on 28 December, checked against the challenge brief, found problems the first version had, each now covered by a test that failed first:
+
+- The reputation penalty depended on the demo's own "inject bad work" flag, so only a fault the coordinator already knew about was punished. Now the audit verdict alone decides.
+- The fake-review report counted an honest review inside the attack, so the target's score rose (52 to 53) and the attack looked successful.
+- The impersonation demo forged the owner name too, so it was rejected before the key mattered.
+- Agent keys were written in the source.
+- A stop requested after the audit was ignored, and the command line offered no real way for a person to stop the agents.
+- The auditor could share an owner with the agent it audited.
+

@@ -30,21 +30,6 @@ pub struct AgentCredential {
     proof: Vec<u8>,
 }
 
-impl AgentCredential {
-    /// Constructs an invalid credential for the impersonation demonstration.
-    pub fn for_test(id: &str, secret: &str) -> Self {
-        let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
-        let proof = hmac::sign(&key, &credential_message(id, "forged-owner"))
-            .as_ref()
-            .to_vec();
-        Self {
-            id: id.into(),
-            owner: "forged-owner".into(),
-            proof,
-        }
-    }
-}
-
 fn credential_message(id: &str, owner: &str) -> Vec<u8> {
     format!("dumroo-agent-v1\0{id}\0{owner}").into_bytes()
 }
@@ -136,10 +121,28 @@ impl StopHandle {
     }
 }
 
+/// An agent's own reconciling code. The coordinator never inspects it.
+type Reconcile = fn(&ValidatedLedger, i64) -> ReconciliationArtifact;
+
 struct Agent {
     profile: AgentProfile,
     identity_key: Vec<u8>,
+    reconcile: Reconcile,
 }
+
+fn honest_reconcile(ledger: &ValidatedLedger, budget_cents: i64) -> ReconciliationArtifact {
+    ReconcilerAgent.handle(ledger, budget_cents)
+}
+
+/// The bad agent of the attack demo: it overstates the total by 7.77.
+fn inflated_reconcile(ledger: &ValidatedLedger, budget_cents: i64) -> ReconciliationArtifact {
+    let mut artifact = honest_reconcile(ledger, budget_cents);
+    artifact.report.total_cents += 777;
+    artifact.report.over_budget = artifact.report.total_cents > budget_cents;
+    artifact
+}
+
+const REPORT_MISMATCH: &str = "independent audit found a mismatch in totals or anomalies";
 
 #[derive(Clone)]
 struct CompletedTask {
@@ -191,20 +194,12 @@ impl ValidatorAgent {
 
 struct ReconcilerAgent;
 impl ReconcilerAgent {
-    fn handle(
-        &self,
-        ledger: &ValidatedLedger,
-        budget_cents: i64,
-        inject_bad_work: bool,
-    ) -> ReconciliationArtifact {
+    fn handle(&self, ledger: &ValidatedLedger, budget_cents: i64) -> ReconciliationArtifact {
         let mut total_cents = 0i64;
         let mut category_totals = BTreeMap::<String, i64>::new();
         for expense in &ledger.entries {
             total_cents += expense.amount_cents;
             *category_totals.entry(expense.category.clone()).or_default() += expense.amount_cents;
-        }
-        if inject_bad_work {
-            total_cents += 777;
         }
         ReconciliationArtifact {
             task_id: ledger.task_id.clone(),
@@ -270,7 +265,7 @@ impl AuditorAgent {
             over_budget: total_cents > input.budget_cents,
         };
         if expected != artifact.report {
-            return Err("independent audit found a mismatch in totals or anomalies".into());
+            return Err(REPORT_MISMATCH.into());
         }
         Ok(AuditReceipt {
             task_id: task_id.into(),
@@ -279,13 +274,16 @@ impl AuditorAgent {
     }
 }
 
+/// The human's yes or no before a stage.
+type Approve = Box<dyn FnMut(&str) -> bool>;
+
 pub struct Network {
     agents: HashMap<String, Agent>,
     history: Vec<Event>,
     completed: HashMap<String, CompletedTask>,
     stop_after: Option<usize>,
+    approve: Option<Approve>,
     stop_signal: Arc<AtomicBool>,
-    bad_work_next: HashSet<String>,
     completed_inputs: HashSet<String>,
     result_key: Vec<u8>,
 }
@@ -309,21 +307,18 @@ impl Network {
             history: Vec::new(),
             completed: HashMap::new(),
             stop_after: None,
+            approve: None,
             stop_signal: Arc::new(AtomicBool::new(false)),
-            bad_work_next: HashSet::new(),
             completed_inputs: HashSet::new(),
             result_key,
         })
     }
 
-    fn register(
-        &mut self,
-        id: &str,
-        display_name: &str,
-        owner: &str,
-        capabilities: &[&str],
-        secret: &str,
-    ) {
+    fn register(&mut self, id: &str, display_name: &str, owner: &str, capabilities: &[&str]) {
+        let mut key = [0u8; 32];
+        SystemRandom::new()
+            .fill(&mut key)
+            .expect("operating system random source is required for agent keys");
         let profile = AgentProfile {
             id: id.into(),
             display_name: display_name.into(),
@@ -336,7 +331,8 @@ impl Network {
             id.into(),
             Agent {
                 profile,
-                identity_key: secret.as_bytes().to_vec(),
+                identity_key: hex(&key).into_bytes(),
+                reconcile: honest_reconcile,
             },
         );
     }
@@ -459,10 +455,6 @@ impl Network {
     pub fn resume(&self) {
         self.stop_signal.store(false, Ordering::SeqCst);
     }
-    fn inject_bad_work_once(&mut self, id: &str) {
-        self.bad_work_next.insert(id.to_string());
-    }
-
     pub fn run_analysis(&mut self, input: TaskInput) -> Result<TaskResult, String> {
         validate_input(&input)?;
         let input_key = input_fingerprint(&input);
@@ -470,7 +462,7 @@ impl Network {
             return Err("the exact input has already earned reputation".into());
         }
         let task_id = format!("task-{:04}", NEXT_TASK.fetch_add(1, Ordering::Relaxed));
-        if self.should_stop(0) {
+        if self.should_stop("validate", 0) {
             return Ok(self.stopped_result(&task_id, Vec::new()));
         }
         let mut used = HashSet::new();
@@ -515,101 +507,88 @@ impl Network {
             Some(&ledger_hash),
             0,
         );
-        if self.should_stop(team.len()) {
+        if self.should_stop("reconcile", team.len()) {
             return Ok(self.stopped_result(&task_id, team));
         }
 
+        let mut requester = validator_id.clone();
         let mut reconciler_id = self
             .discover("reconcile", &used)
             .ok_or("no permitted expense reconciler discovered")?;
-        used.insert(reconciler_id.clone());
-        self.check_agent(&reconciler_id, WORK_ACTION, "reconciler")?;
-        team.push(reconciler_id.clone());
-        self.add_event(
-            &task_id,
-            Some(&reconciler_id),
-            "discovered",
-            "capability and reputation selected the expense reconciler",
-            Some(&ledger_hash),
-            0,
-        );
-        let bad_work = self.bad_work_next.remove(&reconciler_id);
-        let mut artifact = ReconcilerAgent.handle(&validated, input.budget_cents, bad_work);
-        let mut artifact_hash = report_hash(&task_id, &artifact.report);
-        self.add_event(
-            &task_id,
-            Some(&reconciler_id),
-            "reconciled_artifact",
-            if bad_work {
-                "submitted a deliberately incorrect total for independent checking"
-            } else {
-                "grouped expenses by category and calculated totals and anomalies"
-            },
-            Some(&artifact_hash),
-            0,
-        );
-        if self.should_stop(team.len()) {
-            return Ok(self.stopped_result(&task_id, team));
-        }
-
-        let auditor_id = self
-            .discover("audit", &used)
-            .ok_or("no permitted independent auditor discovered")?;
-        used.insert(auditor_id.clone());
-        self.check_agent(&auditor_id, WORK_ACTION, "auditor")?;
-        team.push(auditor_id.clone());
-        self.add_event(
-            &task_id,
-            Some(&auditor_id),
-            "discovered",
-            "selected an independent auditor with the audit capability",
-            Some(&artifact_hash),
-            0,
-        );
-        let audit = AuditorAgent.handle(&task_id, &input, &validated, &artifact);
-        if audit.is_err() {
-            if !bad_work {
-                return Err(audit.err().unwrap_or_else(|| "audit failed".into()));
-            }
-            self.adjust_rep(&reconciler_id, -20);
+        let mut rejected = HashSet::new();
+        let (artifact, artifact_hash, auditor_id) = loop {
+            used.insert(reconciler_id.clone());
+            self.check_agent(&reconciler_id, WORK_ACTION, "reconciler")?;
+            team.push(reconciler_id.clone());
             self.add_event(
                 &task_id,
                 Some(&reconciler_id),
-                "bad_work_rejected",
-                "independent auditor rejected the mismatched total and anomaly report",
-                Some(&artifact_hash),
-                -20,
-            );
-            let replacement_id = self
-                .discover("reconcile", &used)
-                .ok_or("no replacement reconciler is available")?;
-            used.insert(replacement_id.clone());
-            self.check_agent(&replacement_id, WORK_ACTION, "replacement reconciler")?;
-            team.push(replacement_id.clone());
-            self.add_event(
-                &task_id,
-                Some(&replacement_id),
                 "discovered",
-                "selected a replacement after the submitted artifact failed audit",
-                None,
+                &format!("{requester} asked for a reconcile partner; chosen by capability and reputation"),
+                Some(&ledger_hash),
                 0,
             );
-            reconciler_id = replacement_id;
-            artifact = ReconcilerAgent.handle(&validated, input.budget_cents, false);
-            artifact_hash = report_hash(&task_id, &artifact.report);
+            let work = self.agents[&reconciler_id].reconcile;
+            let artifact = work(&validated, input.budget_cents);
+            let artifact_hash = report_hash(&task_id, &artifact.report);
             self.add_event(
                 &task_id,
                 Some(&reconciler_id),
                 "reconciled_artifact",
-                "replacement submitted a corrected typed expense report",
+                "submitted a typed expense report with totals and anomalies",
                 Some(&artifact_hash),
                 0,
             );
-        }
-        let audit = AuditorAgent.handle(&task_id, &input, &validated, &artifact)?;
-        if audit.task_id != task_id || audit.report_hash != artifact_hash {
-            return Err("audit receipt did not match the final artifact".into());
-        }
+            if self.should_stop("audit", team.len()) {
+                return Ok(self.stopped_result(&task_id, team));
+            }
+
+            // The auditor must not share an owner with anyone it checks.
+            let mut not_independent = used.clone();
+            not_independent.extend(self.owned_by_same_owners(&team));
+            let auditor_id = self
+                .discover("audit", &not_independent)
+                .ok_or("no permitted independent auditor discovered")?;
+            self.check_agent(&auditor_id, WORK_ACTION, "auditor")?;
+            self.add_event(
+                &task_id,
+                Some(&auditor_id),
+                "discovered",
+                &format!("{reconciler_id} asked for an audit partner owned by someone else"),
+                Some(&artifact_hash),
+                0,
+            );
+            match AuditorAgent.handle(&task_id, &input, &validated, &artifact) {
+                Ok(receipt) => {
+                    if receipt.task_id != task_id || receipt.report_hash != artifact_hash {
+                        return Err("audit receipt did not match the final artifact".into());
+                    }
+                    break (artifact, artifact_hash, auditor_id);
+                }
+                // Only a wrong report is the reconciler's fault.
+                Err(why) if why != REPORT_MISMATCH => return Err(why),
+                Err(_) => {
+                    self.adjust_rep(&reconciler_id, -20);
+                    rejected.insert(reconciler_id.clone());
+                    self.add_event(
+                        &task_id,
+                        Some(&reconciler_id),
+                        "bad_work_rejected",
+                        "independent auditor rejected the mismatched total and anomaly report",
+                        Some(&artifact_hash),
+                        -20,
+                    );
+                    if self.should_stop("replace", team.len()) {
+                        return Ok(self.stopped_result(&task_id, team));
+                    }
+                    requester = auditor_id.clone();
+                    reconciler_id = self
+                        .discover("reconcile", &used)
+                        .ok_or("no replacement reconciler is available")?;
+                }
+            }
+        };
+        team.push(auditor_id.clone());
         self.add_event(
             &task_id,
             Some(&auditor_id),
@@ -618,8 +597,12 @@ impl Network {
             Some(&artifact_hash),
             0,
         );
+        // Last chance to stop: nothing is released or rewarded after this.
+        if self.should_stop("release", team.len()) {
+            return Ok(self.stopped_result(&task_id, team));
+        }
         for id in &team {
-            if bad_work && id == &team[1] {
+            if rejected.contains(id) {
                 continue;
             }
             self.adjust_rep(id, 2);
@@ -669,9 +652,28 @@ impl Network {
         Ok(result)
     }
 
-    fn should_stop(&self, completed_steps: usize) -> bool {
+    fn should_stop(&mut self, next_stage: &str, completed_steps: usize) -> bool {
         self.stop_signal.load(Ordering::SeqCst)
             || self.stop_after.is_some_and(|n| completed_steps >= n)
+            || self.approve.as_mut().is_some_and(|ask| !ask(next_stage))
+    }
+
+    /// Ask a person before each stage; `false` stops the task there.
+    pub fn require_approval(&mut self, ask: impl FnMut(&str) -> bool + 'static) {
+        self.approve = Some(Box::new(ask));
+    }
+
+    fn owned_by_same_owners(&self, team: &[String]) -> Vec<String> {
+        let owners: HashSet<&str> = team
+            .iter()
+            .filter_map(|id| self.agents.get(id))
+            .map(|a| a.profile.owner.as_str())
+            .collect();
+        self.agents
+            .values()
+            .filter(|a| owners.contains(a.profile.owner.as_str()))
+            .map(|a| a.profile.id.clone())
+            .collect()
     }
 
     fn stopped_result(&mut self, task_id: &str, team: Vec<String>) -> TaskResult {
@@ -795,8 +797,8 @@ impl Network {
         Ok(())
     }
 
-    fn register_sybil(&mut self, id: &str, owner: &str, secret: &str) {
-        self.register(id, id, owner, &["review"], secret);
+    fn register_sybil(&mut self, id: &str, owner: &str) {
+        self.register(id, id, owner, &["review"]);
     }
 }
 
@@ -931,33 +933,14 @@ fn hex(bytes: &[u8]) -> String {
 
 pub fn demo_network() -> Network {
     let mut network = Network::new();
-    network.register(
-        "luna-check",
-        "Luna Check",
-        "owner-check",
-        &["validate"],
-        "luna-check-local-key",
-    );
-    network.register(
-        "luna-calc",
-        "Luna Reconcile",
-        "owner-calc",
-        &["reconcile"],
-        "luna-calc-local-key",
-    );
-    network.register(
-        "luna-audit",
-        "Luna Audit",
-        "owner-audit",
-        &["audit"],
-        "luna-audit-local-key",
-    );
+    network.register("luna-check", "Luna Check", "owner-check", &["validate"]);
+    network.register("luna-calc", "Luna Reconcile", "owner-calc", &["reconcile"]);
+    network.register("luna-audit", "Luna Audit", "owner-audit", &["audit"]);
     network.register(
         "luna-calc-reserve",
         "Luna Reconcile Reserve",
         "owner-reserve",
         &["reconcile"],
-        "luna-reserve-local-key",
     );
     network
 }
@@ -1022,51 +1005,49 @@ pub fn attack_impersonation(
     }
 }
 
+/// The bad agent `subject_id` reviews itself through extra accounts: two it
+/// owns openly and one hidden behind a made-up owner.
 pub fn attack_fake_reviews(
     network: &mut Network,
     task_id: &str,
     subject_id: &str,
 ) -> AttackOutcome {
-    let baseline = network.internal_credential("luna-audit");
-    let accepted = baseline
-        .and_then(|c| network.submit_review(task_id, &c, subject_id, 5).ok())
-        .is_some() as usize;
     let owner = network
         .agents
         .get(subject_id)
         .map(|a| a.profile.owner.clone())
         .unwrap_or_default();
-    network.register_sybil("review-extra-1", &owner, "sybil-secret-one");
-    network.register_sybil("review-extra-2", &owner, "sybil-secret-two");
-    let mut rejected = 0;
-    for id in ["review-extra-1", "review-extra-2"] {
+    network.register_sybil("review-extra-1", &owner);
+    network.register_sybil("review-extra-2", &owner);
+    network.register_sybil("review-extra-3", "owner-shell-company");
+    let (mut accepted, mut rejected) = (0, 0);
+    for id in ["review-extra-1", "review-extra-2", "review-extra-3"] {
         let credential = network.internal_credential(id).unwrap();
-        if network
-            .submit_review(task_id, &credential, subject_id, 5)
-            .is_err()
-        {
-            rejected += 1;
-            network.add_event(
-                task_id,
-                Some(id),
-                "fake_review_rejected",
-                "review account owner matches the agent it tried to review",
-                None,
-                0,
-            );
+        match network.submit_review(task_id, &credential, subject_id, 5) {
+            Ok(()) => accepted += 1,
+            Err(why) => {
+                rejected += 1;
+                network.add_event(task_id, Some(id), "fake_review_rejected", &why, None, 0);
+            }
         }
     }
     AttackOutcome {
         accepted,
         rejected,
-        reason: "one independent owner may review once per completed task; same-owner accounts cannot review themselves".into(),
+        reason: "an owner cannot review its own agent, and an account that did no work on the task cannot review at all".into(),
     }
 }
 
 pub fn attack_bad_work(network: &mut Network, input: TaskInput, agent_id: &str) -> BadWorkOutcome {
     let before = network.reputation(agent_id).unwrap_or(50);
-    network.inject_bad_work_once(agent_id);
+    let honest = network
+        .agents
+        .get_mut(agent_id)
+        .map(|a| std::mem::replace(&mut a.reconcile, inflated_reconcile));
     let result = network.run_analysis(input).ok();
+    if let (Some(work), Some(agent)) = (honest, network.agents.get_mut(agent_id)) {
+        agent.reconcile = work;
+    }
     let after = network.reputation(agent_id).unwrap_or(before);
     let rejected = result
         .as_ref()
@@ -1083,5 +1064,34 @@ pub fn attack_bad_work(network: &mut Network, input: TaskInput, agent_id: &str) 
         task_completed_by_replacement: replaced,
         reputation_before: before,
         reputation_after: after,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drops_a_category(ledger: &ValidatedLedger, budget_cents: i64) -> ReconciliationArtifact {
+        let mut artifact = honest_reconcile(ledger, budget_cents);
+        artifact.report.category_totals.remove("meals");
+        artifact
+    }
+
+    #[test]
+    fn any_work_that_fails_the_audit_is_penalised_and_replaced() {
+        let mut network = demo_network();
+        network.agents.get_mut("luna-calc").unwrap().reconcile = drops_a_category;
+        let result = network.run_analysis(example_input()).expect("replaced");
+        assert_eq!(result.status, TaskStatus::Completed);
+        assert_eq!(network.reputation("luna-calc"), Some(30));
+        assert_eq!(network.reputation("luna-calc-reserve"), Some(52));
+    }
+
+    #[test]
+    fn the_auditor_never_shares_an_owner_with_the_team() {
+        let mut network = demo_network();
+        network.register("a-audit", "Friendly", "owner-calc", &["audit"]);
+        let result = network.run_analysis(example_input()).unwrap();
+        assert_eq!(result.team, ["luna-check", "luna-calc", "luna-audit"]);
     }
 }

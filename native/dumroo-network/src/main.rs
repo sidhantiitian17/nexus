@@ -1,6 +1,6 @@
 use dumroo_agent_network::{
     attack_bad_work, attack_fake_reviews, attack_impersonation, demo_network, example_input,
-    AgentCredential, Expense, Network, TaskInput, TaskResult,
+    Expense, Network, TaskInput, TaskResult,
 };
 use std::process::ExitCode;
 
@@ -100,13 +100,24 @@ fn print_history(network: &Network) {
     }
 }
 
+/// Human control: anything but "y" stops the agents before that stage.
+fn ask_person(stage: &str) -> bool {
+    println!("Allow the {stage} stage? [y/N]");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer).is_ok() && answer.trim().eq_ignore_ascii_case("y")
+}
+
 fn main_result(args: &[String]) -> Result<(), String> {
     let command = args.first().map(String::as_str).unwrap_or("demo");
     match command {
         "demo" => {
             let mut network = demo_network();
             print_profiles(&network);
-            let result = network.run_analysis(input_from(&args[1..])?)?;
+            let step = args.get(1).map(String::as_str) == Some("--step");
+            if step {
+                network.require_approval(ask_person);
+            }
+            let result = network.run_analysis(input_from(&args[if step { 2 } else { 1 }..])?)?;
             print_result(&result);
             println!("Seal check: {}", network.verify_result(&result));
         }
@@ -120,7 +131,11 @@ fn main_result(args: &[String]) -> Result<(), String> {
             "impersonation" => {
                 let mut network = demo_network();
                 let before = network.reputation("luna-calc").unwrap();
-                let forged = AgentCredential::for_test("luna-calc", "attacker-key");
+                // The attacker copies the public profile but not the key.
+                let forged = network
+                    .authenticate("luna-calc", "attacker-guess")
+                    .ok_or("unknown agent")?;
+                println!("Claimed: {} owned by {}", forged.id, forged.owner);
                 let outcome = attack_impersonation(&mut network, &forged, "attack-impersonation");
                 println!("Attack: impersonation\nAccepted: {}\nRejected: {}\nReason: {}\nReputation: {} -> {}", outcome.accepted, outcome.rejected, outcome.reason, before, network.reputation("luna-calc").unwrap());
                 print_history(&network);

@@ -1,6 +1,6 @@
 # Demo transcript
 
-These outputs were produced with the commands in `SUBMISSION.md`.
+These outputs were produced with the commands in `SETUP.md`.
 
 ```text
 $ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- demo
@@ -16,23 +16,30 @@ Duplicate transaction ids: none
 Seal check: true
 
 $ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- attack impersonation
+Claimed: luna-calc owned by owner-calc
 Accepted: 0
 Rejected: 1
 Reputation: 50 -> 50
 
 $ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- attack fake-reviews
-Accepted: 1
-Rejected: 2
-Target reputation: 52 -> 53
+Accepted: 0
+Rejected: 3
+Target reputation: 52 -> 52
 
 $ cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- attack bad-work
 Attempted: true
 Rejected: true
 Completed by replacement: true
 Reputation: 50 -> 30
+
+$ printf 'y\nn\n' | cargo run --offline --manifest-path native/dumroo-network/Cargo.toml -- demo --step
+Allow the validate stage? [y/N]
+Allow the reconcile stage? [y/N]
+Task task-0001: Stopped
+Team: luna-check
 ```
 
-The normal demo also prints the stage handoffs, artifact hashes, independent audit, and reputation events. The attack commands print the detailed history behind each summary.
+`demo.sh` runs all of the above. The normal demo also prints the stage handoffs, artifact hashes, independent audit, and reputation events. The attack commands print the detailed history behind each summary.
 
 A deliberate invalid-input run demonstrates an honest failure and exits with status 2 before any agent stage:
 

@@ -1,6 +1,6 @@
 use dumroo_agent_network::{
     attack_bad_work, attack_fake_reviews, attack_impersonation, demo_network, example_input,
-    AgentCredential, Expense, TaskInput, TaskStatus,
+    Expense, TaskInput, TaskStatus,
 };
 
 fn input() -> TaskInput {
@@ -89,7 +89,7 @@ fn impersonation_is_rejected_and_id_only_cannot_mint_a_credential() {
     assert!(network
         .authenticate("luna-calc", "wrong-secret")
         .is_some_and(|c| !network.verify_credential(&c)));
-    let forged = AgentCredential::for_test("luna-calc", "forged-secret");
+    let forged = network.authenticate("luna-calc", "forged-secret").unwrap();
     let result = attack_impersonation(&mut network, &forged, "attack-impersonation");
     assert_eq!(result.accepted, 0);
     assert_eq!(network.reputation("luna-calc"), Some(before));
@@ -97,13 +97,14 @@ fn impersonation_is_rejected_and_id_only_cannot_mint_a_credential() {
 }
 
 #[test]
-fn fake_reviews_from_extra_accounts_are_rejected_by_owner_binding() {
+fn fake_reviews_from_extra_accounts_leave_reputation_unchanged() {
     let mut network = demo_network();
     let task = network.run_analysis(example_input()).unwrap();
+    let before = network.reputation("luna-calc").unwrap();
     let result = attack_fake_reviews(&mut network, &task.task_id, "luna-calc");
-    assert_eq!(result.accepted, 1);
-    assert_eq!(result.rejected, 2);
-    assert!(result.reason.contains("owner"));
+    assert_eq!(result.accepted, 0);
+    assert_eq!(result.rejected, 3);
+    assert_eq!(network.reputation("luna-calc"), Some(before));
 }
 
 #[test]
@@ -174,4 +175,67 @@ fn invalid_task_input_is_rejected_before_discovery() {
         })
         .unwrap_err();
     assert!(error.contains("expenses"));
+}
+
+#[test]
+fn no_identity_key_is_written_in_the_source() {
+    let network = demo_network();
+    let guess = network
+        .authenticate("luna-calc", "luna-calc-local-key")
+        .unwrap();
+    assert!(!network.verify_credential(&guess));
+}
+
+#[test]
+fn a_stop_after_the_audit_still_withholds_the_report() {
+    let mut network = demo_network();
+    network.request_stop_after(3);
+    let result = network.run_analysis(input()).unwrap();
+    assert_eq!(result.status, TaskStatus::Stopped);
+    assert!(result.report.is_none());
+    assert_eq!(network.reputation("luna-calc"), Some(50));
+}
+
+fn cli(args: &[&str], stdin: &str) -> String {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dumroo-agent-network"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+}
+
+#[test]
+fn a_person_can_stop_the_agents_between_stages() {
+    let out = cli(&["demo", "--step"], "y\nn\n");
+    assert!(out.contains("Stopped"), "{out}");
+    assert!(!out.contains("reconciled_artifact"), "{out}");
+}
+
+#[test]
+fn the_impersonator_claims_the_real_owner_and_fails_on_the_key() {
+    let out = cli(&["attack", "impersonation"], "");
+    assert!(
+        out.contains("Claimed: luna-calc owned by owner-calc"),
+        "{out}"
+    );
+    assert!(out.contains("Rejected: 1"), "{out}");
+}
+
+#[test]
+fn the_fake_review_report_shows_the_attack_changing_nothing() {
+    let out = cli(&["attack", "fake-reviews"], "");
+    assert!(out.contains("Accepted: 0\nRejected: 3"), "{out}");
+    assert!(out.contains("Target reputation: 52 -> 52"), "{out}");
 }
