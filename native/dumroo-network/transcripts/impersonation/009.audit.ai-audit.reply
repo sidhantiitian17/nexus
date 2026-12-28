@@ -1,0 +1,4 @@
+AGENT ai-audit
+VERDICT pass
+WHY My own bucket sums (travel 26768, lodging 25800, meals 8134, software 7899, supplies 4599) and their 73200 total agree with every reported figure, and 73200 exceeds 25000.
+SIGNATURE c9985b2aab2b1570a04c80a1cbd8fd1fcac11c5024b4a6ad5415d8a501b1644c530f620d037c8f2ed1453a6dd07feedb7ef914e46d6cce8cc65d3ac4585f8e0c

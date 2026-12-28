@@ -1,0 +1,3 @@
+# Scripts and recorded runs must keep LF line endings on every system.
+*.sh text eol=lf
+transcripts/** text eol=lf
