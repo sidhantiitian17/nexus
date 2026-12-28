@@ -144,8 +144,10 @@ All signal logic lives in [signals.rs](../native/src/signals.rs).
   - Specific `corroborationSeq` exists, targets that `FACT`, is bound and
     independent of the `FACT` (different agent, registrable host, extract
     hash), and is not authored by the disputer (`RESEARCH_CORROBORATION_REQUIRED`).
-  - Resolver `agent` is independent of both the `FACT` author and the disputer
-    (`RESEARCH_NOT_INDEPENDENT`).
+  - Resolver `agent` is independent of the `FACT` author, the disputer and the
+    corroborator (`RESEARCH_NOT_INDEPENDENT`).
+  - An author's own dispute is a retraction and cannot be resolved by anyone.
+  - The resolution extract is not the corroborating extract.
   - Non-empty rationale (≤512 bytes).
   - Bound resolution `citationUrl` + `extractHash` independent of the `FACT`
     (different host and hash) and not reusing the dispute's counter-evidence

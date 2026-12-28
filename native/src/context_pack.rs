@@ -879,7 +879,7 @@ fn extract_years(text: &str) -> BTreeSet<String> {
 
 fn facets_for(query: &str) -> Vec<String> {
     let separators = [";", "? ", " and also ", " versus ", " vs. ", " vs "];
-    let lower = query.to_lowercase();
+    let lower = query.to_ascii_lowercase();
     let mut parts: Vec<String> = Vec::new();
     let mut start = 0;
     let mut idx = 0;
@@ -913,7 +913,7 @@ fn facets_for(query: &str) -> Vec<String> {
     }
     if parts.len() == 1 {
         let single = parts[0].clone();
-        let lower_single = single.to_lowercase();
+        let lower_single = single.to_ascii_lowercase();
         if let Some(pos) = lower_single.find(" and ") {
             if single.is_char_boundary(pos) && single.is_char_boundary(pos + 5) {
                 let left =
@@ -2266,6 +2266,15 @@ pub fn execute(cmd: ContextCommand) -> Result<Value, (&'static str, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn facets_survive_queries_whose_lowercase_changes_length() {
+        assert_eq!(
+            facets_for("\u{130}\u{130}\u{130};x"),
+            ["\u{130}\u{130}\u{130}", "x"]
+        );
+        assert_eq!(facets_for("\u{130} And x"), ["\u{130}", "x"]);
+    }
     use tempfile::TempDir;
 
     #[test]

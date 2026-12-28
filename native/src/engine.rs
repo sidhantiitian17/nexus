@@ -11745,7 +11745,12 @@ const JS_CONFIRM_FILL: &str = r#"function(expected) {
   // do not count: they change an amount.
   const bare = function(t) { return String(t).replace(/[\s()\/-]/g, ''); };
   const same = actual === String(expected);
-  const regrouped = !same && this.tagName === 'INPUT' && bare(expected).length > 3 &&
+  // FILL-MASK-02: with slashes on both sides, each part keeps its digits:
+  // 1/11 turned into 11/1 is another day.
+  const parts = function(t) { return String(t).split('/').map(bare).join('/'); };
+  const moved = String(expected).includes('/') && actual.includes('/') &&
+    parts(actual) !== parts(expected);
+  const regrouped = !same && !moved && this.tagName === 'INPUT' && bare(expected).length > 3 &&
     bare(actual) === bare(expected) && /^\s*-/.test(actual) === /^\s*-/.test(expected);
   return {
     confirmed: same || regrouped,
@@ -21370,7 +21375,10 @@ impl Engine {
                 })
         };
         match parsed {
-            Some((true, actual_len)) => Ok((batch_ms, 0.0, true, actual_len)),
+            Some((true, actual_len)) => {
+                self.fill_regrouped = conf_res["result"]["value"]["regrouped"] == true;
+                Ok((batch_ms, 0.0, true, actual_len))
+            }
             _ => {
                 // Mismatch ya exception: ek sequential re-confirm.
                 // Insert asal mein laga ho toh ye pass hoga; sach

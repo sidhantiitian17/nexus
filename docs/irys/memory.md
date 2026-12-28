@@ -68,7 +68,9 @@ Verified gaps implemented in `native/src/memory.rs`:
 
 ## CLI Surface
 
-All subcommands emit one JSON line and require `--root <dir> --project <id>`:
+All subcommands emit one JSON line and require `--root <dir> --project <id>`.
+`init` accepts only a new or empty directory (`MEMORY_ROOT_NOT_EMPTY`), because
+the store hides its folder from git and closes it to other users:
 
 `init | status | migrate | add | correct | invalidate | forget | get | list | search | history`
 

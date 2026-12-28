@@ -1181,3 +1181,25 @@ fn scope_and_input_validation_rejects_bad_values() {
         "{body}"
     );
 }
+
+#[test]
+fn init_refuses_a_folder_that_already_holds_other_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let repo = home.join("project");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(repo.join("main.rs"), "fn main() {}").unwrap();
+    fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (ok, _, body, _) = run_memory(
+        home,
+        &["init", "--root", repo.to_str().unwrap(), "--project", "p"],
+    );
+    assert!(
+        !ok && body["error"]["code"] == "MEMORY_ROOT_NOT_EMPTY",
+        "{body}"
+    );
+    assert!(!repo.join(".gitignore").exists());
+    let mode = fs::metadata(&repo).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+}

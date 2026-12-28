@@ -56,6 +56,8 @@ const MAX_MAX_BYTES: usize = 32768;
 const KNOWN_SECRET_PREFIXES: &[&str] = &[
     "github_pat_",
     "sk-",
+    "sk_live_",
+    "rk_live_",
     "ghp_",
     "gho_",
     "ghu_",
@@ -546,8 +548,8 @@ fn redact_kv_secrets(input: &str, count: &mut usize) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < bytes.len() {
-        let left_ok = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+        // DB_PASSWORD and OPENAI_API_KEY count too; "monkey" does not.
+        let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
         let matched = if left_ok {
             SECRET_KEYS.iter().find(|k| {
                 i + k.len() <= bytes.len()
@@ -558,6 +560,10 @@ fn redact_kv_secrets(input: &str, count: &mut usize) -> String {
         };
         if let Some(key) = matched {
             let mut j = i + key.len();
+            // A quoted JSON key: "password": "...".
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'') {
+                j += 1;
+            }
             while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                 j += 1;
             }
@@ -951,11 +957,27 @@ fn escape_like(raw: &str) -> String {
 
 // ---------- Operations ----------
 
+fn holds_other_files(root: &Path) -> Result<bool, MemoryError> {
+    let entries = fs::read_dir(root)
+        .map_err(|_| MemoryError::io("MEMORY_STORE_ERROR", "failed to read memory root"))?;
+    Ok(entries
+        .flatten()
+        .any(|e| !matches!(e.file_name().to_str(), Some(".gitignore" | ".ignore"))))
+}
+
 fn cmd_init(root: &Path, project_id: &str) -> Result<Value, MemoryError> {
     let existed_dir = check_not_symlink_dir(root)?;
     if !existed_dir {
         fs::create_dir_all(root)
             .map_err(|_| MemoryError::io("MEMORY_STORE_ERROR", "failed to create memory root"))?;
+    }
+    // INIT-ROOT-01: the store hides everything from git and closes the
+    // folder, so it must not be someone's project folder.
+    if existed_dir && !db_path_for(root).exists() && holds_other_files(root)? {
+        return Err(MemoryError::err(
+            "MEMORY_ROOT_NOT_EMPTY",
+            "memory root must be a new or empty directory",
+        ));
     }
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))
         .map_err(|_| MemoryError::io("MEMORY_STORE_ERROR", "failed to secure memory root"))?;
@@ -2353,6 +2375,22 @@ mod tests {
             "my pass word",
         ] {
             assert!(!out.contains(forbidden), "leaked {forbidden} in {out}");
+        }
+    }
+
+    #[test]
+    fn redact_secrets_covers_env_json_and_live_keys() {
+        for (sample, secret) in [
+            ("DB_PASSWORD=hunter2", "hunter2"),
+            ("OPENAI_API_KEY=abc123xyz", "abc123xyz"),
+            (r#"{"password":"hunter2"}"#, "hunter2"),
+            (
+                concat!("stripe sk_live", "_51AbCdEfGhIjKlMn"),
+                concat!("sk_live", "_51AbCdEfGhIjKlMn"),
+            ),
+        ] {
+            let (out, count) = redact_secrets(sample, &[]);
+            assert!(count >= 1 && !out.contains(secret), "leaked in {out}");
         }
     }
 

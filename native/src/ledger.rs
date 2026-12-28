@@ -876,11 +876,18 @@ pub(crate) fn dispute_resolution_valid(
         || same_agent(&corrob.agent, &dispute.agent)
         || same_agent(&res.agent, &fact.agent)
         || same_agent(&res.agent, &dispute.agent)
+        // RESOLVE-02: the corroborator does not also judge, and an
+        // author's retraction stands.
+        || same_agent(&res.agent, &corrob.agent)
+        || same_agent(&dispute.agent, &fact.agent)
         || !ledger.evidence_bound(res.citation_url.as_deref(), res.extract_hash.as_deref())
     {
         return false;
     }
     let res_hash = res.extract_hash.as_deref().map(str::to_ascii_lowercase);
+    if res_hash == corrob.extract_hash.as_deref().map(str::to_ascii_lowercase) {
+        return false;
+    }
     let fact_hash = fact.extract_hash.as_deref().map(str::to_ascii_lowercase);
     if res_hash == fact_hash {
         return false;
@@ -1366,6 +1373,24 @@ impl Ledger {
         })
     }
 
+    /// True while a dispute by `agent` on this fact is still unresolved.
+    fn has_open_dispute(&self, agent: &str, fact: &Note) -> bool {
+        self.notes.iter().any(|d| {
+            d.kind == NoteKind::Dispute
+                && d.target_seq == Some(fact.seq)
+                && same_agent(&d.agent, agent)
+                && !self.notes.iter().any(|res| {
+                    res.kind == NoteKind::ResolveDispute
+                        && res.dispute_seq == Some(d.seq)
+                        && self
+                            .notes
+                            .iter()
+                            .find(|c| Some(c.seq) == res.corroboration_seq)
+                            .is_some_and(|c| dispute_resolution_valid(self, res, fact, d, c))
+                })
+        })
+    }
+
     /// RESEARCH-01: confirm another agent's FACT with evidence from a
     /// different registrable host. Self-confirmation, same-source
     /// echoes, evidence-free votes and repeat votes are all refused —
@@ -1459,7 +1484,7 @@ impl Ledger {
             }
             self.require_bound(citation_url, extract_hash)?;
         }
-        if self.already_judged(NoteKind::Dispute, agent, target_seq) {
+        if self.has_open_dispute(agent, &fact) {
             return Err("RESEARCH_DUPLICATE".to_string());
         }
         let note = Note {
@@ -1550,7 +1575,11 @@ impl Ledger {
         if reason.is_none() || reason.is_some_and(|t| t.len() > MAX_TEXT_BYTES) {
             return Err("RESEARCH_INVALID".to_string());
         }
-        if same_agent(agent, &fact.agent) || same_agent(agent, &dispute.agent) {
+        if same_agent(agent, &fact.agent)
+            || same_agent(agent, &dispute.agent)
+            || same_agent(agent, &corrob.agent)
+            || same_agent(&dispute.agent, &fact.agent)
+        {
             return Err("RESEARCH_NOT_INDEPENDENT".to_string());
         }
         if !evidence_ok(citation_url, extract_hash) {
@@ -1558,7 +1587,9 @@ impl Ledger {
         }
         self.require_bound(citation_url, extract_hash)?;
         let res_hash = extract_hash.map(|h| h.to_ascii_lowercase());
-        if res_hash.as_deref() == fact.extract_hash.as_deref() {
+        if res_hash.as_deref() == fact.extract_hash.as_deref()
+            || res_hash.as_deref() == corrob.extract_hash.as_deref()
+        {
             return Err("RESEARCH_NOT_INDEPENDENT".to_string());
         }
         if let Some(disp_hash) = dispute.extract_hash.as_deref() {
@@ -1926,6 +1957,105 @@ mod tests {
             l.add_extract(extract_record(hash, url));
         }
         l
+    }
+
+    /// alice posts a fact, `disputer` disputes it, bob corroborates it.
+    fn disputed_fact(disputer: &str) -> (Ledger, u64, u64, u64) {
+        let mut l = ledger_with_extracts(&[
+            (HASH, "https://example.com/a"),
+            (&"b".repeat(64), "https://other.org/x"),
+            (&"c".repeat(64), "https://third.net/y"),
+        ]);
+        let url = "https://example.com/a";
+        let scope = scope_key(url, None).unwrap();
+        let fact = l
+            .note(
+                NoteKind::Fact,
+                "alice",
+                &scope,
+                Some("claim"),
+                Some(url),
+                Some(HASH),
+                1,
+            )
+            .unwrap();
+        let dispute = l
+            .dispute(disputer, fact.seq, Some("wrong"), None, None, 2)
+            .unwrap();
+        let corrob = l
+            .corroborate(
+                "bob",
+                fact.seq,
+                Some("https://other.org/x"),
+                Some(&"b".repeat(64)),
+                None,
+                3,
+            )
+            .unwrap();
+        (l, fact.seq, dispute.seq, corrob.seq)
+    }
+
+    fn resolve(
+        l: &mut Ledger,
+        who: &str,
+        f: u64,
+        d: u64,
+        c: u64,
+        url: &str,
+        h: &str,
+    ) -> Result<Note, String> {
+        l.resolve_dispute(
+            who,
+            f,
+            d,
+            c,
+            Some("checked"),
+            Some(url),
+            Some(&h.repeat(64)),
+            4,
+        )
+    }
+
+    #[test]
+    fn corroborator_cannot_also_resolve_the_dispute() {
+        let (mut l, f, d, c) = disputed_fact("carol");
+        assert_eq!(
+            resolve(&mut l, "bob", f, d, c, "https://third.net/y", "c").unwrap_err(),
+            "RESEARCH_NOT_INDEPENDENT"
+        );
+    }
+
+    #[test]
+    fn corroborating_extract_cannot_be_reused_to_resolve() {
+        let (mut l, f, d, c) = disputed_fact("carol");
+        assert_eq!(
+            resolve(&mut l, "dave", f, d, c, "https://other.org/x", "b").unwrap_err(),
+            "RESEARCH_NOT_INDEPENDENT"
+        );
+        assert!(resolve(&mut l, "dave", f, d, c, "https://third.net/y", "c").is_ok());
+    }
+
+    #[test]
+    fn nobody_can_overturn_an_authors_retraction() {
+        let (mut l, f, d, c) = disputed_fact("alice");
+        assert_eq!(
+            resolve(&mut l, "dave", f, d, c, "https://third.net/y", "c").unwrap_err(),
+            "RESEARCH_NOT_INDEPENDENT"
+        );
+    }
+
+    #[test]
+    fn disputer_can_dispute_again_after_a_resolution() {
+        let (mut l, f, d, c) = disputed_fact("carol");
+        assert_eq!(
+            l.dispute("carol", f, Some("still wrong"), None, None, 4)
+                .unwrap_err(),
+            "RESEARCH_DUPLICATE"
+        );
+        resolve(&mut l, "dave", f, d, c, "https://third.net/y", "c").unwrap();
+        assert!(l
+            .dispute("carol", f, Some("new proof"), None, None, 5)
+            .is_ok());
     }
 
     #[test]

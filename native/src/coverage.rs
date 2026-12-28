@@ -724,6 +724,29 @@ pub fn coverage_blockers(state: &CoverageState) -> Vec<CoverageBlocker> {
 /// Register or revise a document inside an already-locked `Ledger`.
 /// Returns `(Some(note), outcome)` when state changed and must be appended, or
 /// `(None, outcome)` when the registration was an idempotent duplicate.
+/// True when `agent` is the one who last turned this document into a
+/// required one.
+fn required_by(ledger: &Ledger, doc_id: &str, agent: &str) -> bool {
+    let mut owner: Option<&str> = None;
+    for note in ledger.notes() {
+        if let Some(CoverageEvent::Register {
+            doc_id: id,
+            required,
+            ..
+        }) = &note.coverage
+        {
+            if id == doc_id {
+                if !*required {
+                    owner = None;
+                } else if owner.is_none() {
+                    owner = Some(&note.agent);
+                }
+            }
+        }
+    }
+    owner.is_some_and(|o| o.eq_ignore_ascii_case(agent))
+}
+
 pub fn apply_register(
     ledger: &mut Ledger,
     agent: &str,
@@ -834,6 +857,11 @@ pub fn apply_register(
         // Mutation requires explicit CAS matching current revision.
         if req.expected_revision != Some(existing.revision) {
             return Err("COVERAGE_REVISION_CONFLICT".to_string());
+        }
+        // REQUIRED-LOCK-01: the gate a document holds is not another
+        // agent's to remove.
+        if existing.required && !req.required && !required_by(ledger, &doc_id, agent) {
+            return Err("COVERAGE_REQUIRED_LOCKED".to_string());
         }
         let revision = existing.revision.saturating_add(1);
         let invalidated_reads =
@@ -1145,6 +1173,30 @@ mod tests {
             mac: None,
         });
         h
+    }
+
+    #[test]
+    fn another_agent_cannot_make_a_required_document_optional() {
+        fn req(required: bool, expected_revision: Option<u64>) -> RegisterDocRequest<'static> {
+            RegisterDocRequest {
+                name: "Spec.md",
+                source_url: None,
+                text: Some("# A\nbody"),
+                content_hash: None,
+                text_bytes: None,
+                sections: None,
+                required,
+                expected_revision,
+            }
+        }
+        let mut l = Ledger::default();
+        let (_, out) = apply_register(&mut l, "alice", req(true, None), 1).unwrap();
+        assert_eq!(
+            apply_register(&mut l, "bob", req(false, Some(1)), 2).unwrap_err(),
+            "COVERAGE_REQUIRED_LOCKED"
+        );
+        assert!(compute_coverage(&l).documents[&out.doc_id].required);
+        assert!(apply_register(&mut l, "alice", req(false, Some(1)), 3).is_ok());
     }
 
     #[test]

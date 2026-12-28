@@ -2697,28 +2697,36 @@ impl Chrome {
         if self.closed {
             return false;
         }
-        let watch = |fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let mut fds = [watch(input), watch(own)];
-        // SAFETY: two valid pollfd entries that live through the call.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
-        if rc <= 0 || fds[0].revents != 0 {
-            return rc >= 0;
+        // Frames that arrived together are already in the buffer: the
+        // pipe will not wake poll again for them.
+        if !self.read_buf.contains(&0) {
+            let watch = |fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let mut fds = [watch(input), watch(own)];
+            // SAFETY: two valid pollfd entries that live through the call.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, wait_ms) };
+            if rc <= 0 || fds[0].revents != 0 {
+                return rc >= 0;
+            }
         }
-        // A frame cut off by the short deadline stays buffered.
-        match self.read_frame_deadline(Instant::now() + Duration::from_millis(20)) {
-            Ok(msg) => {
-                if msg.get("method").is_some() {
-                    if let Some(ev) = self.handle_incoming(msg) {
-                        self.push_event(ev);
+        loop {
+            // A frame cut off by the short deadline stays buffered.
+            match self.read_frame_deadline(Instant::now() + Duration::from_millis(20)) {
+                Ok(msg) => {
+                    if msg.get("method").is_some() {
+                        if let Some(ev) = self.handle_incoming(msg) {
+                            self.push_event(ev);
+                        }
                     }
                 }
-                true
+                Err(_) => return false,
             }
-            Err(_) => false,
+            if !self.read_buf.contains(&0) {
+                return true;
+            }
         }
     }
 
@@ -4412,6 +4420,20 @@ mod chrome_discovery_tests {
         assert_eq!(chrome.target_stats.mode, Some("poll"));
         assert_eq!(chrome.target_stats.get_targets_calls, 2);
         peer_thread.join().unwrap();
+    }
+
+    /// IDLE-SERVE-02: two frames read in one go must both be handled;
+    /// the pipe does not wake poll again for the one already buffered.
+    #[test]
+    fn serve_idle_handles_frames_that_arrived_together() {
+        let (mut chrome, peer) = fence_chrome(Vec::new());
+        let frames = b"{\"method\":\"Test.first\"}\0{\"method\":\"Test.second\"}\0";
+        let n = unsafe { libc::write(peer, frames.as_ptr().cast(), frames.len()) };
+        assert_eq!(n, frames.len() as isize);
+        let (quiet, _keep) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(chrome.serve_idle(std::os::fd::AsRawFd::as_raw_fd(&quiet), 100));
+        assert_eq!(chrome.events.len(), 2);
+        unsafe { libc::close(peer) };
     }
 
     // FENCE-01 (Claude/Dot review 2026-12-19): navigation completion

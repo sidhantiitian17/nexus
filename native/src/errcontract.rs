@@ -920,6 +920,11 @@ pub fn error_contract_for(code: &str) -> Option<ErrorContract> {
             "register_document_first",
             "Register the document with nexus_research_doc_add before marking sections read.",
         ),
+        "COVERAGE_REQUIRED_LOCKED" => spec(
+            false,
+            "keep_document_required",
+            "Only the agent that made this document required can make it optional.",
+        ),
         "COVERAGE_REVISION_CONFLICT" => spec(
             true,
             "refresh_coverage_and_retry",
