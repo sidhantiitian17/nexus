@@ -1,5 +1,17 @@
 # Nexus Browser Runtime
 
+## Deterministic Context Packs (`nexus context`)
+
+`nexus context pack` builds byte-for-byte deterministic, source-bound context
+packs over an explicit local file allow-list or manifest (no ML, no encoder,
+no network, zero `NEXUS_HOME`/ledger writes, zero new Cargo dependencies).
+`nexus context open` verifies and reads exact UTF-8 byte ranges for omission
+recovery. On an 8-file 23,462 B workload (debug binary, n=5), `json` @ 8192 B
+delivered 5,242 B (-77.7%, 100% oracle retention, 4/4 SHA-256 citations) and
+`compact` @ 8192 B delivered 4,913 B (-79.1% vs raw, -6.3% vs `json`).
+See [docs/CONTEXT.md](docs/CONTEXT.md) for schema, tokenizer documentation,
+full benchmark table, honest limits, and verification commands.
+
 ## MCP (Model Context Protocol)
 
 `bin/nexus --mcp` serves MCP over stdio (newline-delimited JSON-RPC 2.0,
