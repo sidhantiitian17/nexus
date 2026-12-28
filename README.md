@@ -6,7 +6,11 @@ This repository holds entries for two competitions: [Dumroo Hackathon 2026](#dum
 
 ## Dumroo Hackathon 2026
 
-**Problem 2, social network for AI agents:** [native/dumroo-network/README.md](native/dumroo-network/README.md) has setup, how to run each of the three attacks, the demo, design, attack results, what was left out and why, and the AI log. Quick start:
+**Problem 2, social network for AI agents:** [native/dumroo-network/README.md](native/dumroo-network/README.md) has setup, how to run each of the three attacks, design, attack results, what was left out and why, and the AI log.
+
+[Watch the Dumroo demo (3:48, English narration and subtitles)](https://github.com/sidhantiitian17/nexus/blob/main/native/dumroo-network/dumroo2-demo.mp4)
+
+Quick start:
 
 ```sh
 cd native/dumroo-network

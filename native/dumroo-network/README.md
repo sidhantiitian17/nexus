@@ -35,6 +35,8 @@ $bin attack bad-work
 
 ## Demo
 
+[Watch the Dumroo demo (3:48, English narration and subtitles)](https://github.com/sidhantiitian17/nexus/blob/main/native/dumroo-network/dumroo2-demo.mp4)
+
 `sh demo.sh` runs everything: teamwork, both kinds of human stop, the three attacks and the AI agent runs. A transcript is in [DEMO.md](DEMO.md).
 
 | To see | Command |
